@@ -1,7 +1,9 @@
 #pragma once
 #include <windows.h>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "../shared/protocol.h"
@@ -23,7 +25,12 @@ struct Pixels {
     uint32_t width = 0, height = 0;
 };
 
-// Owns the sandboxed decoder process. Use from one thread. Restarts the process if it dies.
+struct TimerCloser {
+    void operator()(PTP_TIMER timer) const;
+};
+
+// Owns the sandboxed decoder process. Use from one thread, but for interrupt and abandon. Restarts the process if it
+// dies. A file may hold it up forever, so every call ends after a minute, with Status::Crashed.
 class Decoder {
 public:
     Decoder() = default;
@@ -42,9 +49,19 @@ public:
         if (process_) call({Op::Close});
     }
 
+    // Any thread: ends a call that has been running for this long, by ending the process.
+    void interrupt(ULONGLONG milliseconds);
+    // Any thread: ends a running call, and makes all later ones fail.
+    void abandon();
+
 private:
     Reply call(Request request, HANDLE local = nullptr, DWORD access = 0);
     void stop();
 
     UniqueHandle process_, job_, requests_, replies_;
+    std::mutex mutex_;  // for job_ and what follows
+    ULONGLONG callSince_ = 0;  // 0 between calls
+    std::atomic<bool> interrupted_ = false;  // the last call
+    bool abandoned_ = false;
+    std::unique_ptr<TP_TIMER, TimerCloser> limit_;  // last, because it uses the others until it's gone
 };

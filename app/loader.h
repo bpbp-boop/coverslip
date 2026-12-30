@@ -59,8 +59,11 @@ private:
     template <class Change>
     void post(Change change);
     void run();
+    // Ends the decoding of a picture nobody waits for any more, but not a quick one: a new process takes a moment too.
+    void hurry() { decoder_.interrupt(1000); }
 
     HWND target_ = nullptr;
+    Decoder decoder_;  // for the thread, except to interrupt it
     std::thread thread_;
     std::mutex mutex_;
     std::condition_variable wake_;

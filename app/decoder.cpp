@@ -4,11 +4,13 @@
 #include <sddl.h>
 #include <userenv.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace {
 
 constexpr SIZE_T kDecoderMemoryLimit = SIZE_T(2) << 30;
+constexpr ULONGLONG kCallLimitMs = 60'000;
 constexpr wchar_t kSandboxName[] = L"coverslip.decoder";
 
 struct SidFree {
@@ -64,6 +66,7 @@ bool makePipe(UniqueHandle& read, UniqueHandle& write, bool childReads) {
 void Decoder::stop() {
     requests_.reset();
     replies_.reset();
+    std::lock_guard lock(mutex_);
     job_.reset();  // kill-on-close ends the process
     process_.reset();
 }
@@ -81,17 +84,19 @@ bool Decoder::start() {
     UniqueHandle childIn, childOut;
     if (!makePipe(childIn, requests_, true) || !makePipe(replies_, childOut, false)) return false;
 
-    job_.reset(CreateJobObjectW(nullptr, nullptr));
+    UniqueHandle job(CreateJobObjectW(nullptr, nullptr));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
     limits.ProcessMemoryLimit = kDecoderMemoryLimit;
-    if (!job_ || !SetInformationJobObject(job_.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits))
+    JOBOBJECT_BASIC_UI_RESTRICTIONS noDesktop{JOB_OBJECT_UILIMIT_ALL};  // an app container may still read the clipboard
+    if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits) ||
+        !SetInformationJobObject(job.get(), JobObjectBasicUIRestrictions, &noDesktop, sizeof noDesktop))
         return false;
 
     HANDLE inherit[] = {childIn.get(), childOut.get()};
-    HANDLE jobs[] = {job_.get()};
+    HANDLE jobs[] = {job.get()};
     DWORD childPolicy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
     DWORD64 mitigations = PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON |
                           PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON |
@@ -140,11 +145,38 @@ bool Decoder::start() {
     if (!ok) return false;
     CloseHandle(info.hThread);
     process_.reset(info.hProcess);
+    std::lock_guard lock(mutex_);
+    job_ = std::move(job);
     return true;
 }
 
 Reply Decoder::call(Request request, HANDLE local, DWORD access) {
     if (!process_ && !start()) return {Status::Crashed};
+    if (!limit_) {
+        limit_.reset(CreateThreadpoolTimer(
+            [](PTP_CALLBACK_INSTANCE, void* self, PTP_TIMER) { static_cast<Decoder*>(self)->interrupt(kCallLimitMs); },
+            this, nullptr));
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (abandoned_) return {Status::Crashed};
+        interrupted_ = false;
+        callSince_ = GetTickCount64();
+    }
+    struct CallEnd {
+        Decoder& decoder;
+        ~CallEnd() {
+            if (decoder.limit_) SetThreadpoolTimer(decoder.limit_.get(), nullptr, 0, 0);
+            std::lock_guard lock(decoder.mutex_);
+            decoder.callSince_ = 0;
+        }
+    } callEnd{*this};
+    if (limit_) {
+        LARGE_INTEGER due;
+        due.QuadPart = -LONGLONG(kCallLimitMs + 100) * 10'000;  // relative, in 100 ns
+        FILETIME time{due.LowPart, DWORD(due.HighPart)};
+        SetThreadpoolTimer(limit_.get(), &time, 0, 1000);
+    }
     HANDLE remote = nullptr;
     DWORD n = 0;
     Reply reply{};
@@ -162,6 +194,25 @@ Reply Decoder::call(Request request, HANDLE local, DWORD access) {
     return reply;
 }
 
+void Decoder::interrupt(ULONGLONG milliseconds) {
+    std::lock_guard lock(mutex_);
+    if (!callSince_ || GetTickCount64() - callSince_ < milliseconds) return;
+    interrupted_ = true;
+    if (job_) TerminateJobObject(job_.get(), 1);
+}
+
+void Decoder::abandon() {
+    std::lock_guard lock(mutex_);
+    abandoned_ = interrupted_ = true;
+    if (job_) TerminateJobObject(job_.get(), 1);
+}
+
+void TimerCloser::operator()(PTP_TIMER timer) const {
+    SetThreadpoolTimer(timer, nullptr, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    CloseThreadpoolTimer(timer);
+}
+
 Reply Decoder::open(const std::wstring& path, SIZE box) {
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return {Status::Io};
@@ -175,13 +226,14 @@ Reply Decoder::open(const std::wstring& path, SIZE box) {
     const Request request{Op::Open, uint32_t(box.cx), uint32_t(box.cy)};
     Reply reply = call(request, file.get(), FILE_GENERIC_READ);
     // The process may have died since the last file. A file that kills a fresh one isn't tried again.
-    if (reply.status == Status::Crashed && reused) reply = call(request, file.get(), FILE_GENERIC_READ);
+    if (reply.status == Status::Crashed && reused && !interrupted_) reply = call(request, file.get(), FILE_GENERIC_READ);
     // Or it can never start here yet. Checked only after a failure, to keep starting fast.
-    if (reply.status == Status::Crashed) {
+    if (reply.status == Status::Crashed && !interrupted_) {
         static const bool allowedNow = letSandboxRead();
         if (allowedNow) reply = call(request, file.get(), FILE_GENERIC_READ);
     }
     if (reply.status == Status::Ok && (!reply.width || !reply.height)) return {Status::Malformed};
+    if (reply.status == Status::Ok && std::max(reply.width, reply.height) > kMaxSide) return {Status::TooLarge};
     return reply;
 }
 

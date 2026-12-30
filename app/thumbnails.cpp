@@ -2,7 +2,6 @@
 
 #include <dwmapi.h>
 #include <shlwapi.h>
-#include <tlhelp32.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -45,24 +44,6 @@ constexpr COLORREF kPlaceholder = RGB(0x28, 0x28, 0x28);
 constexpr COLORREF kPlaceholderBorder = RGB(0x3c, 0x3c, 0x3c);
 constexpr uint32_t kText = 0xb0b0b0;
 
-std::vector<DWORD> decoderChildren() {
-    std::vector<DWORD> pids;
-    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return pids;
-    PROCESSENTRY32W entry{};
-    entry.dwSize = sizeof entry;
-    const DWORD self = GetCurrentProcessId();
-    if (Process32FirstW(snapshot, &entry)) {
-        do {
-            if (entry.th32ParentProcessID == self &&
-                CompareStringOrdinal(entry.szExeFile, -1, L"coverslip-decoder.exe", -1, TRUE) == CSTR_EQUAL)
-                pids.push_back(entry.th32ProcessID);
-        } while (Process32NextW(snapshot, &entry));
-    }
-    CloseHandle(snapshot);
-    return pids;
-}
-
 }  // namespace
 
 struct Thumbnails::Impl {
@@ -88,7 +69,8 @@ struct Thumbnails::Impl {
 
     struct Worker {
         std::thread thread;
-        std::atomic<bool> finished{false};
+        std::atomic<bool> finished{false};  // after being idle
+        std::unique_ptr<Decoder> decoder;
     };
 
     static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -132,7 +114,6 @@ struct Thumbnails::Impl {
             selection_ = at == names_.end() ? names_.size() - 1 : size_t(at - names_.begin());
         }
         ++generation_;
-        baselinePids_ = decoderChildren();
         donePending_ = false;
         typed_.clear();
         suppressChar_ = 0;
@@ -233,7 +214,6 @@ struct Thumbnails::Impl {
             hadFocus = focus == view || (focus && IsChild(view, focus));
         }
         stopWorkers();
-        waitForWorkerDecoders();
         {
             std::lock_guard lock(mutex_);
             queue_.clear();
@@ -272,8 +252,6 @@ struct Thumbnails::Impl {
         typed_.clear();
         suppressChar_ = 0;
         donePending_ = false;
-        baselinePids_.clear();
-        baselinePids_.shrink_to_fit();
         workers_.clear();
     }
 
@@ -429,8 +407,7 @@ private:
         if (!dpi) dpi = 96;
         if (dpi != dpi_) {
             stopWorkers();
-            waitForWorkerDecoders();
-            dpi_ = dpi;
+                dpi_ = dpi;
             updateMetrics();
             {
                 std::lock_guard lock(mutex_);
@@ -592,7 +569,7 @@ private:
     }
 
     void workerMain(Worker& worker) {
-        Decoder decoder;
+        Decoder& decoder = *worker.decoder;
         for (;;) {
             Task task{};
             bool exit = false;
@@ -617,11 +594,11 @@ private:
                     }
                 }
                 if (exit) {
+                    worker.decoder.reset();  // and with it the process
                     worker.finished.store(true, std::memory_order_release);
-                    done_.notify_all();
+                    return;
                 }
             }
-            if (exit) return;  // the decoder object, and with it its process, goes away
 
             Result result{};
             result.generation = task.generation;
@@ -645,11 +622,7 @@ private:
             bool post = false;
             {
                 std::lock_guard lock(mutex_);
-                if (quit_) {
-                    worker.finished.store(true, std::memory_order_release);
-                    done_.notify_all();
-                    return;
-                }
+                if (quit_) return;
                 results_.push_back(std::move(result));
                 if (!notifyPending_) {
                     notifyPending_ = true;
@@ -664,14 +637,10 @@ private:
         if (!hwnd_ || !ready_) return;
         for (auto& slot : workers_) {
             Worker& worker = *slot;
-            if (worker.finished.load(std::memory_order_acquire)) {
-                if (worker.thread.joinable()) worker.thread.join();
-                worker.finished.store(false, std::memory_order_release);
-            }
+            if (worker.finished.exchange(false, std::memory_order_acq_rel)) worker.thread.join();
             if (!worker.thread.joinable()) {
-                worker.finished.store(false, std::memory_order_release);
-                Worker* target = &worker;
-                worker.thread = std::thread([this, target] { workerMain(*target); });
+                worker.decoder = std::make_unique<Decoder>();
+                worker.thread = std::thread([this, &worker] { workerMain(worker); });
             }
         }
     }
@@ -681,61 +650,22 @@ private:
         {
             std::lock_guard lock(mutex_);
             quit_ = true;
+            for (auto& slot : workers_)
+                if (slot->decoder) slot->decoder->abandon();
         }
         wake_.notify_all();
-        for (;;) {
-            bool allFinished = true;
-            for (auto& slot : workers_) {
-                if (slot->thread.joinable() && !slot->finished.load(std::memory_order_acquire)) {
-                    allFinished = false;
-                    break;
-                }
-            }
-            if (allFinished) break;
-            killWorkerDecoders();
-            std::unique_lock lock(mutex_);
-            if (allFinishedLocked()) break;
-            done_.wait_for(lock, std::chrono::milliseconds(5));
-        }
-        for (auto& slot : workers_)
+        for (auto& slot : workers_) {
             if (slot->thread.joinable()) slot->thread.join();
+            slot->decoder.reset();
+            slot->finished = false;
+        }
         {
             std::lock_guard lock(mutex_);
             quit_ = false;
             queue_.clear();
             results_.clear();
             notifyPending_ = false;
-            for (auto& slot : workers_) slot->finished.store(false, std::memory_order_release);
         }
-    }
-
-    bool allFinishedLocked() const {
-        for (auto& slot : workers_)
-            if (slot->thread.joinable() && !slot->finished.load(std::memory_order_acquire)) return false;
-        return true;
-    }
-
-    std::vector<DWORD> workerDecoderPids() const {
-        std::vector<DWORD> pids;
-        for (DWORD pid : decoderChildren()) {
-            if (std::find(baselinePids_.begin(), baselinePids_.end(), pid) == baselinePids_.end())
-                pids.push_back(pid);
-        }
-        return pids;
-    }
-
-    void killWorkerDecoders() {
-        for (DWORD pid : workerDecoderPids()) {
-            HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-            if (!process) continue;
-            TerminateProcess(process, 1);
-            CloseHandle(process);
-        }
-    }
-
-    void waitForWorkerDecoders() {
-        const ULONGLONG end = GetTickCount64() + 200;
-        while (!workerDecoderPids().empty() && GetTickCount64() < end) Sleep(1);
     }
 
     void onResults() {
@@ -1062,14 +992,12 @@ private:
 
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::condition_variable done_;
     std::deque<Task> queue_;
     std::deque<Result> results_;
     bool quit_ = false;
     bool notifyPending_ = false;
     unsigned workerCount_ = 0;
     std::vector<std::unique_ptr<Worker>> workers_;
-    std::vector<DWORD> baselinePids_;
 
     UINT dpi_ = 96;
     double scale_ = 1.0;

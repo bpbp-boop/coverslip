@@ -25,6 +25,7 @@ void Loader::stop() {
         quit_ = true;
     }
     wake_.notify_all();
+    decoder_.abandon();
     if (thread_.joinable()) thread_.join();
 }
 
@@ -45,6 +46,7 @@ uint64_t Loader::load(std::wstring path, SIZE box) {
         jobs_.overview = box;
         generation = ++generation_;
     });
+    hurry();
     return generation;
 }
 
@@ -83,7 +85,7 @@ void Loader::nextFrame() {
 }
 
 void Loader::run() {
-    Decoder decoder;
+    Decoder& decoder = decoder_;
     decoder.start();
     std::wstring path;
     SIZE overview{};

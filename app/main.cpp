@@ -809,6 +809,8 @@ private:
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    // A portable copy may lie in a folder of downloads, which could hold a DLL named like one of Windows.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     std::wstring path;
     if (__argc > 1) {
         const std::wstring argument = __wargv[1];

@@ -33,6 +33,7 @@ $open = Start-Process "$folder\coverslip.exe" -PassThru
 Start-Sleep 2
 Installer "/i `"$Msi`""
 $new = (Get-Item "$folder\coverslip.exe").VersionInfo.FileVersion
+if (-not $open.HasExited) { Select-String -Path $log -Pattern 'RESTART MANAGER|MSIRM|MSIRESTART|in use|held in use|reboot' | Select-Object -First 40 | ForEach-Object Line }
 Expect ($open.HasExited) 'an open viewer is closed by an upgrade'
 Expect ([version]$new -gt [version]$old) "upgraded from $old to $new"
 Expect ((Get-ItemProperty 'HKCU:\Software\Coverslip').UpgradeTest -eq 1) 'settings survive an upgrade'

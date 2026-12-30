@@ -27,6 +27,7 @@ struct Region {
     bool operator==(const Region&) const = default;
 };
 
+constexpr uint32_t kMaxSide = 1 << 28;  // of a picture that can be shown
 constexpr uint32_t kMaxEditSide = 65535;
 
 // See edit.h.
