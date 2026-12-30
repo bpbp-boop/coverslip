@@ -1,6 +1,8 @@
-# Installs the MSI in dist, opens pictures with the installed viewer and removes it again. Needs administrator rights.
-param([Parameter(Mandatory)][string]$Msi)
+# Installs an MSI, opens pictures with the installed viewer, upgrades it while it's open, and removes it again.
+# Needs administrator rights.
+param([Parameter(Mandatory)][string]$Older, [Parameter(Mandatory)][string]$Msi)
 $ErrorActionPreference = 'Stop'
+$Older = (Resolve-Path $Older).Path
 $Msi = (Resolve-Path $Msi).Path
 $log = Join-Path ([IO.Path]::GetTempPath()) 'coverslip-installer.log'
 $folder = "$env:ProgramFiles\Coverslip"
@@ -14,7 +16,7 @@ function Expect([bool]$condition, [string]$what) {
     "ok: $what"
 }
 
-Installer "/i `"$Msi`""
+Installer "/i `"$Older`""
 Expect (Test-Path "$folder\coverslip-decoder.exe") 'programs are installed'
 Expect (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Coverslip.lnk") 'Start menu shortcut'
 $command = (Get-Item 'HKLM:\Software\Classes\Coverslip.Image\shell\open\command').GetValue('')
@@ -23,6 +25,18 @@ Expect ((Get-Item 'HKLM:\Software\Classes\.webp\OpenWithProgids').GetValueNames(
 Expect ((Get-Item 'HKLM:\Software\Coverslip\Capabilities\FileAssociations').GetValue('.jxl') -eq 'Coverslip.Image') 'listed in Default apps'
 & "$PSScriptRoot\smoke.ps1" -Exe "$folder\coverslip.exe"
 Expect (Test-Path "$env:LOCALAPPDATA\Packages\coverslip.decoder") 'sandbox was used'
+
+New-Item 'HKCU:\Software\Coverslip' -Force | Out-Null
+Set-ItemProperty 'HKCU:\Software\Coverslip' UpgradeTest 1
+$old = (Get-Item "$folder\coverslip.exe").VersionInfo.FileVersion
+$open = Start-Process "$folder\coverslip.exe" -PassThru
+Start-Sleep 2
+Installer "/i `"$Msi`""
+$new = (Get-Item "$folder\coverslip.exe").VersionInfo.FileVersion
+Expect ($open.HasExited) 'an open viewer is closed by an upgrade'
+Expect ([version]$new -gt [version]$old) "upgraded from $old to $new"
+Expect ((Get-ItemProperty 'HKCU:\Software\Coverslip').UpgradeTest -eq 1) 'settings survive an upgrade'
+& "$PSScriptRoot\smoke.ps1" -Exe "$folder\coverslip.exe"
 
 Installer "/x `"$Msi`""
 Expect (-not (Test-Path $folder)) 'programs are removed'

@@ -61,9 +61,15 @@ jobs:
         shell: powershell
         run: ./eng/smoke.ps1
 
+      # An older one first, to test upgrading from it.
       - name: Create MSI and portable ZIP
         shell: pwsh
-        run: ./eng/package.ps1 -Version $env:VERSION
+        run: |
+          ./build.ps1 -Version 0.0.0
+          ./eng/package.ps1 -Version 0.0.0
+          Move-Item dist/*.msi "$env:RUNNER_TEMP/older.msi"
+          ./build.ps1 -Version $env:VERSION
+          ./eng/package.ps1 -Version $env:VERSION
 
       - name: Open pictures with the unpacked portable ZIP
         shell: powershell
@@ -72,9 +78,9 @@ jobs:
           tar.exe -xf (Get-Item dist\*-portable.zip).FullName -C "$env:RUNNER_TEMP\portable"
           ./eng/smoke.ps1 -Exe "$env:RUNNER_TEMP\portable\coverslip.exe"
 
-      - name: Install, open pictures and uninstall
+      - name: Install, upgrade and uninstall
         shell: powershell
-        run: ./eng/installer-test.ps1 -Msi (Get-Item dist\*.msi).FullName
+        run: ./eng/installer-test.ps1 -Older "$env:RUNNER_TEMP\older.msi" -Msi (Get-Item dist\*.msi).FullName
 
       - name: Upload unsigned MSI and ZIP
         if: github.ref_type != 'tag'
