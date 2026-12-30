@@ -3,7 +3,8 @@ namespace bench
 // Time from starting a viewer until its picture is on screen, for comparing viewers fairly. A window title or an
 // empty window doesn't count: this records the window's own pixels until they settle, then finds when they first
 // looked like the final picture. A rough preview counts; a window still hidden by a cloak doesn't.
-// Usage: bench RUNS IMAGE VIEWER.EXE [VIEWER.EXE ...]      Runs are interleaved, and the first round is discarded.
+// Usage: bench RUNS IMAGE VIEWER.EXE [/switch ...] [VIEWER.EXE ...]
+// A switch applies only to the preceding viewer. Runs are interleaved; the first round is discarded.
 
 const GRID: i32 = 24i32                      // samples a grid across the middle half of the window
 const SAMPLE_BYTES: u64 = 2304u64
@@ -101,6 +102,8 @@ extern service BenchApi {
     fn enum_window_sym() -> std.ffi.CFn<fn(u64, i64) -> i32>
     fn get_window_thread_process_id(hwnd: u64, mut process_id: u32) -> u32 = "GetWindowThreadProcessId"
     fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn get_class_long_w(hwnd: u64, index: i32) -> u32 = "GetClassLongW"
+    fn is_window_enabled(hwnd: u64) -> i32 = "IsWindowEnabled"
     fn get_client_rect(hwnd: u64, mut rect: BenchRect) -> i32 = "GetClientRect"
     fn get_dc(hwnd: u64) -> u64 = "GetDC"
     fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
@@ -151,6 +154,8 @@ priv fn bench_search_window(hwnd: u64, lparam: i64) -> i32 needs { BenchApi, std
     let owner: u32 = 0u32
     let _ = BenchApi.get_window_thread_process_id(hwnd, mut owner)
     if owner != search.process || BenchApi.is_window_visible(hwnd) == 0i32 { return 1i32 }
+    // A Windows error dialog is not the viewer, even if its pixels settle.
+    if BenchApi.get_class_long_w(hwnd, -32) == 32770 { return 1i32 } // GCW_ATOM, dialog class
     let r = BenchRect {}
     if BenchApi.get_client_rect(hwnd, mut r) == 0i32 || r.right < MIN_WINDOW || r.bottom < MIN_WINDOW {
         return 1i32
@@ -239,7 +244,7 @@ priv fn format_result(median: f64, low: f64, high: f64, count: u64,
     std.text.push_i64(mut out, width.to_i64())
     out.push("x")
     std.text.push_i64(mut out, height.to_i64())
-    out.push(" window  ")
+    out.push(" client  ")
     out.push(viewer)
     out.push("\n")
     out
@@ -248,35 +253,48 @@ priv fn format_result(median: f64, low: f64, high: f64, count: u64,
 priv fn run() -> u8 needs { BenchApi, std.Unsafe, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 3u64 {
-        emit("usage: bench RUNS IMAGE VIEWER.EXE [VIEWER.EXE ...]\n")?
+        emit("usage: bench RUNS IMAGE VIEWER.EXE [/switch ...] [VIEWER.EXE ...]\n")?
         return 2u8
     }
     let runs = std.num.parse_i32(args[0]) ?? 0i32
     if runs < 1 { emit("RUNS must be a positive integer\n")?; return 2u8 }
     let image = args[1]
-    let viewers = args.len() - 2u64
+    let paths = Vec.new<u64>()
+    let commands = Vec.new<str>()
     let times = Vec.new<Vec<f64>>()
     let sizes = Vec.new<BenchRect>()
-    let v = 0u64
-    while v < viewers {
+    let reference = Vec.new<Vec<u8>>()
+    let v = 2u64
+    while v < args.len() {
+        if args[v].starts_with("/") { emit("expected a viewer path before switches\n")?; return 2u8 }
+        paths.push(v)
+        let command = "\""
+        command.push(args[v])
+        command.push("\" \"")
+        command.push(image)
+        command.push("\"")
+        v += 1u64
+        while v < args.len() && args[v].starts_with("/") {
+            // IrfanView parses the raw command line: a quoted switch is a file.
+            command.push(" ")
+            command.push(args[v])
+            v += 1u64
+        }
+        commands.push(move command)
         times.push(Vec.new<f64>())
         sizes.push(BenchRect {})
-        v += 1u64
+        reference.push(Vec.new<u8>())
     }
+    let viewers = paths.len()
     let frequency = 0i64
     let _ = BenchApi.query_performance_frequency(mut frequency)
 
     for run in 0..=runs {
         for vi in 0..viewers {
-            let viewer = args[vi + 2u64]
-            let command = ""
-            command.push("\"")
-            command.push(viewer)
-            command.push("\" \"")
-            command.push(image)
-            command.push("\"")
+            let viewer = args[paths[vi]]
             let viewer_wide = std.sys.utf8_to_utf16_nul(viewer)
-            let command_wide = std.sys.utf8_to_utf16_nul(command)
+            // CreateProcessW may modify the command buffer.
+            let command_wide = std.sys.utf8_to_utf16_nul(commands[vi])
             let cmd_len = command_wide.len()
             let startup = BenchStartupInfoW { cb: 104u32 }
             let info = BenchProcessInformation {}
@@ -309,18 +327,22 @@ priv fn run() -> u8 needs { BenchApi, std.Unsafe, std.sys.Env, std.sys.Stdio } f
                         last_seen.clear()
                         last_seen.push_bytes(seen.view_of())
                         history.push((ms, move seen))
+                        // Give the warm-up the entire settling period. For a still image
+                        // we can stop sampling once that same final grid is on screen.
+                        if run > 0 && !differs(last_seen.view_of(), reference[vi].view_of()) { break }
                     }
                 }
                 let _ = BenchApi.sleep(0u32)
             }
-            if history.is_empty() {
+            // An error box can appear *after* the empty main window was selected.
+            if history.is_empty() || BenchApi.is_window_enabled(window) == 0 {
                 let _ = BenchApi.terminate_process(info.process, 0u32)
                 let _ = BenchApi.wait_for_single_object(info.process, 3000u32)
                 let _ = BenchApi.close_handle(info.process)
                 let _ = BenchApi.close_handle(info.thread)
                 let msg = ""
                 msg.push(viewer)
-                msg.push(" showed no window\n")
+                msg.push(" showed no usable viewer window\n")
                 emit(msg)?
                 return 1u8
             }
@@ -333,15 +355,22 @@ priv fn run() -> u8 needs { BenchApi, std.Unsafe, std.sys.Env, std.sys.Stdio } f
             }
             let size = BenchRect {}
             let _ = BenchApi.get_client_rect(window, mut size)
-            sizes[vi] = size
-            if run != 0i32 {
-                let elapsed = history[first].0
-                times[vi].push(elapsed)
-            }
             let _ = BenchApi.terminate_process(info.process, 0u32)
             let _ = BenchApi.wait_for_single_object(info.process, 3000u32)
             let _ = BenchApi.close_handle(info.process)
             let _ = BenchApi.close_handle(info.thread)
+            if run == 0 {
+                sizes[vi] = size
+                reference[vi] = move last_seen
+            } else {
+                if size.right != sizes[vi].right || size.bottom != sizes[vi].bottom ||
+                   !similar(last_seen.view_of(), reference[vi].view_of()) {
+                    emit(viewer)?
+                    emit(" did not reproduce its warm-up picture and client size\n")?
+                    return 1u8
+                }
+                times[vi].push(history[first].0)
+            }
             let _ = BenchApi.sleep(200u32)
         }
     }
@@ -354,7 +383,7 @@ priv fn run() -> u8 needs { BenchApi, std.Unsafe, std.sys.Env, std.sys.Stdio } f
         let low = sorted[0]
         let high = sorted[count - 1]
         let size = sizes.get(vi) ?? BenchRect {}
-        let viewer = args[vi + 2u64]
+        let viewer = args[paths[vi]]
         emit(format_result(median, low, high, count, size.right, size.bottom, viewer))?
     }
     0u8

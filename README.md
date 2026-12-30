@@ -2,8 +2,8 @@
 
 A fast, lightweight image viewer for Windows 11 x64 with AVX2. The viewer, Win32 interface and sandboxed decoder are written in [Blood](https://github.com/anomalyco/blood).
 
-- **48 ms to see a photo.** Median launch to visible pixels for a 2048 × 1536 JPEG, including the time to start the sandbox.
-- **8.4 MiB idle, 3.75 MiB on disk.** Private memory with that photo still visible; disk size includes both executables and the bundled runtime. After two seconds without work, the viewer releases the decoder and keeps the displayed pixels. It starts a fresh decoder on demand.
+- **28.7 ms to see a JPEG vs 95.1 ms in IrfanView.** Coverslip showed the picture sooner in [all 13 formats tested](#launch-speed-vs-irfanview), including the time to start its sandbox.
+- **8.4 MiB idle, 3.75 MiB on disk.** Private memory with a 2048 × 1536 JPEG still visible; disk size includes both executables and the bundled runtime. After two seconds without work, the viewer releases the decoder and keeps the displayed pixels. It starts a fresh decoder on demand.
 - **Zero AppContainer capabilities.** Image parsing runs in a separate process with no network or broad file access capabilities. The viewer supplies handles for the selected input, display buffer and requested saves.
 
 ## Viewing and editing
@@ -36,14 +36,33 @@ Right-click for a menu of everything.
 
 ## Measurements
 
-Windows 11, Ryzen 7 7700X, release build. The launch test interleaved five runs per viewer after a warm-up. It sampled the centre of the window until the picture resembled the final frame. This measures a visible preview, not necessarily a full-resolution decode.
+### Launch speed vs IrfanView
 
-| Viewer | Client area | Median JPEG launch |
-|---|---:|---:|
-| Coverslip | 1184 × 759 | 48.1 ms |
-| IrfanView 4.67 x64 | 2052 × 1625 | 188.2 ms |
+**Time from starting the app to seeing the picture**, in milliseconds. Both installed viewers displayed the same 960 × 720 photo at 100% in a **1184 × 759 client area**. Lower times are better. Speedup is IrfanView's median divided by Coverslip's.
 
-These were the viewers' existing window sizes, not equal workloads. While opening that JPEG the viewer and decoder together used 16.3 MiB of private memory at the 700 ms sample. At three seconds the viewer alone used 8.4 MiB private and 14.2 MiB working set. A 15,275 × 11,109 TIFF also settled at 8.4 MiB private; its file mapping can occupy hundreds of MiB of working set during decoding.
+| Format | Coverslip | IrfanView 4.67 x64 | Speedup |
+|---|---:|---:|---:|
+| JPEG | 28.7 ms | 95.1 ms | 3.31× |
+| PNG | 29.9 ms | 104.2 ms | 3.48× |
+| WebP | 34.8 ms | 100.8 ms | 2.90× |
+| GIF (still) | 29.0 ms | 100.0 ms | 3.45× |
+| TIFF | 30.9 ms | 91.3 ms | 2.95× |
+| BMP | 26.5 ms | 91.7 ms | 3.46× |
+| JPEG XL | 39.0 ms | 100.7 ms | 2.58× |
+| QOI | 29.0 ms | 96.6 ms | 3.33× |
+| PPM | 26.6 ms | 96.1 ms | 3.61× |
+| TGA | 28.8 ms | 89.2 ms | 3.10× |
+| HEIC | 52.2 ms | 221.9 ms | 4.25× |
+| AVIF | 38.6 ms | 106.9 ms | 2.77× |
+| RAW (synthetic Bayer DNG) | 33.0 ms | 146.7 ms | 4.45× |
+
+**Why window size matters.** The client area is the inside of the window, excluding its frame and title bar. It's not the photo's resolution. An earlier test let each app choose its own size: Coverslip used a 1200 × 800 outer window, while IrfanView sized its window around a 2048 × 1536 JPEG and its controls. That left 1184 × 759 vs 2052 × 1625 inside. For the table above, we hid IrfanView's menu and tool/status bars, matched the windows, and checked the picture bounds in both viewers. We disabled IrfanView's half-size RAW and embedded-preview options in a temporary profile.
+
+**Method.** Windows 11, Ryzen 7 7700X, release builds. One warm-up per viewer and format, then five interleaved launches of each viewer. `bench` samples a 24 × 24 grid across the middle half of the window and reports the median time to a visible image resembling the final frame. A preview can count. This measures warm launch, not cold disk access or decoding alone. One photo per format doesn't predict every file. The DNG was generated from the same photo, with no embedded preview; it isn't a camera benchmark.
+
+### Memory
+
+In a separate 2048 × 1536 JPEG test, the viewer and decoder together used 16.3 MiB of private memory at 700 ms. At three seconds the viewer alone used 8.4 MiB private and 14.2 MiB working set. A 15,275 × 11,109 TIFF also settled at 8.4 MiB private; its file mapping can occupy hundreds of MiB of working set during decoding.
 
 ### Built-in photo decoders vs Windows
 
@@ -69,7 +88,12 @@ The readers don't always return identical pixels. On the four-tile AVIF, Blood a
 
 Each decoder is limited to **one process and 2 GiB** in a Windows job. The viewer terminates a stuck decoder after about **60 seconds** per request. Closing the viewer kills its decoder jobs. Animated images keep their decoder while playing.
 
-The smoke test reads the running decoder's Windows token to check that it is in an AppContainer with **0 capabilities**, then checks that editing works after the idle decoder exits. These are containment checks, not proof that a codec is free of vulnerabilities.
+**What the Blood build passed:**
+
+- The [smoke test](eng/smoke.ps1) opened PNG, JPEG and TIFF files in the installed viewer. It read the live PNG decoder's Windows token and verified an AppContainer with **0 capabilities**. It then waited for the idle decoder to exit and rotated the still-visible picture in both directions.
+- **23 regression tests passed** across the codecs, image transforms and viewer/decoder protocol. They include error handling for truncated GIF, JPEG and JPEG XL data, oversized JPEG XL dimensions, incorrect buffer sizes and invalid handles. These are not 23 CVE tests.
+
+**Security corpus status:** The previous IrfanView-related corpus was run against the older C++ host, **not rerun against the Blood port**. Its results don't carry over. The checks above verify specific behavior and containment, not immunity to IrfanView CVEs or other vulnerabilities.
 
 ## Building
 
@@ -89,10 +113,13 @@ To measure your own files, use absolute paths. `bench` launches and closes the v
 $env:BLOOD_CC = (Resolve-Path .tools/llvm/bin/clang.exe).Path
 ./.tools/blood/bin/blood.exe build bench.main --release --frozen -o build/bench.exe
 ./.tools/blood/bin/blood.exe build compare.main --release --frozen -o build/compare.exe
-./build/bench.exe 5 C:\Photos\picture.jpg "$PWD\build\coverslip.exe"
+./build/bench.exe 5 C:\Photos\picture.jpg "$PWD\build\coverslip.exe" `
+    "$env:ProgramFiles\IrfanView\i_view64.exe" /hide=7 '/display=(,,1200,800,100,0,0)' /ini=C:\Temp\iv-bench
 ./tools/measure.ps1 -Files C:\Photos\picture.jpg -Runs 1 -SampleMs 3000
 ./build/compare.exe C:\Photos\picture.heic C:\Photos\picture.avif
 ```
+
+For the matched comparison, use a 960 × 720 still and a separate `C:\Temp\iv-bench\i_view64.ini` with `CRW_Preview=0` and `CRW_HALF=0` under `[Plugins]`. Switches apply to the viewer immediately before them. Check that the reported client sizes match; Windows scaling and saved window positions can affect them.
 
 ## License
 
