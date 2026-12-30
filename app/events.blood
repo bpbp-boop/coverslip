@@ -41,15 +41,18 @@ priv fn menu_choice(s: Viewer, point: WindowPoint) -> Option<u32> needs { MainAp
     .Some(chosen)
 }
 
-priv fn signed_word(n: i64) -> i32 {
-    let x = (n & 65535).to_i32()
-    if x >= 32768 { x - 65536 } else { x }
+// Win32 packs signed 16-bit values into the message words. Narrow first so
+// widening sign-extends the field, independent of any flags or upper bits.
+priv fn mouse_point(lp: i64) -> WindowPoint {
+    WindowPoint { x: lp.to_i16().to_i32(), y: (lp >> 16).to_i16().to_i32() }
 }
+
+priv fn wheel_delta(wp: u64) -> i16 { (wp >> 16).to_i16() }
 
 priv fn handle_event(mut s: Viewer, msg: u32, wp: u64, lp: i64) -> Option<i64>
     needs { MainApi, Files, Dialogs, Clipboard, Batch, Thumbs, View, LoaderApi, Client, std.Unsafe } {
     let hwnd = s.v.hwnd
-    let p = WindowPoint { x: signed_word(lp), y: signed_word(lp >> 16) }
+    let p = mouse_point(lp)
     if msg == 0x8001 || (msg == 0x113 && wp == RESULT_TIMER) {
         let _ = MainApi.cancel(hwnd, RESULT_TIMER)
         while true {
@@ -73,8 +76,8 @@ priv fn handle_event(mut s: Viewer, msg: u32, wp: u64, lp: i64) -> Option<i64>
     else if msg == 0x100 { command(mut s, shortcut(s, wp)) }
     else if msg == 0x20a {
         let _ = MainApi.client_point(hwnd, mut p)
-        let delta = signed_word(((wp >> 16) & 65535).to_i64())
-        view_zoom(mut s.v, mut s.loader, std.f64.pow(1.25, delta.to_f64() / 120.0), p.x, p.y)
+        let delta = wheel_delta(wp)
+        view_zoom(mut s.v, mut s.loader, std.f64.pow(1.25, delta.to_i32().to_f64() / 120.0), p.x, p.y)
     } else if msg == 0x201 {
         let _ = MainApi.capture(hwnd)
         s.drag = p

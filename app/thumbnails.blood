@@ -331,7 +331,7 @@ struct ThumbsState {
     view_w: i32 = 0i32
     view_h: i32 = 0i32
     scroll_y: i32 = 0i32
-    wheel_accum: i32 = 0i32
+    wheel_remainder: i8 = 0
     typed: Vec<u16> = []
     typed_at: u64 = 0u64
     suppress_char: u16 = 0u16
@@ -458,11 +458,6 @@ priv fn thumbs_prop_overlay_name() -> [u16; 32] {
     b
 }
 
-priv fn thumbs_signed16(raw: u64) -> i32 {
-    let v = raw & 0xFFFFu64
-    if v >= 0x8000u64 { (v - 0x10000u64).to_i32() } else { v.to_i32() }
-}
-
 priv fn thumbs_px(scale: f64, value: i32) -> i32 {
     std.num.max(1, std.f64.round(value.to_f64() * scale).to_i32())
 }
@@ -488,8 +483,8 @@ priv fn thumbs_max_scroll(s: ThumbsState) -> i32 {
     if s.view_h > 0i32 { std.num.max(0, s.content_h - s.view_h) } else { 0i32 }
 }
 
-priv fn thumbs_clamp_scroll(s: ThumbsState, y: i32) -> i32 {
-    std.num.clamp(y, 0, thumbs_max_scroll(s))
+priv fn thumbs_clamp_scroll(s: ThumbsState, y: i64) -> i32 {
+    std.num.clamp(y, 0, thumbs_max_scroll(s).to_i64()).to_i32()
 }
 
 priv fn thumbs_rows_per_screen(s: ThumbsState) -> i32 {
@@ -625,7 +620,7 @@ priv fn thumbs_compute_layout(mut s: ThumbsState) needs { Thumbs } {
     s.content_h = if s.count > 0u64 { s.margin + s.rows.to_i32() * s.cell_h + s.margin } else { 0i32 }
     let used = s.cols * s.cell_w
     s.offset_x = std.num.max(0, s.margin + std.num.max(0, (grid_w - used) / 2))
-    s.scroll_y = thumbs_clamp_scroll(s, s.scroll_y)
+    s.scroll_y = thumbs_clamp_scroll(s, s.scroll_y.to_i64())
     if s.scrollbar != 0u64 {
         let _ = Thumbs.set_window_pos(s.scrollbar, 0u64, std.num.max(0, s.view_w - s.scroll_w), 0i32, s.scroll_w,
                                       std.num.max(0, s.view_h), THUMBS_SWP_FLAGS)
@@ -1176,7 +1171,7 @@ priv fn thumbs_hit_test(s: ThumbsState, x: i32, y: i32) -> Option<u64> {
     Option<u64>.Some(i)
 }
 
-priv fn thumbs_scroll_to(mut s: ThumbsState, y: i32) needs { Thumbs, Client, std.Unsafe } {
+priv fn thumbs_scroll_to(mut s: ThumbsState, y: i64) needs { Thumbs, Client, std.Unsafe } {
     if s.hwnd == 0u64 || !s.ready { return }
     let target = thumbs_clamp_scroll(s, y)
     if target == s.scroll_y { return }
@@ -1187,34 +1182,37 @@ priv fn thumbs_scroll_to(mut s: ThumbsState, y: i32) needs { Thumbs, Client, std
     let _ = Thumbs.invalidate_rect(s.hwnd, 0u64, 0i32)
 }
 
-priv fn thumbs_on_wheel(mut s: ThumbsState, delta: i32) needs { Thumbs, Client, std.Unsafe } {
-    s.wheel_accum += delta
-    let notches = s.wheel_accum / 120i32
-    if notches == 0i32 { return }
-    s.wheel_accum -= notches * 120i32
-    thumbs_scroll_to(mut s, s.scroll_y - notches * 3i32 * s.cell_h)
+// Carry high-resolution wheel fractions across messages. A remainder is
+// always in -119..119. Widen before arithmetic, then clamp before narrowing.
+priv fn thumbs_wheel_target(mut s: ThumbsState, delta: i16) -> i64 {
+    let total = s.wheel_remainder.to_i32() + delta.to_i32()
+    let y = s.scroll_y.to_i64() - (total / 120).to_i64() * 3 * s.cell_h.to_i64()
+    // Don't let a fraction pushing past an edge cancel the next reverse notch.
+    let outward = (total > 0 && y <= 0) || (total < 0 && y >= thumbs_max_scroll(s).to_i64())
+    s.wheel_remainder = if outward { 0 } else { (total % 120).to_i8() }
+    y
 }
 
 priv fn thumbs_on_scroll(mut s: ThumbsState, wp: u64) needs { Thumbs, Client, std.Unsafe } {
     if !s.ready { return }
     let code = wp & 0xFFFFu64
     if code == THUMBS_SB_LINEUP {
-        thumbs_scroll_to(mut s, s.scroll_y - s.cell_h)
+        thumbs_scroll_to(mut s, s.scroll_y.to_i64() - s.cell_h.to_i64())
     } else if code == THUMBS_SB_LINEDOWN {
-        thumbs_scroll_to(mut s, s.scroll_y + s.cell_h)
+        thumbs_scroll_to(mut s, s.scroll_y.to_i64() + s.cell_h.to_i64())
     } else if code == THUMBS_SB_PAGEUP {
-        thumbs_scroll_to(mut s, s.scroll_y - std.num.max(1, s.view_h - s.cell_h))
+        thumbs_scroll_to(mut s, s.scroll_y.to_i64() - std.num.max(1, s.view_h - s.cell_h).to_i64())
     } else if code == THUMBS_SB_PAGEDOWN {
-        thumbs_scroll_to(mut s, s.scroll_y + std.num.max(1, s.view_h - s.cell_h))
+        thumbs_scroll_to(mut s, s.scroll_y.to_i64() + std.num.max(1, s.view_h - s.cell_h).to_i64())
     } else if code == THUMBS_SB_THUMBPOSITION || code == THUMBS_SB_THUMBTRACK {
         let si = ThumbsScrollInfo { cb_size: 28u32, mask: THUMBS_SIF_TRACKPOS }
         if Thumbs.get_scroll_info(s.scrollbar, THUMBS_SB_CTL, mut si) != 0 {
-            thumbs_scroll_to(mut s, si.track_pos)
+            thumbs_scroll_to(mut s, si.track_pos.to_i64())
         }
     } else if code == THUMBS_SB_TOP {
-        thumbs_scroll_to(mut s, 0i32)
+        thumbs_scroll_to(mut s, 0)
     } else if code == THUMBS_SB_BOTTOM {
-        thumbs_scroll_to(mut s, thumbs_max_scroll(s))
+        thumbs_scroll_to(mut s, thumbs_max_scroll(s).to_i64())
     }
 }
 
@@ -1224,9 +1222,9 @@ priv fn thumbs_ensure_visible(mut s: ThumbsState, index: u64) needs { Thumbs, Cl
     let top = s.margin + row * s.cell_h
     let bottom = top + s.cell_h
     if top - s.margin < s.scroll_y {
-        thumbs_scroll_to(mut s, top - s.margin)
+        thumbs_scroll_to(mut s, (top - s.margin).to_i64())
     } else if bottom + s.margin > s.scroll_y + s.view_h {
-        thumbs_scroll_to(mut s, bottom + s.margin - s.view_h)
+        thumbs_scroll_to(mut s, (bottom + s.margin - s.view_h).to_i64())
     }
 }
 
@@ -1419,9 +1417,8 @@ priv fn thumbs_handle_message(mut s: ThumbsState, hwnd: u64, msg: u32, wp: u64, 
     } else if msg == THUMBS_WM_LBUTTONDOWN || msg == THUMBS_WM_LBUTTONDBLCLK {
         let _ = Thumbs.set_focus(hwnd)
         if s.ready {
-            let x = thumbs_signed16(lp.to_u64() & 0xFFFFu64)
-            let y = thumbs_signed16((lp.to_u64() >> 16u64) & 0xFFFFu64)
-            match thumbs_hit_test(s, x, y) {
+            let p = mouse_point(lp)
+            match thumbs_hit_test(s, p.x, p.y) {
                 .Some(index) => {
                     if index != s.selection {
                         s.selection = index
@@ -1434,7 +1431,10 @@ priv fn thumbs_handle_message(mut s: ThumbsState, hwnd: u64, msg: u32, wp: u64, 
         }
         return 0i64
     } else if msg == THUMBS_WM_MOUSEWHEEL {
-        if s.ready { thumbs_on_wheel(mut s, thumbs_signed16((wp >> 16u64) & 0xFFFFu64)) }
+        if s.ready {
+            let target = thumbs_wheel_target(mut s, wheel_delta(wp))
+            thumbs_scroll_to(mut s, target)
+        }
         return 0i64
     } else if msg == THUMBS_WM_VSCROLL {
         if s.ready { thumbs_on_scroll(mut s, wp) }
@@ -1470,7 +1470,7 @@ priv fn thumbs_relayout_handle(handle: u64) needs { Thumbs, Client, std.Unsafe }
         }
         s2.cached_bytes = 0u64
         s2.generation += 1u64
-        s2.wheel_accum = 0i32
+        s2.wheel_remainder = 0
         thumbs_compute_layout(mut s2)
         thumbs_evict(mut s2)
         thumbs_update_tasks(mut s2)
@@ -1713,7 +1713,8 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
         s.ready = true
         thumbs_compute_layout(mut s)
         let row = s.selection / s.cols.to_u64()
-        s.scroll_y = thumbs_clamp_scroll(s, s.margin + row.to_i32() * s.cell_h + s.cell_h / 2i32 - s.view_h / 2i32)
+        s.scroll_y = thumbs_clamp_scroll(s, s.margin.to_i64() + row.to_i64() * s.cell_h.to_i64()
+            + (s.cell_h / 2 - s.view_h / 2).to_i64())
         thumbs_sync_scrollbar(s)
         thumbs_evict(mut s)
         thumbs_update_tasks(mut s)

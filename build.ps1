@@ -33,6 +33,10 @@ try {
     # Frozen builds never populate Blood's package cache on a fresh checkout.
     & $compiler pkg fetch
     if ($LASTEXITCODE) { throw 'Fetching locked Blood dependencies failed.' }
+    # Type checking cannot prove arithmetic over Win32 messages. Gate viewer
+    # builds on the app's boundary tests, before replacing a working executable.
+    & $compiler test --frozen app
+    if ($LASTEXITCODE) { throw 'Viewer input checks failed.' }
     & $compiler build coverslip.main --release --frozen -o "$out\coverslip.exe"
     if ($LASTEXITCODE) { throw 'Building the viewer failed.' }
     & $compiler build coverslip_codec.main --release --frozen -o "$out\coverslip-decoder.exe"

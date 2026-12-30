@@ -1,0 +1,49 @@
+namespace coverslip
+
+test "Win32 mouse input sign-extends every possible high word independently of modifiers" {
+    for value in -32768i32..32768i32 {
+        let bits = value.to_u16().to_u64() << 16
+        let packed = 0xffffffff00000000u64 | bits | 0x8001u64
+        assert wheel_delta(packed).to_i32() == value
+        let p = mouse_point(packed.to_i64())
+        assert p.x == -32767 && p.y == value
+    }
+}
+
+priv fn scroll_sample(mut s: ThumbsState, wp: u64) {
+    let y = thumbs_wheel_target(mut s, wheel_delta(wp))
+    s.scroll_y = thumbs_clamp_scroll(s, y)
+}
+
+test "scrolling past either edge stops there and the first reverse notch moves immediately" {
+    let s = ThumbsState { content_h: 2517, view_h: 700, cell_h: 200 }
+    for _ in 0..100 { scroll_sample(mut s, 0xff880000) }
+    assert s.scroll_y == 1817
+    scroll_sample(mut s, 0x80000000)
+    scroll_sample(mut s, 0x00780000)
+    assert s.scroll_y == 1217
+    for _ in 0..100 { scroll_sample(mut s, 0x00780000) }
+    assert s.scroll_y == 0
+    scroll_sample(mut s, 0x7fff0000)
+    scroll_sample(mut s, 0xffc40000)
+    assert s.scroll_y == 0
+    scroll_sample(mut s, 0xffc40000)
+    assert s.scroll_y == 600
+    s.content_h = 200
+    scroll_sample(mut s, 0x80000000)
+    assert s.scroll_y == 0
+}
+
+test "trackpad fractions cancel or accumulate and large jumps clamp before narrowing" {
+    let s = ThumbsState { content_h: 2147483647, view_h: 500, cell_h: 200, scroll_y: 2147483000 }
+    scroll_sample(mut s, 0xffc40000) // -60
+    scroll_sample(mut s, 0x003c0000) // +60
+    scroll_sample(mut s, 0xffc40000)
+    assert s.scroll_y == 2147483000
+    scroll_sample(mut s, 0xffc40000)
+    assert s.scroll_y == 2147483147
+    scroll_sample(mut s, 0x7fff0000)
+    assert s.scroll_y == 2147319347
+    scroll_sample(mut s, 0x80000000)
+    assert s.scroll_y == 2147483147
+}

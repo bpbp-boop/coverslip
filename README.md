@@ -91,7 +91,7 @@ Each decoder is limited to **one process and 2 GiB** in a Windows job. The viewe
 **What the Blood build passed:**
 
 - The [smoke test](eng/smoke.ps1) opened PNG, JPEG and TIFF files in the installed viewer. It read the live PNG decoder's Windows token and verified an AppContainer with **0 capabilities**. It then waited for the idle decoder to exit and rotated the still-visible picture in both directions.
-- **23 regression tests passed** across the codecs, image transforms and viewer/decoder protocol. They include error handling for truncated GIF, JPEG and JPEG XL data, oversized JPEG XL dimensions, incorrect buffer sizes and invalid handles. These are not 23 CVE tests.
+- Regression tests cover the codecs, image transforms and viewer/decoder protocol. They include error handling for truncated GIF, JPEG and JPEG XL data, oversized JPEG XL dimensions, incorrect buffer sizes and invalid handles. These are not CVE tests.
 
 **Security corpus status:** The previous IrfanView-related corpus was run against the older C++ host, **not rerun against the Blood port**. Its results don't carry over. The checks above verify specific behavior and containment, not immunity to IrfanView CVEs or other vulnerabilities.
 
@@ -106,6 +106,8 @@ Install Visual Studio 2022 or newer with the Desktop development with C++ worklo
 ./eng/smoke.ps1
 ./eng/package.ps1
 ```
+
+`build.ps1` runs the viewer's input tests before replacing the executable. They cover all 65,536 mouse-wheel encodings, partial wheel movements and scrolling past both ends of the thumbnail grid. This is a build-time check, not a proof by the type checker.
 
 To measure your own files, use absolute paths. `bench` launches and closes the viewers; `compare` runs the codecs directly **outside the sandbox**, so use only trusted benchmark images.
 
