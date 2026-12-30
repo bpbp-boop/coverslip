@@ -1,0 +1,228 @@
+namespace coverslip_codec.tests
+
+priv fn gif_palette_bits(entries: u32) -> u8 {
+    match entries {
+        2 => 0,
+        4 => 1,
+        8 => 2,
+        16 => 3,
+        32 => 4,
+        64 => 5,
+        128 => 6,
+        256 => 7,
+        _ => 0,
+    }
+}
+
+priv fn gif_word(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+priv fn gif_begin(mut out: Vec<u8>, width: u32, height: u32, palette: [u8]) {
+    out.push_bytes(b"GIF89a")
+    gif_word(mut out, width)
+    gif_word(mut out, height)
+    let entries = palette.len() / 3
+    out.push(if entries > 0 { 0x80 | gif_palette_bits(entries.to_u32()) } else { 0 })
+    out.push(0)
+    out.push(0)
+    if entries > 0 { out.push_bytes(palette) }
+}
+
+priv fn gif_control(mut out: Vec<u8>, disposal: u8, delay_cs: u32, transparent: i32) {
+    out.push(0x21)
+    out.push(0xf9)
+    out.push(4)
+    let flags: u8 = if transparent >= 0 { (disposal << 2) | 1 } else { disposal << 2 }
+    out.push(flags)
+    gif_word(mut out, delay_cs)
+    out.push(if transparent >= 0 { transparent.to_u8() } else { 0 })
+    out.push(0)
+}
+
+priv fn gif_loop(mut out: Vec<u8>, count: u32) {
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+    gif_word(mut out, count)
+    out.push(0)
+}
+
+priv fn gif_put_code(mut out: Vec<u8>, mut acc: u32, mut have: u32, code: u32, width: u32) {
+    acc |= code << have
+    have += width
+    while have >= 8 {
+        out.push((acc & 0xff).to_u8())
+        acc >>= 8
+        have -= 8
+    }
+}
+
+priv fn gif_pack(indices: [u8], min_code: u8) -> Vec<u8> {
+    let clear = 1u32 << min_code.to_u32()
+    let end = clear + 1
+    let out: Vec<u8> = Vec.with_capacity_u8(indices.len + 8)
+    let acc: u32 = 0
+    let have: u32 = 0
+    let width = min_code.to_u32() + 1
+    let next = end + 1
+    let previous = false
+    gif_put_code(mut out, mut acc, mut have, clear, width)
+    for index in indices {
+        gif_put_code(mut out, mut acc, mut have, index.to_u32(), width)
+        if previous {
+            next += 1
+            if next >= 1u32 << width && width < 12 { width += 1 }
+        }
+        previous = true
+    }
+    gif_put_code(mut out, mut acc, mut have, end, width)
+    if have > 0 { out.push((acc & 0xff).to_u8()) }
+    out
+}
+
+priv fn gif_write_image(
+    mut out: Vec<u8>,
+    left: u32,
+    top: u32,
+    frame_w: u32,
+    frame_h: u32,
+    local: [u8],
+    min_code: u8,
+    indices: [u8],
+) {
+    out.push(0x2c)
+    gif_word(mut out, left)
+    gif_word(mut out, top)
+    gif_word(mut out, frame_w)
+    gif_word(mut out, frame_h)
+    let entries = local.len() / 3
+    let flags: u8 = if entries > 0 { 0x80 | gif_palette_bits(entries.to_u32()) } else { 0 }
+    out.push(flags)
+    if entries > 0 { out.push_bytes(local) }
+    out.push(min_code)
+    let packed = gif_pack(indices, min_code)
+    let at: u64 = 0
+    while at < packed.len() {
+        let take = if packed.len() - at > 255 { 255 } else { packed.len() - at }
+        out.push(take.to_u8())
+        out.push_bytes(packed.view_of()[at..at + take])
+        at += take
+    }
+    out.push(0)
+}
+
+priv fn gif_end(mut out: Vec<u8>) {
+    out.push(0x3b)
+}
+
+/// 2x2 palette: red, blue. Frame 1 is transparent at the off-diagonal, frame 2 is solid blue.
+priv fn gif_animation() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(160)
+    gif_begin(mut out, 2, 2, [255, 0, 0, 0, 0, 255])
+    gif_loop(mut out, 3)
+    gif_control(mut out, 1, 5, 1)
+    gif_write_image(mut out, 0, 0, 2, 2, [], 2, [0, 1, 1, 0])
+    gif_control(mut out, 1, 2, -1)
+    gif_write_image(mut out, 0, 0, 2, 2, [], 2, [1, 1, 1, 1])
+    gif_end(mut out)
+    out
+}
+
+/// 1x1 green, no loop extension.
+priv fn gif_still() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(80)
+    gif_begin(mut out, 1, 1, [0, 255, 0, 255, 0, 0])
+    gif_control(mut out, 0, 3, -1)
+    gif_write_image(mut out, 0, 0, 1, 1, [], 2, [0])
+    gif_end(mut out)
+    out
+}
+
+test "GIF animation composes frames with delays and ends" {
+    let data = gif_animation()
+    let handle = coverslip_codec.pic_gif_open(data)
+    assert handle != 0
+    assert coverslip_codec.pic_gif_loops(handle) == 3
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    let delay: u32 = 0
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut out.view_of_mut()) == 1
+    assert delay == 50
+    assert std.bytes.eq(out, b"\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut out.view_of_mut()) == 1
+    assert delay == 20
+    assert std.bytes.eq(out, b"\xff\x00\x00\xff\xff\x00\x00\xff\xff\x00\x00\xff\xff\x00\x00\xff")
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut out.view_of_mut()) == 5
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut out.view_of_mut()) == 5
+    coverslip_codec.pic_gif_close(handle)
+}
+
+test "GIF loops reports forever, unset and explicit counts" {
+    let still = gif_still()
+    let still_handle = coverslip_codec.pic_gif_open(still)
+    assert still_handle != 0
+    assert coverslip_codec.pic_gif_loops(still_handle) == 1
+    coverslip_codec.pic_gif_close(still_handle)
+
+    let forever: Vec<u8> = Vec.with_capacity_u8(96)
+    gif_begin(mut forever, 1, 1, [0, 255, 0, 255, 0, 0])
+    gif_loop(mut forever, 0)
+    gif_control(mut forever, 0, 3, -1)
+    gif_write_image(mut forever, 0, 0, 1, 1, [], 2, [0])
+    gif_end(mut forever)
+    let forever_handle = coverslip_codec.pic_gif_open(forever)
+    assert forever_handle != 0
+    assert coverslip_codec.pic_gif_loops(forever_handle) == 0
+    coverslip_codec.pic_gif_close(forever_handle)
+}
+
+test "GIF wrong-sized output returns an error and keeps the frame pending" {
+    let data = gif_animation()
+    let handle = coverslip_codec.pic_gif_open(data)
+    assert handle != 0
+    let delay: u32 = 0
+    let small: Vec<u8> = Vec.filled(12, 0u8)
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut small.view_of_mut()) == 3
+    let big: Vec<u8> = Vec.filled(20, 0u8)
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut big.view_of_mut()) == 3
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut out.view_of_mut()) == 1
+    assert delay == 50
+    assert std.bytes.eq(out, b"\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")
+    coverslip_codec.pic_gif_close(handle)
+}
+
+test "GIF invalid and closed handles return errors without crashing" {
+    let data = gif_still()
+    let out: Vec<u8> = Vec.filled(4, 0u8)
+    let delay: u32 = 0
+    assert coverslip_codec.pic_gif_next(0, data, mut delay, mut out.view_of_mut()) == 3
+    assert coverslip_codec.pic_gif_next(0xdead_beef_cafe, data, mut delay, mut out.view_of_mut()) == 3
+    assert coverslip_codec.pic_gif_loops(0) == 1
+    assert coverslip_codec.pic_gif_loops(0xdead_beef_cafe) == 1
+    coverslip_codec.pic_gif_close(0)
+    let handle = coverslip_codec.pic_gif_open(data)
+    assert handle != 0
+    coverslip_codec.pic_gif_close(handle)
+    assert coverslip_codec.pic_gif_next(handle, data, mut delay, mut out.view_of_mut()) == 3
+    assert coverslip_codec.pic_gif_loops(handle) == 1
+    coverslip_codec.pic_gif_close(handle)
+}
+
+test "GIF truncated input returns an error without trapping" {
+    let garbage: Vec<u8> = Vec.with_capacity_u8(16)
+    garbage.push_bytes(b"not a gif at all")
+    assert coverslip_codec.pic_gif_open(garbage) == 0
+    let short = gif_animation()
+    short.truncate(20)
+    assert coverslip_codec.pic_gif_open(short) == 0
+    let cut = gif_animation()
+    cut.truncate(cut.len() - 1)
+    let handle = coverslip_codec.pic_gif_open(cut)
+    assert handle != 0
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    let delay: u32 = 0
+    assert coverslip_codec.pic_gif_next(handle, cut, mut delay, mut out.view_of_mut()) == 1
+    assert delay == 50
+    assert coverslip_codec.pic_gif_next(handle, cut, mut delay, mut out.view_of_mut()) == 3
+    coverslip_codec.pic_gif_close(handle)
+}

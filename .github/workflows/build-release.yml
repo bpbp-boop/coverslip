@@ -1,0 +1,219 @@
+name: Build and release
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: true
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: windows-2025
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Set build version
+        shell: pwsh
+        run: |
+          $version = ./eng/build-version.ps1
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      # Blood and Clang, pinned by hash in eng/get-tools.ps1.
+      - name: Cache compilers
+        uses: actions/cache@v5
+        with:
+          path: .tools
+          key: tools-${{ hashFiles('eng/get-tools.ps1') }}
+
+      - name: Download compilers
+        shell: pwsh
+        run: ./eng/get-tools.ps1
+
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1 -Version $env:VERSION
+
+      - name: Run tests
+        shell: pwsh
+        run: ./eng/test.ps1
+
+      - name: Open pictures
+        shell: powershell
+        run: ./eng/smoke.ps1
+
+      - name: Create MSI and portable ZIP
+        shell: pwsh
+        run: ./eng/package.ps1 -Version $env:VERSION
+
+      - name: Open pictures with the unpacked portable ZIP
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\portable" | Out-Null
+          tar.exe -xf (Get-Item dist\*-portable.zip).FullName -C "$env:RUNNER_TEMP\portable"
+          ./eng/smoke.ps1 -Exe "$env:RUNNER_TEMP\portable\coverslip.exe"
+
+      - name: Install, open pictures and uninstall
+        shell: powershell
+        run: ./eng/installer-test.ps1 -Msi (Get-Item dist\*.msi).FullName
+
+      - name: Upload unsigned MSI and ZIP
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverslip-x64-unsigned
+          path: |
+            dist/*.msi
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload programs for signing
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverslip-programs
+          path: |
+            build/coverslip.exe
+            build/coverslip-decoder.exe
+            build/pic.dll
+            build/vcruntime140.dll
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-2022
+    environment: code-signing
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Set build version
+        shell: pwsh
+        run: |
+          $version = ./eng/build-version.ps1
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Download programs
+        uses: actions/download-artifact@v8
+        with:
+          name: coverslip-programs
+          path: build
+
+      - name: Cache SimplySign Desktop
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}\SimplySignDesktop.msi
+          key: simplysign-desktop-windows-9.4.3.90
+
+      - name: Install SimplySign Desktop
+        shell: pwsh
+        run: |
+          $installerUrl = "https://files.certum.eu/software/SimplySignDesktop/Windows/9.4.3.90/SimplySignDesktop-9.4.3.90-64-bit-en.msi"
+          $installerPath = Join-Path $env:RUNNER_TEMP "SimplySignDesktop.msi"
+          if (-not (Test-Path $installerPath -PathType Leaf)) {
+            & curl.exe --fail --location --retry 3 --output $installerPath $installerUrl
+            if ($LASTEXITCODE -ne 0) { throw "SimplySign Desktop download failed." }
+          }
+          $signature = Get-AuthenticodeSignature $installerPath
+          if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notmatch "(Asseco Data Systems|Certum)") {
+            throw "SimplySign Desktop's installer has an unexpected signature."
+          }
+          $process = Start-Process msiexec.exe -ArgumentList "/i", $installerPath, "/quiet", "/norestart", "ALLUSERS=1", "REBOOT=ReallySuppress" -Wait -PassThru
+          if ($process.ExitCode -notin @(0, 3010)) { throw "SimplySign Desktop's installer failed with exit code $($process.ExitCode)." }
+
+      - name: Connect to Certum SimplySign
+        shell: pwsh
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
+        run: |
+          ./.github/scripts/Connect-SimplySign.ps1 `
+            -Username $env:CERTUM_USERNAME `
+            -OtpUri $env:CERTUM_OTP_URI
+
+      - name: Sign programs, create MSI and ZIP, sign MSI
+        shell: pwsh
+        run: |
+          ./eng/sign.ps1 -Files build\coverslip.exe, build\coverslip-decoder.exe, build\pic.dll
+          ./eng/package.ps1 -Version $env:VERSION
+          ./eng/sign.ps1 -Files (Get-Item dist\*.msi).FullName
+
+      - name: Upload signed MSI and ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverslip-x64
+          path: |
+            dist/*.msi
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Create GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: sign
+    runs-on: windows-2025
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download signed MSI and ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: coverslip-x64
+          path: dist
+
+      - name: Create checksums and notes, publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content dist/SHA256SUMS.txt -Encoding utf8NoBOM
+
+          $notes = ".github/release-notes/$tag.md"
+          if (-not (Test-Path $notes)) {
+            $previous = git tag --sort=-version:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
+            $range = if ($previous) { "$previous..$tag" } else { $tag }
+            $notes = Join-Path $env:RUNNER_TEMP "release-notes.md"
+            @("## What's changed", "") + (git log $range --no-merges --format="- %s") | Set-Content $notes -Encoding utf8NoBOM
+          }
+          gh release create $tag (Get-ChildItem dist -File).FullName --verify-tag --title "Coverslip $tag" --notes-file $notes
+          if ($LASTEXITCODE) { throw "Creating the release failed." }

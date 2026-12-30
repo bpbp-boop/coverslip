@@ -1,0 +1,91 @@
+namespace coverslip_codec
+
+/// The first frame is decoded at open so `pic_gif_loops` has the loop count before the first `next`.
+struct GifState {
+    reader: image.GifReader,
+    first_delay_ms: u32,
+    first_pending: bool,
+}
+
+fn gif_caps() -> image.Caps {
+    image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 65536 }
+}
+
+/// Starts reading an animation. Returns an opaque handle, or 0 on failure.
+@export("pic_gif_open")
+pub fn pic_gif_open(bytes: [u8]) -> u64 {
+    match try image.gif_open(bytes, gif_caps()) {
+        .Ok(reader) => match try image.gif_next(bytes, mut reader) {
+            .Ok(.Some(frame)) => match std.hot.try_box_new(move GifState {
+                reader,
+                first_delay_ms: frame.delay_ms,
+                first_pending: true,
+            }) {
+                .Ok(handle) => handle,
+                .Err(_) => 0,
+            },
+            .Ok(.None) => 0,
+            .Err(_) => 0,
+        },
+        .Err(_) => 0,
+    }
+}
+
+/// Composes the next frame into `out` as premultiplied BGRA (exactly w * h * 4 bytes) and sets its delay.
+/// Returns 1 for a frame, 5 at the end of the animation, else an error code. `bytes` must be the slice passed to open.
+@export("pic_gif_next")
+pub fn pic_gif_next(handle: u64, bytes: [u8], mut delay_ms: u32, mut out: [u8]) -> i32 {
+    match std.hot.try_box_take<GifState>(handle) {
+        .Some(state) => {
+            let code = gif_next_frame(bytes, mut state, mut delay_ms, mut out)
+            let _ = std.hot.try_box_put<GifState>(handle, move state)
+            code
+        },
+        .None => MALFORMED,
+    }
+}
+
+fn gif_next_frame(bytes: [u8], mut state: GifState, mut delay_ms: u32, mut out: [u8]) -> i32 {
+    let width = state.reader.frame().w.to_u64()
+    let height = state.reader.frame().h.to_u64()
+    if out.len() != width * height * 4 {
+        return MALFORMED
+    }
+    if state.first_pending {
+        state.first_pending = false
+        delay_ms = state.first_delay_ms
+        premultiply_bgra(state.reader.frame().pixels, mut out)
+        return OK
+    }
+    match try image.gif_next(bytes, mut state.reader) {
+        .Ok(.Some(frame)) => {
+            delay_ms = frame.delay_ms
+            premultiply_bgra(state.reader.frame().pixels, mut out)
+            OK
+        },
+        .Ok(.None) => 5,
+        .Err(.Malformed) => MALFORMED,
+        .Err(.Unsupported) => UNSUPPORTED,
+        .Err(.PixelLimit { .. }) => TOO_LARGE,
+    }
+}
+
+/// Number of times to play: 0 means forever, 1 when the file doesn't say.
+@export("pic_gif_loops")
+pub fn pic_gif_loops(handle: u64) -> u32 {
+    let loops = std.hot.try_with_box<GifState, u32>(handle) { state =>
+        match state.reader.loop_count() {
+            .Some(n) => n,
+            .None => 1,
+        }
+    }
+    match loops {
+        .Some(n) => n,
+        .None => 1,
+    }
+}
+
+@export("pic_gif_close")
+pub fn pic_gif_close(handle: u64) {
+    let _ = std.hot.try_box_drop<GifState>(handle)
+}

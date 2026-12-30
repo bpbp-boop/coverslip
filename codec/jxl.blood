@@ -1,0 +1,62 @@
+namespace coverslip_codec
+
+/// Whether `bytes` starts as a bare JPEG XL codestream or an ISO container.
+priv fn jxl_bytes(bytes: [u8]) -> bool {
+    if bytes.len >= 2 && bytes[0] == 0xff && bytes[1] == 0x0a { return true }
+    bytes.len >= 12 && std.bytes.eq(bytes[0..12], b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
+}
+
+priv fn jxl_error_code(err: jxl.DecodeError) -> i32 {
+    match err {
+        .Malformed => MALFORMED,
+        .Unsupported => UNSUPPORTED,
+        .TooLarge => TOO_LARGE,
+    }
+}
+
+/// Same 16-byte header as pic_probe: u32 width, u32 height (little endian), u8 format (100 for JPEG XL), u8 channels, u8 alpha hint, zeros.
+/// The size is that of the upright image if the decoder applies orientation. Returns 2 when the bytes aren't JPEG XL.
+@export("pic_jxl_probe")
+pub fn pic_jxl_probe(bytes: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
+    if out.len < 16 { return MALFORMED }
+    if !jxl_bytes(bytes) { return UNSUPPORTED }
+    match try jxl.probe(bytes, max_pixels.to_u64()) {
+        .Ok(info) => {
+            for i in 0..16u64 { out[i] = 0 }
+            std.bytes.store_u32_le_slice(mut out, 0, info.width)
+            std.bytes.store_u32_le_slice(mut out, 4, info.height)
+            out[8] = 100
+            out[9] = 4
+            out[10] = 1
+            OK
+        },
+        .Err(err) => jxl_error_code(err),
+    }
+}
+
+/// Decodes the first frame into `out` as premultiplied BGRA, 8 bits, exactly w * h * 4 bytes.
+@export("pic_jxl_decode")
+pub fn pic_jxl_decode(bytes: [u8], mut out: [u8]) -> i32 {
+    if !jxl_bytes(bytes) { return UNSUPPORTED }
+    match try jxl.probe(bytes, image.MAX_RASTER_PIXELS) {
+        .Ok(info) => {
+            let pixels = info.width.to_u64() * info.height.to_u64()
+            if out.len % 4 != 0 || out.len / 4 != pixels { return MALFORMED }
+            let result: Result<jxl.Picture, jxl.DecodeError> = provide { std.tasks.PoolTasks } {
+                match try jxl.decode(bytes, image.MAX_RASTER_PIXELS) {
+                    .Ok(picture) => .Ok(picture),
+                    .Err(err) => .Err(err),
+                }
+            }
+            match result {
+                .Ok(picture) => {
+                    if picture.rgba.len() != out.len { return MALFORMED }
+                    premultiply_bgra(picture.rgba, mut out)
+                    OK
+                },
+                .Err(err) => jxl_error_code(err),
+            }
+        },
+        .Err(err) => jxl_error_code(err),
+    }
+}

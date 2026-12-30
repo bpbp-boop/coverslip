@@ -1,0 +1,77 @@
+namespace coverslip_codec.tests
+
+/// 3x2 straight RGBA, including opaque, semi-transparent and fully transparent pixels.
+priv fn webp_sample() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity_u8(24)
+    px.append_copy([
+        255, 0, 0, 255,
+        0, 255, 0, 128,
+        0, 0, 255, 0,
+        200, 100, 50, 255,
+        10, 20, 30, 64,
+        255, 255, 255, 128,
+    ])
+    px
+}
+
+test "WebP lossless round-trips straight RGBA exactly" {
+    let source = webp_sample()
+    let handle = coverslip_codec.pic_webp_encode(3, 2, source)
+    assert handle != 0
+    let size = coverslip_codec.pic_webp_size(handle)
+    assert size > 12
+    let encoded: Vec<u8> = Vec.filled(size, 0u8)
+    assert coverslip_codec.pic_webp_copy(handle, mut encoded.view_of_mut()) == 1
+    assert std.bytes.eq(encoded.view_of()[0..4], b"RIFF")
+    assert std.bytes.eq(encoded.view_of()[8..16], b"WEBPVP8L")
+    let decoded = image.decode(encoded, image.Caps.default())?
+    assert decoded.w == 3 && decoded.h == 2
+    assert std.bytes.eq(decoded.pixels, source)
+    coverslip_codec.pic_webp_close(handle)
+}
+
+test "WebP opaque image round-trips exactly" {
+    let source: Vec<u8> = Vec.with_capacity_u8(16)
+    source.append_copy([1, 2, 3, 255, 250, 128, 64, 255, 9, 8, 7, 255, 255, 255, 255, 255])
+    let handle = coverslip_codec.pic_webp_encode(2, 2, source)
+    assert handle != 0
+    let size = coverslip_codec.pic_webp_size(handle)
+    let encoded: Vec<u8> = Vec.filled(size, 0u8)
+    assert coverslip_codec.pic_webp_copy(handle, mut encoded.view_of_mut()) == 1
+    let decoded = image.decode(encoded, image.Caps.default())?
+    assert decoded.w == 2 && decoded.h == 2
+    assert std.bytes.eq(decoded.pixels, source)
+    coverslip_codec.pic_webp_close(handle)
+}
+
+test "WebP rejects bad dimensions and buffer sizes without trapping" {
+    let source = webp_sample()
+    assert coverslip_codec.pic_webp_encode(0, 2, source) == 0
+    assert coverslip_codec.pic_webp_encode(3, 0, source) == 0
+    assert coverslip_codec.pic_webp_encode(16_385, 1, source) == 0
+    assert coverslip_codec.pic_webp_encode(3, 2, source.view_of()[0..20]) == 0
+    let short: Vec<u8> = Vec.filled(4, 0u8)
+    let handle = coverslip_codec.pic_webp_encode(3, 2, source)
+    assert handle != 0
+    assert coverslip_codec.pic_webp_copy(handle, mut short.view_of_mut()) == 3
+    let size = coverslip_codec.pic_webp_size(handle)
+    let exact: Vec<u8> = Vec.filled(size - 1, 0u8)
+    assert coverslip_codec.pic_webp_copy(handle, mut exact.view_of_mut()) == 3
+    assert coverslip_codec.pic_webp_size(handle) == size
+    coverslip_codec.pic_webp_close(handle)
+}
+
+test "WebP invalid handles return errors without trapping" {
+    assert coverslip_codec.pic_webp_size(0) == 0
+    assert coverslip_codec.pic_webp_size(0xdead_beef_cafe) == 0
+    let out: Vec<u8> = Vec.filled(4, 0u8)
+    assert coverslip_codec.pic_webp_copy(0, mut out.view_of_mut()) == 3
+    assert coverslip_codec.pic_webp_copy(0xdead_beef_cafe, mut out.view_of_mut()) == 3
+    coverslip_codec.pic_webp_close(0)
+    let source = webp_sample()
+    let handle = coverslip_codec.pic_webp_encode(3, 2, source)
+    assert handle != 0
+    coverslip_codec.pic_webp_close(handle)
+    assert coverslip_codec.pic_webp_size(handle) == 0
+    assert coverslip_codec.pic_webp_copy(handle, mut out.view_of_mut()) == 3
+}

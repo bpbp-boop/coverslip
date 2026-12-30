@@ -1,0 +1,20 @@
+/// C ABI over blood's image codecs, linked into the sandboxed decoder process.
+Package {
+    name: "coverslip_codec"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep {
+            name: "jxl"
+            source: .Git {
+                url: "https://github.com/jfalava/jxl.blood.git"
+                rev: "ae30eaa2ba39f8e5672abd7bd1e0a5cdcb7a6731"
+                path: "jxl"
+            }
+            caps: [.Scheduler]
+        }
+    ]
+    ffi: Ffi { symbols: ["pic_*"] }
+}

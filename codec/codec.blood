@@ -1,0 +1,115 @@
+namespace coverslip_codec
+
+// A trapped export returns 0, so every real result is nonzero.
+const OK: i32 = 1
+const UNSUPPORTED: i32 = 2
+const MALFORMED: i32 = 3
+const TOO_LARGE: i32 = 4
+
+/// Writes `image.abi`'s 16-byte header record: width, height, format, channels, alpha hint.
+@export("pic_probe")
+pub fn pic_probe(bytes: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
+    image.abi.c_probe(bytes, max_pixels, mut out) + 1
+}
+
+/// Whether a JPEG, PNG or WebP carries EXIF or a colour profile: 1 yes, 2 no.
+@export("pic_has_metadata")
+pub fn pic_has_metadata(bytes: [u8]) -> i32 {
+    if has_metadata(bytes) { 1 } else { 2 }
+}
+
+priv fn has_metadata(d: [u8]) -> bool {
+    if d.len() > 4 && d[0] == 0xff && d[1] == 0xd8 {
+        let at: u64 = 2
+        while at + 4 <= d.len() && d[at] == 0xff {
+            let marker = d[at + 1]
+            if marker == 0xff {
+                at += 1  // fill byte
+            } else {
+                if marker == 0xe1 || marker == 0xe2 { return true }  // EXIF or XMP, ICC
+                if marker == 0xda { return false }  // pixels start here
+                at += 2 + d[at + 2].to_u64() * 256 + d[at + 3].to_u64()
+            }
+        }
+        return false
+    }
+    if d.len() > 20 && d[0] == 'R' && d[8] == 'W' {
+        return d[12] == 'V' && d[15] == 'X' && (d[20] & 0x28) != 0
+    }
+    if d.len() > 8 && d[0] == 0x89 && d[1] == 'P' {
+        let at: u64 = 8
+        while at + 8 <= d.len() {
+            let size = ((d[at].to_u64() * 256 + d[at + 1].to_u64()) * 256 + d[at + 2].to_u64()) * 256 + d[at + 3].to_u64()
+            let name = d[at + 4..at + 8]
+            if name == b"iCCP" || name == b"eXIf" { return true }
+            if name == b"IDAT" { return false }
+            at += size + 12
+        }
+    }
+    false
+}
+
+/// Decodes a JPEG at `eighths`/8 of its size (1, 2, 4 or 8) into `out`, as `pic_decode` does.
+/// Each side is rounded up.
+@export("pic_decode_jpeg")
+pub fn pic_decode_jpeg(bytes: [u8], eighths: u32, mut out: [u8]) -> i32 {
+    let options = image.JpegOptions { scale: eighths }
+    match try image.jpeg_decode_with(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }, options) {
+        .Ok(img) => {
+            if img.pixels.len() != out.len() { return MALFORMED }
+            opaque_bgra(img.pixels, mut out)
+            OK
+        },
+        .Err(.Malformed) => MALFORMED,
+        .Err(.Unsupported) => UNSUPPORTED,
+        .Err(.PixelLimit { .. }) => TOO_LARGE,
+    }
+}
+
+@overflow(wrap)
+priv fn opaque_bgra(src: [u8], mut dst: [u8]) {
+    let n = std.num.min(src.len(), dst.len()) / 4
+    for i in 0..n {
+        let at = i * 4
+        dst[at] = src[at + 2]
+        dst[at + 1] = src[at + 1]
+        dst[at + 2] = src[at]
+        dst[at + 3] = 255
+    }
+}
+
+/// Decodes into `out` as tightly packed premultiplied BGRA; `out` must hold exactly w * h * 4 bytes.
+@export("pic_decode")
+pub fn pic_decode(bytes: [u8], mut out: [u8]) -> i32 {
+    match try image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) {
+        .Ok(img) => {
+            if img.pixels.len() != out.len() { return MALFORMED }
+            premultiply_bgra(img.pixels, mut out)
+            OK
+        },
+        .Err(.Malformed) => MALFORMED,
+        .Err(.Unsupported) => UNSUPPORTED,
+        .Err(.PixelLimit { .. }) => TOO_LARGE,
+    }
+}
+
+@overflow(wrap)
+priv fn premultiply_bgra(src: [u8], mut dst: [u8]) {
+    let n = std.num.min(src.len(), dst.len()) / 4
+    for i in 0..n {
+        let at = i * 4
+        let a = src[at + 3].to_u32()
+        dst[at] = scale(src[at + 2].to_u32(), a)
+        dst[at + 1] = scale(src[at + 1].to_u32(), a)
+        dst[at + 2] = scale(src[at].to_u32(), a)
+        dst[at + 3] = a.to_u8()
+    }
+}
+
+/// Exact round(c * a / 255) for 8-bit inputs.
+@inline(always)
+@overflow(wrap)
+priv fn scale(c: u32, a: u32) -> u8 {
+    let t = c * a + 128
+    ((t + (t >> 8)) >> 8).to_u8()
+}

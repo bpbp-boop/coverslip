@@ -1,0 +1,96 @@
+namespace coverslip_codec.tests
+
+/// 3x2 RGBA, straight alpha, colours chosen to exercise premultiplication.
+priv fn sample_rgba() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity_u8(24)
+    px.append_copy([
+        255, 0, 0, 255,
+        0, 255, 0, 128,
+        0, 0, 255, 0,
+        200, 100, 50, 255,
+        10, 20, 30, 64,
+        255, 255, 255, 128,
+    ])
+    px
+}
+
+priv fn jxl_file() -> Vec<u8> fails { jxl.Error } {
+    provide { std.tasks.Tasks.Deterministic } { jxl.encode(sample_rgba(), 3, 2, 0.0, b"")? }
+}
+
+/// A bare codestream whose header claims 10000x10000 pixels.
+priv fn huge_header() -> Vec<u8> {
+    let bits = jxl.BitWriter.new()
+    bits.write(16, 0x0aff)
+    bits.write(1, 0) // not small
+    bits.write(2, 2) // height uses 18 bits
+    bits.write(18, 9999) // + 1 = 10000
+    bits.write(3, 1) // width equals height
+    bits.write(1, 1) // default metadata
+    bits.write(1, 1) // default transform
+    bits.finish()
+}
+
+test "JXL lossless picture decodes to premultiplied BGRA" {
+    let file = jxl_file()?
+    assert file[0] == 0xff && file[1] == 0x0a
+    let header: Vec<u8> = Vec.filled(16, 0u8)
+    assert coverslip_codec.pic_jxl_probe(file, 6, mut header.view_of_mut()) == 1
+    assert header[0] == 3 && header[1] == 0 && header[4] == 2 && header[5] == 0
+    assert header[8] == 100 && header[9] == 4 && header[10] == 1
+    assert std.bytes.eq(header[11..16], b"\x00\x00\x00\x00\x00")
+
+    let out: Vec<u8> = Vec.filled(24, 0u8)
+    assert coverslip_codec.pic_jxl_decode(file, mut out.view_of_mut()) == 1
+    assert std.bytes.eq(out, b"\x00\x00\xff\xff\x00\x80\x00\x80\x00\x00\x00\x00\x32\x64\xc8\xff\x08\x05\x03\x40\x80\x80\x80\x80")
+}
+
+test "JXL non-JXL bytes are unsupported" {
+    let header: Vec<u8> = Vec.filled(16, 0u8)
+    let out: Vec<u8> = Vec.filled(24, 0u8)
+    let garbage: Vec<u8> = Vec.with_capacity_u8(16)
+    garbage.push_bytes(b"not a jxl file")
+    assert coverslip_codec.pic_jxl_probe(garbage, 6, mut header.view_of_mut()) == 2
+    assert coverslip_codec.pic_jxl_decode(garbage, mut out.view_of_mut()) == 2
+    assert coverslip_codec.pic_jxl_probe(b"\x89PNG\r\n\x1a\n", 6, mut header.view_of_mut()) == 2
+    assert coverslip_codec.pic_jxl_probe(b"", 6, mut header.view_of_mut()) == 2
+    assert coverslip_codec.pic_jxl_decode(b"", mut out.view_of_mut()) == 2
+    assert coverslip_codec.pic_jxl_decode(b"\xff", mut out.view_of_mut()) == 2
+    assert coverslip_codec.pic_jxl_probe(b"\xff", 6, mut header.view_of_mut()) == 2
+}
+
+test "JXL truncated input returns an error without trapping" {
+    let file = jxl_file()?
+    let out: Vec<u8> = Vec.filled(24, 0u8)
+    let header: Vec<u8> = Vec.filled(16, 0u8)
+    for n in 0..file.len() {
+        let cut = file[0..n].to_vec()
+        let rc = coverslip_codec.pic_jxl_decode(cut, mut out.view_of_mut())
+        assert rc == 2 || rc == 3
+        let probed = coverslip_codec.pic_jxl_probe(cut, 6, mut header.view_of_mut())
+        assert probed >= 1 && probed <= 4
+    }
+}
+
+test "JXL wrong-sized output returns an error" {
+    let file = jxl_file()?
+    let small: Vec<u8> = Vec.filled(20, 0u8)
+    assert coverslip_codec.pic_jxl_decode(file, mut small.view_of_mut()) == 3
+    let big: Vec<u8> = Vec.filled(28, 0u8)
+    assert coverslip_codec.pic_jxl_decode(file, mut big.view_of_mut()) == 3
+    let odd: Vec<u8> = Vec.filled(25, 0u8)
+    assert coverslip_codec.pic_jxl_decode(file, mut odd.view_of_mut()) == 3
+    let empty: Vec<u8> = Vec.with_capacity_u8(0)
+    assert coverslip_codec.pic_jxl_decode(file, mut empty.view_of_mut()) == 3
+}
+
+test "JXL over-limit size returns too large" {
+    let file = jxl_file()?
+    let header: Vec<u8> = Vec.filled(16, 0u8)
+    assert coverslip_codec.pic_jxl_probe(file, 5, mut header.view_of_mut()) == 4
+    assert coverslip_codec.pic_jxl_probe(file, 6, mut header.view_of_mut()) == 1
+    let huge = huge_header()
+    assert coverslip_codec.pic_jxl_probe(huge, 67_108_864, mut header.view_of_mut()) == 4
+    let out: Vec<u8> = Vec.filled(24, 0u8)
+    assert coverslip_codec.pic_jxl_decode(huge, mut out.view_of_mut()) == 4
+}

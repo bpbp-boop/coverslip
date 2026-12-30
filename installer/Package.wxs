@@ -1,0 +1,57 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Always in Program Files: app containers may read it, and other programs can't replace what's in it. -->
+  <Package
+    Name="Coverslip"
+    Manufacturer="Coverslip"
+    Version="$(ProductVersion)"
+    UpgradeCode="9C2E3A57-52C4-4C0B-8E3B-0B6C2B7D4F18"
+    Scope="perMachine"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Windows Installer reports Windows 11 as an older version, so ask the registry. -->
+    <Property Id="WINDOWSBUILD">
+      <RegistrySearch Id="WindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" />
+    </Property>
+    <Launch Condition="Installed OR WINDOWSBUILD &gt;= 22000" Message="[ProductName] needs Windows 11." />
+
+    <Icon Id="Coverslip.ico" SourceFile="..\app\coverslip.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Coverslip.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/bpbp-boop/coverslip" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/bpbp-boop/coverslip/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Coverslip" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Files Include="!(bindpath.Payload)\**" Directory="INSTALLFOLDER">
+      <Exclude Files="!(bindpath.Payload)\coverslip.exe" />
+    </Files>
+
+    <Component Directory="INSTALLFOLDER">
+      <File Id="Viewer" Source="!(bindpath.Payload)\coverslip.exe" KeyPath="yes">
+        <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Coverslip" Icon="Coverslip.ico" WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+      </File>
+      <!-- Offers Coverslip for image files. The user's current choices stay as they are. -->
+      <RegistryValue Root="HKLM" Key="Software\Classes\Coverslip.Image" Value="Image" Type="string" />
+      <!-- Files without a thumbnail keep the plain picture icon of Windows. -->
+      <RegistryValue Root="HKLM" Key="Software\Classes\Coverslip.Image\DefaultIcon" Value="[System64Folder]imageres.dll,-72" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Coverslip.Image\shell\open\command" Value="&quot;[#Viewer]&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Coverslip\Capabilities" Name="ApplicationName" Value="Coverslip" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Coverslip\Capabilities" Name="ApplicationDescription" Value="A light and safe image viewer" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="Coverslip" Value="Software\Coverslip\Capabilities" Type="string" />
+    </Component>
+    <ComponentRef Id="FileTypes" />
+
+    <!-- Settings and the sandbox's profile belong to the user, so the viewer removes them. Not during an upgrade. -->
+    <CustomAction Id="ForgetUser" FileRef="Viewer" ExeCommand="--unregister" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ForgetUser" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
