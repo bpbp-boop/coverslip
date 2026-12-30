@@ -8,7 +8,7 @@ priv const ENC_MAX_WEBP_SIDE: u32 = 16384u32
 priv const ENC_MAX_WEBP_PIXELS: u64 = 67_108_864u64
 priv const ENC_MAX_METADATA_BYTES: u64 = 67_108_864u64
 priv const ENC_MAX_DWORD: u64 = 0xffffffffu64
-priv const ENC_MAX_PIXELS: u64 = 1_073_741_823u64  // keeps 4 * pixels within a UINT buffer size
+pub const ENC_MAX_PIXELS: u64 = 134_217_728u64  // 512 MiB of 32-bit pixels, inside the decoder's 2 GiB job
 priv const ENC_MAX_PROFILE_BYTES: u32 = 67_108_864u32
 
 priv const ENC_S_OK: i32 = 0i32
@@ -1541,6 +1541,14 @@ pub fn encode_image(wic: u64, pixels: u64, profile: u64, original: u64, format: 
         return ENC_E_INVALIDARG
     }
     if format < 1u32 || format > 5u32 { return ENC_E_INVALIDARG }
+    let width = 0u32
+    let height = 0u32
+    let hr_size = EncodeApi.v_source_get_size(enc_slot(pixels, 3u64), pixels, mut width, mut height)
+    if hr_size < 0i32 { return hr_size }
+    if width == 0u32 || height == 0u32 || width > 0x7fffffffu32 || height > 0x7fffffffu32
+        || width.to_u64() * height.to_u64() > ENC_MAX_PIXELS {
+        return ENC_ERR_IMAGESIZEOUTOFRANGE
+    }
     if format == 3u32 { return enc_encode_webp(wic, pixels, profile, file) }
 
     let display = if format == 5u32 {

@@ -95,7 +95,14 @@ Each decoder is limited to **one process and 2 GiB** in a Windows job. The viewe
 - The [smoke test](eng/smoke.ps1) opened PNG, JPEG and TIFF files in the installed viewer. It read the live PNG decoder's Windows token and verified an AppContainer with **0 capabilities**. It then waited for the idle decoder to exit and rotated the still-visible picture in both directions.
 - Regression tests cover the codecs, image transforms and viewer/decoder protocol. They include error handling for truncated GIF, JPEG and JPEG XL data, oversized JPEG XL dimensions, incorrect buffer sizes and invalid handles. These are not CVE tests.
 
-**Security corpus status:** The previous IrfanView-related corpus was run against the older C++ host, **not rerun against the Blood port**. Its results don't carry over. The checks above verify specific behavior and containment, not immunity to IrfanView CVEs or other vulnerabilities.
+**Security corpus status:** The IrfanView-related corpus was rerun against the Blood port on 2026-12-31:
+
+- **3,355 public corpus files** from bmpsuite, PngSuite, Pillow, image-rs and go-fuzz: 1,837 accepted, 1,518 refused, no crashes or calls over 10 seconds.
+- **23 reconstructed IrfanView CVE cases and 8 downloaded proof-of-concept files**: none crashed; 19 reconstructed cases and all 8 files were refused, and 4 cases were handled without crashing.
+- **Generated mutations**: a 10-minute run found one contained decoder crash in a TIFF mutation at the PNG-save stage; a hostile 16,777,248 × 24 WIC raster drove the encoder near the 2 GiB job limit. Saves are now capped at 134,217,728 pixels (512 MiB at 32 bits). The post-fix 10-minute run processed 132,680 mutations across 14 formats with **0 crashes** (76,709 accepted, 55,971 refused).
+- **Sandbox probes** denied file, registry, network, process, executable-memory and user-folder DLL access; the clipboard could be opened but exposed no data. **DLL planting** beside the executables or in the current directory did not load `USERENV`, `dwmapi`, `UxTheme` or `WS2_32`. A fake decoder returning out-of-range statuses or sizes, short replies, early exits or hanging did not crash the viewer; the 60-second call limit ended the hung call.
+
+These checks establish specific behavior and containment, not immunity to IrfanView CVEs or other vulnerabilities.
 
 ## Building
 

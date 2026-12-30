@@ -1234,6 +1234,11 @@ priv fn dc_save(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { Dec
         let _ = DecodeApi.close_handle(file)
         return DC_STATUS_OK
     }
+    if req.source.w == 0u32 || req.source.h == 0u32
+        || req.source.w.to_u64() * req.source.h.to_u64() > ENC_MAX_PIXELS {
+        let _ = DecodeApi.close_handle(file)
+        return DC_STATUS_TOO_LARGE
+    }
     let status = if dc_source_ready(s) && dc_inside_edit(req.source, s.edit) {
         dc_ensure_view(mut s, 8u32, wic)
     } else {
