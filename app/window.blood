@@ -62,6 +62,12 @@ extern service MainApi {
     fn release() -> i32 = "ReleaseCapture"
     fn client_point(hwnd: u64, mut p: WindowPoint) -> i32 = "ScreenToClient"
     fn screen_point(hwnd: u64, mut p: WindowPoint) -> i32 = "ClientToScreen"
+    fn menu_bar() -> u64 = "CreateMenu"
+    fn set_menu(hwnd: u64, menu: u64) -> i32 = "SetMenu"
+    fn menu_count(menu: u64) -> i32 = "GetMenuItemCount"
+    fn menu_id(menu: u64, index: i32) -> u32 = "GetMenuItemID"
+    fn enable_menu(menu: u64, id: u32, flags: u32) -> i32 = "EnableMenuItem"
+    fn check_menu(menu: u64, id: u32, flags: u32) -> u32 = "CheckMenuItem"
     fn popup() -> u64 = "CreatePopupMenu"
     fn append(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
     fn choose(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, hwnd: u64, rect: u64) -> u32 = "TrackPopupMenu"
@@ -130,9 +136,11 @@ priv fn toggle_fullscreen(mut s: Viewer) needs { MainApi } {
         let m = MonitorBounds {}
         if MainApi.bounds(MainApi.monitor(hwnd, 2), mut m) == 0 || MainApi.get_placement(hwnd, mut s.placement) == 0 { return }
         let r = m.screen
+        if MainApi.set_menu(hwnd, 0) == 0 { return }
         let _ = MainApi.set(hwnd, -16, style & 0xffffffffff30ffff)
         let _ = MainApi.set_pos(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x220)
     } else {
+        if MainApi.set_menu(hwnd, s.menu) == 0 { return }
         let _ = MainApi.set(hwnd, -16, style | FRAME)
         let _ = MainApi.place(hwnd, s.placement)
         let _ = MainApi.set_pos(hwnd, 0, 0, 0, 0, 0, 0x227)
@@ -148,7 +156,7 @@ priv fn toggle_slides(mut s: Viewer) needs { MainApi } {
     else { let _ = MainApi.cancel(s.v.hwnd, SLIDE_TIMER) }
 }
 
-priv fn create_window() -> u64 needs { MainApi } {
+priv fn create_window(menu: u64) -> u64 needs { MainApi } {
     let instance = MainApi.instance(0)
     let title = wire.wide("Coverslip")
     let name = Vec.filled(title.len(), 0u16)
@@ -156,7 +164,7 @@ priv fn create_window() -> u64 needs { MainApi } {
                            icon: MainApi.icon(instance, 1), name: MainApi.copy_name(mut name, title) }
     let atom = MainApi.register(wc)
     if atom == 0 { return 0 }
-    MainApi.create(0x10, atom.to_u64(), name, FRAME.to_u32(), -2147483648, -2147483648, 1200, 800, 0, 0, instance, 0)
+    MainApi.create(0x10, atom.to_u64(), name, FRAME.to_u32(), -2147483648, -2147483648, 1200, 800, 0, menu, instance, 0)
 }
 
 priv fn run_viewer(arg: str) -> u8 needs { MainApi, Files, Client, LoaderApi, View, std.Unsafe } {
@@ -170,8 +178,14 @@ priv fn run_viewer(arg: str) -> u8 needs { MainApi, Files, Client, LoaderApi, Vi
     let _ = MainApi.dpi(-4)
     let s = Viewer {}
     if !loader_start(mut s.loader) { return 1 }
-    let hwnd = create_window()
-    if hwnd == 0 { loader_stop(mut s.loader); return 1 }
+    s.menu = create_menu_bar()
+    if s.menu == 0 { loader_stop(mut s.loader); return 1 }
+    let hwnd = create_window(s.menu)
+    if hwnd == 0 {
+        let _ = MainApi.free_menu(s.menu)
+        loader_stop(mut s.loader)
+        return 1
+    }
     s.v.hwnd = hwnd
     attribute(hwnd, 20, 1)
     let maximized = restore_window(hwnd)
@@ -195,6 +209,8 @@ priv fn run_viewer(arg: str) -> u8 needs { MainApi, Files, Client, LoaderApi, Vi
         let _ = MainApi.dispatch(m)
     }
     if std.hot.try_box_into_inner<Viewer>(id) is .Some(last) {
+        // Windows destroys attached menus with their window. Full screen detaches ours.
+        if last.fullscreen { let _ = MainApi.free_menu(last.menu) }
         loader_stop(mut last.loader)
         view_clear(mut last.v)
         forget_temporary(mut last)

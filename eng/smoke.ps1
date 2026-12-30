@@ -59,6 +59,15 @@ try {
         $viewer = Start-Process $Exe -ArgumentList "`"$file`"" -PassThru
         try {
             Wait-Picture $viewer "$name - 640 x 400 - Coverslip"
+            if ($format -eq 'Jpeg') {
+                # The caption button goes through DefWindowProc, which sends WM_CLOSE
+                # synchronously. Posting WM_CLOSE directly would miss a reentrancy bug.
+                [void][CoverslipSmoke]::PostMessageW($viewer.MainWindowHandle, 0x112, [IntPtr]0xf060, [IntPtr]0)
+                if (-not $viewer.WaitForExit(5000) -or $viewer.ExitCode -ne 0) {
+                    throw 'The window Close command did not exit cleanly.'
+                }
+                'ok: window Close command'
+            }
             if ($format -eq 'Png') {
                 $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($viewer.Id) AND Name='coverslip-decoder.exe'"
                 if (-not $child) { throw 'Expected a running decoder.' }

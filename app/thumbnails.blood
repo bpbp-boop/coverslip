@@ -6,6 +6,7 @@ namespace coverslip
 
 const THUMBS_WM_RESULT: u32 = 0x8003u32  // WM_APP + 3
 const THUMBS_WM_RELAYOUT: u32 = 0x8004u32  // WM_APP + 4
+const THUMBS_WM_LEAVE: u32 = 0x8005u32
 
 const THUMBS_CELL_EMPTY: u32 = 0u32
 const THUMBS_CELL_QUEUED: u32 = 1u32
@@ -1525,7 +1526,17 @@ fn thumbs_window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
     }
 }
 
-priv fn thumbs_parent_dispatch(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { Thumbs } {
+priv fn thumbs_parent_dispatch(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { Thumbs, MainApi } {
+    // Finish the modal loop before asking the owner to act on its current file.
+    if msg == 16 || (msg == 0x111 && lp == 0) {
+        let id = if msg == 16 { EXIT.to_u64() } else { wp & 65535 }
+        let _ = Thumbs.post_message_w(hwnd, THUMBS_WM_LEAVE, id, 0)
+        return 0
+    }
+    if msg == 0x117 && (lp >> 16) == 0 {
+        update_thumbnail_menu(wp)
+        return 0
+    }
     let old_name = thumbs_prop_old_name()
     let old = Thumbs.get_prop_w(hwnd, old_name[0..32])
     if msg == THUMBS_WM_SIZE {
@@ -1555,7 +1566,7 @@ priv fn thumbs_parent_dispatch(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 nee
 
 @c_fn("coverslip_thumbs_parent_proc")
 fn thumbs_parent_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
-    provide { Thumbs } {
+    provide { Thumbs, MainApi } {
         thumbs_parent_dispatch(hwnd, msg, wp, lp)
     }
 }
@@ -1730,6 +1741,7 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
     loop {
         let r = Thumbs.get_message_w(mut messages, 0u64, 0u32, 0u32)
         if r <= 0i32 { break }
+        if messages.hwnd == owner && messages.id == THUMBS_WM_LEAVE { break }
         let _ = Thumbs.translate_message(messages)
         let _ = Thumbs.dispatch_message_w(messages)
     }
@@ -1801,6 +1813,9 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
         std.hot.box_put<ThumbsState>(handle, move s)
     }
     let _ = std.hot.try_box_drop<ThumbsState>(handle)
+    if messages.id == THUMBS_WM_LEAVE && messages.wp != THUMBNAILS.to_u64() {
+        let _ = Thumbs.post_message_w(owner, 0x111, messages.wp, 0)
+    }
     selected
 }
 

@@ -1,0 +1,125 @@
+namespace coverslip
+
+// Both menus dispatch the same commands as the keyboard.
+
+priv const MENU_STRING: u32 = 0x0000u32
+priv const MENU_GRAYED: u32 = 0x0001u32
+priv const MENU_CHECKED: u32 = 0x0008u32
+priv const MENU_POPUP: u32 = 0x0010u32
+priv const MENU_SEPARATOR: u32 = 0x0800u32
+priv const MENU_NO_ID: u32 = 0xFFFFFFFFu32
+
+// One label per command ID, shared by the menu bar and the right-click menu. Shortcut text matches
+// shortcut() in events.blood.
+priv fn label(id: u32) -> str {
+    if id == OPEN { return "&Open...\tCtrl+O" }
+    if id == SAVE { return "&Save\tCtrl+S" }
+    if id == SAVE_AS { return "Save &as...\tCtrl+Shift+S" }
+    if id == RELOAD { return "&Reload\tF5" }
+    if id == EXIT { return "E&xit\tAlt+F4" }
+    if id == UNDO { return "&Undo\tCtrl+Z" }
+    if id == REDO { return "Re&do\tCtrl+Shift+Z" }
+    if id == COPY { return "&Copy\tCtrl+C" }
+    if id == PASTE { return "&Paste\tCtrl+V" }
+    if id == SELECT_ALL { return "Select a&ll\tCtrl+A" }
+    if id == DESELECT { return "Deselec&t\tEsc" }
+    if id == CROP { return "Crop to selectio&n\tCtrl+Y" }
+    if id == RESIZE { return "Resi&ze...\tCtrl+R" }
+    if id == LEFT { return "Rotate &left\tL" }
+    if id == RIGHT { return "&Rotate right\tR" }
+    if id == FLIP_H { return "Flip &horizontally\tH" }
+    if id == FLIP_V { return "Flip &vertically\tV" }
+    if id == PREVIOUS { return "&Previous\tLeft" }
+    if id == NEXT { return "&Next\tRight" }
+    if id == ZOOM_IN { return "Zoom &in\t+" }
+    if id == ZOOM_OUT { return "Zoom &out\t-" }
+    if id == ACTUAL { return "&Actual size\t1" }
+    if id == FIT { return "&Fit to window\t0" }
+    if id == FULL { return "F&ull screen\tF11" }
+    if id == THUMBNAILS { return "&Thumbnails\tT" }
+    if id == SLIDES { return "Slidesho&w\tW" }
+    if id == BATCH { return "&Batch convert or rename...\tB" }
+    if id == DELETE { return "Move to Recycle B&in\tDel" }
+    ""
+}
+
+priv fn checked(s: Viewer, id: u32) -> bool {
+    if id == FULL { return s.fullscreen }
+    if id == SLIDES { return s.slideshow }
+    if id == FIT { return s.v.width != 0 && s.v.fit }
+    if id == ACTUAL { return s.v.width != 0 && !s.v.fit && s.v.zoom == 1.0 }
+    false
+}
+
+priv fn submenu(ids: [u32]) -> u64 needs { MainApi } {
+    let menu = MainApi.popup()
+    if menu == 0 { return 0 }
+    for id in ids {
+        let flags = if id == 0 { MENU_SEPARATOR } else { MENU_STRING }
+        if MainApi.append(menu, flags, id.to_u64(), wire.wide(label(id))) == 0 {
+            let _ = MainApi.free_menu(menu)
+            return 0
+        }
+    }
+    menu
+}
+
+priv fn add_submenu(bar: u64, title: str, ids: [u32]) -> bool needs { MainApi } {
+    let menu = submenu(ids)
+    if menu == 0 { return false }
+    if MainApi.append(bar, MENU_POPUP, menu, wire.wide(title)) == 0 {
+        let _ = MainApi.free_menu(menu)
+        return false
+    }
+    true
+}
+
+priv fn create_menu_bar() -> u64 needs { MainApi } {
+    let bar = MainApi.menu_bar()
+    if bar == 0 { return 0u64 }
+    if !add_submenu(bar, "&File", [OPEN, SAVE, SAVE_AS, 0, RELOAD, 0, EXIT])
+        || !add_submenu(bar, "&Edit", [UNDO, REDO, 0, COPY, PASTE, 0, SELECT_ALL, DESELECT])
+        || !add_submenu(bar, "&Image", [LEFT, RIGHT, FLIP_H, FLIP_V, 0, CROP, RESIZE])
+        || !add_submenu(bar, "&View", [PREVIOUS, NEXT, 0, ZOOM_IN, ZOOM_OUT, 0, ACTUAL, FIT, 0, FULL])
+        || !add_submenu(bar, "&Browse", [THUMBNAILS, SLIDES, BATCH, 0, DELETE]) {
+        let _ = MainApi.free_menu(bar)
+        return 0u64
+    }
+    bar
+}
+
+// WM_INITMENUPOPUP passes the submenu about to open, so refresh only that submenu's commands.
+priv fn update_menu(s: Viewer, menu: u64) needs { MainApi, Clipboard, std.Unsafe } {
+    if menu == 0 { return }
+    for i in 0i32..MainApi.menu_count(menu) {
+        let id = MainApi.menu_id(menu, i)
+        if id == MENU_NO_ID || id == 0 { continue }
+        let _ = MainApi.enable_menu(menu, id, if enabled(s, id) { 0 } else { MENU_GRAYED })
+        let _ = MainApi.check_menu(menu, id, if checked(s, id) { MENU_CHECKED } else { 0 })
+    }
+}
+
+// The selection in the grid may not be the file that owns the edit history.
+priv fn update_thumbnail_menu(menu: u64) needs { MainApi } {
+    for i in 0i32..MainApi.menu_count(menu) {
+        let id = MainApi.menu_id(menu, i)
+        if id == MENU_NO_ID || id == 0 { continue }
+        let active = id == THUMBNAILS || id == OPEN || id == EXIT || id == BATCH
+        let _ = MainApi.enable_menu(menu, id, if active { 0 } else { MENU_GRAYED })
+        let _ = MainApi.check_menu(menu, id, if id == THUMBNAILS { MENU_CHECKED } else { 0 })
+    }
+}
+
+priv fn create_context_menu(s: Viewer) -> u64 needs { MainApi, Clipboard, std.Unsafe } {
+    let menu = submenu([
+        OPEN, SAVE, SAVE_AS, 0u32,
+        COPY, PASTE, SELECT_ALL, 0u32,
+        UNDO, REDO, 0u32,
+        CROP, RESIZE, LEFT, RIGHT, FLIP_H, FLIP_V, 0u32,
+        ACTUAL, FIT, FULL, 0u32,
+        THUMBNAILS, SLIDES, BATCH, 0u32,
+        DELETE, EXIT,
+    ])
+    update_menu(s, menu)
+    menu
+}

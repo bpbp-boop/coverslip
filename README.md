@@ -18,7 +18,7 @@ To open images with Coverslip by default, choose it in **Settings → Apps → D
 
 ## Keys
 
-Right-click for a menu of everything.
+Use **File**, **Edit**, **Image**, **View** and **Browse** on the menu bar, or right-click the picture. Full screen hides the title and menu bars; press `F11` to bring them back.
 
 | Keys | Action |
 |---|---|
@@ -38,7 +38,7 @@ Right-click for a menu of everything.
 
 ### Launch speed vs IrfanView
 
-**Time from starting the app to seeing the picture**, in milliseconds. Both installed viewers displayed the same 960 × 720 photo at 100% in a **1184 × 759 client area**. Lower times are better. Speedup is IrfanView's median divided by Coverslip's.
+**Time from starting the app to seeing the picture**, in milliseconds. Coverslip 0.1.0 and IrfanView displayed the same 960 × 720 photo at 100% in a **1184 × 759 client area**. Lower times are better. Speedup is IrfanView's median divided by Coverslip's.
 
 | Format | Coverslip | IrfanView 4.67 x64 | Speedup |
 |---|---:|---:|---:|
@@ -119,7 +119,7 @@ $env:BLOOD_CC = (Resolve-Path .tools/llvm/bin/clang.exe).Path
 ./build/compare.exe C:\Photos\picture.heic C:\Photos\picture.avif
 ```
 
-For the matched comparison, use a 960 × 720 still and a separate `C:\Temp\iv-bench\i_view64.ini` with `CRW_Preview=0` and `CRW_HALF=0` under `[Plugins]`. Switches apply to the viewer immediately before them. Check that the reported client sizes match; Windows scaling and saved window positions can affect them.
+For the matched comparison, use a 960 × 720 still and a separate `C:\Temp\iv-bench\i_view64.ini` with `CRW_Preview=0` and `CRW_HALF=0` under `[Plugins]`. Switches apply to the viewer immediately before them. Adjust IrfanView's `/display` height until the reported client sizes match. The menu bar added after 0.1.0, Windows scaling and saved window sizes can affect them.
 
 ## License
 

@@ -12,6 +12,7 @@ struct Viewer {
     selecting: bool = false
     slideshow: bool = false
     fullscreen: bool = false
+    menu: u64 = 0
     cloaked: bool = false
     placement: Placement = Placement {}
 }
@@ -173,7 +174,7 @@ priv fn copy_selection(mut s: Viewer) needs { MainApi, Clipboard, Client, Loader
     let _ = MainApi.set_cursor(cursor)
 }
 
-// Stable menu IDs are also used by the keyboard. The menu is built only on right click.
+// The menu bar, context menu and keyboard share one set of commands.
 const OPEN: u32 = 1
 const SAVE: u32 = 2
 const SAVE_AS: u32 = 3
@@ -212,7 +213,7 @@ priv fn enabled(s: Viewer, id: u32) -> bool needs { Clipboard, std.Unsafe } {
     if s.history.len() == 0 { return false }
     if id == UNDO { return s.current > 0 }
     if id == REDO { return s.current + 1 < s.history.len() }
-    if id == CROP { return s.v.selection.w != 0 }
+    if id == CROP || id == DESELECT { return s.v.selection.w != 0 }
     if id == SAVE { return dirty(s) }
     true
 }
