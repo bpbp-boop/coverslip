@@ -9,12 +9,11 @@ const LOADER_DRAFT_PIXELS: u64 = 30000000u64
 const LOADER_WAIT_INFINITE: u32 = 0xFFFFFFFFu32
 const LOADER_WAIT_TIMEOUT: u32 = 258u32
 const LOADER_RESULT_MESSAGE: u32 = 0x8001u32
+const LOADER_RESULT_TIMER: u64 = 5u64
 const LOADER_INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
 const LOADER_STATUS_OK: u32 = 0u32
 const LOADER_STATUS_IO: u32 = 4u32
 const LOADER_STATUS_CRASHED: u32 = 5u32
-const LOADER_WORK_SAVE: u32 = 1u32
-const LOADER_WORK_COPY: u32 = 2u32
 const LOADER_BACKGROUND: u32 = 28u32
 const LOADER_PNG_FORMAT: u32 = 2u32
 
@@ -41,6 +40,7 @@ extern service LoaderApi {
     fn leave_critical_section(cs: u64) = "LeaveCriticalSection"
     fn delete_critical_section(cs: u64) = "DeleteCriticalSection"
     fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn set_timer(hwnd: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer"
     fn get_client_rect(hwnd: u64, mut rect: LoaderRect) -> i32 = "GetClientRect"
     fn get_temp_path2_w(capacity: u32, @ptr mut buffer: [u16]) -> u32 = "GetTempPath2W"
     fn get_temp_file_name_w(@ptr folder: [u16], @ptr prefix: [u16], unique: u32, @ptr mut path: [u16]) -> u32 =
@@ -55,11 +55,19 @@ extern service LoaderApi {
     fn thread_proc_sym() -> std.ffi.CFn<fn(u64) -> u32>
 }
 
+@derive(Copy, Eq)
+pub enum LoaderResultKind {
+    Open,
+    Edit,
+    Refresh,
+    Frame,
+    Work,
+}
+
 // One result for the UI thread. The caller owns overview/detail and frees unused ones with pixels_free.
 pub struct LoaderResult {
     pub generation: u64 = 0u64
-    pub opened: bool = false
-    pub edited: bool = false
+    pub kind: LoaderResultKind = .Refresh
     pub status: u32 = 0u32
     pub width: u32 = 0u32
     pub height: u32 = 0u32
@@ -67,6 +75,8 @@ pub struct LoaderResult {
     pub detail: Pixels = Pixels {}
     pub r#region: wire.Region = wire.Region {}
     pub delay_ms: u32 = 0u32
+    pub requested_overview: Option<wire.Size> = .None
+    pub requested_detail: Option<LoaderDetail> = .None
 }
 
 // Empty until loader_start; all fields are handles into state owned by the loader's worker.
@@ -85,21 +95,87 @@ pub struct LoaderDetail {
     pub size: wire.Size = wire.Size {}
 }
 
-@derive(std.Default)
-priv struct LoaderJobs {
-    path: Option<str> = .None
-    edit: wire.Edit = wire.Edit {}
-    has_edit: bool = false
-    detail: LoaderDetail = LoaderDetail {}
-    has_detail: bool = false
-    overview: wire.Size = wire.Size {}
-    has_overview: bool = false
-    next_frame: bool = false
-    work: u32 = 0u32
-    work_file: u64 = 0u64
-    work_part: wire.Region = wire.Region {}
-    work_format: u32 = 0u32
-    work_quality: u32 = 0u32
+@derive(Copy, Eq)
+priv enum LoaderLife {
+    Running,
+    Stopping,
+}
+
+@derive(Copy, Eq)
+priv enum LoaderWake {
+    Stopping,
+    Idle,
+    Pending,
+}
+
+@derive(Copy, Eq)
+priv enum DecoderResidency {
+    Parked,
+    ActiveClosed,
+    Open,
+    Animated,
+}
+
+@derive(Copy, Eq)
+priv enum LoaderOpenOutcome {
+    Skipped,
+    Explicit,
+    Restored,
+    Replaced,
+    ReopenFailed,
+}
+
+@derive(Copy, Eq)
+priv enum LoaderRenderMode {
+    Final,
+    Draft,
+}
+
+@derive(Copy, Eq)
+priv enum LoaderWorkJob {
+    None,
+    Save { file: u64, part: wire.Region, format: u32, quality: u32 },
+    Copy { part: wire.Region },
+}
+
+priv struct LoaderWorkDone {
+    pub status: u32 = LOADER_STATUS_CRASHED
+    pub pixels: Pixels = Pixels {}
+    pub png: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv enum LoaderWorkPhase {
+    Idle,
+    Pending,
+    Ready,
+}
+
+priv struct LoaderWorkSlot {
+    pub phase: LoaderWorkPhase = .Idle
+    pub done: Option<LoaderWorkDone> = .None
+}
+
+priv struct LoaderMailbox {
+    pub path: Option<str> = .None
+    pub edit: Option<wire.Edit> = .None
+    pub overview: Option<wire.Size> = .None
+    pub detail: Option<LoaderDetail> = .None
+    pub next_frame: bool = false
+    pub work: LoaderWorkJob = .None
+}
+
+priv struct LoaderResultQueue {
+    pub items: std.VecDeque<LoaderResult> = std.VecDeque.new<LoaderResult>()
+}
+
+priv struct LoaderDocument {
+    pub path: str = ""
+    pub file: wire.Size = wire.Size {}
+    pub size: wire.Size = wire.Size {}
+    pub edit: Option<wire.Edit> = .None
+    pub detail: Option<LoaderDetail> = .None
+    pub overview: wire.Size = wire.Size {}
 }
 
 @derive(Copy)
@@ -112,25 +188,168 @@ priv struct LoaderCtx {
 
 priv struct LoaderState {
     pub hwnd: u64 = 0u64
-    pub quit: bool = false
+    pub life: LoaderLife = .Running
     pub generation: u64 = 0u64
-    pub jobs: LoaderJobs = LoaderJobs {}
-    pub results: std.VecDeque<LoaderResult> = std.VecDeque.new<LoaderResult>()
+    pub mailbox: LoaderMailbox = LoaderMailbox {}
+    pub results: LoaderResultQueue = LoaderResultQueue {}
     pub decoder: Decoder = Decoder {}
-    pub work_done: bool = false
-    pub work_status: u32 = 0u32
-    pub work_pixels: Pixels = Pixels {}
-    pub work_png: Vec<u8> = []
+    pub work: LoaderWorkSlot = LoaderWorkSlot {}
 }
 
-priv struct LoaderCopy {
-    pub status: u32 = 0u32
-    pub pixels: Pixels = Pixels {}
-    pub png: Vec<u8> = []
+priv fn loader_life_stop(mut life: LoaderLife) {
+    life = .Stopping
 }
 
-priv fn loader_jobs_any(j: LoaderJobs) -> bool {
-    j.path.is_some() || j.has_edit || j.has_detail || j.has_overview || j.next_frame || j.work != 0u32
+priv fn loader_residency_is_open(r: DecoderResidency) -> bool {
+    r == .Open || r == .Animated
+}
+
+priv fn loader_residency_can_park(r: DecoderResidency) -> bool {
+    r == .ActiveClosed || r == .Open
+}
+
+priv fn loader_residency_park(mut r: DecoderResidency) {
+    r = .Parked
+}
+
+priv fn loader_residency_opened(mut r: DecoderResidency) {
+    r = .Open
+}
+
+priv fn loader_residency_closed(mut r: DecoderResidency) {
+    r = .ActiveClosed
+}
+
+priv fn loader_residency_rendered(mut r: DecoderResidency, delay_ms: u32) {
+    if delay_ms != 0u32 {
+        r = .Animated
+    } else if loader_residency_is_open(r) {
+        r = .Open
+    }
+}
+
+priv fn loader_result_kind(open: bool, edit: bool, frame: bool, refresh: bool, work: bool) -> LoaderResultKind {
+    if open { return .Open }
+    if edit { return .Edit }
+    if frame { return .Frame }
+    if refresh { return .Refresh }
+    if work { return .Work }
+    .Refresh
+}
+
+priv fn loader_render_mode(kind: LoaderResultKind, file: wire.Size) -> LoaderRenderMode {
+    let fresh = kind == .Open || kind == .Edit
+    if fresh && file.w.to_u64() * file.h.to_u64() > LOADER_DRAFT_PIXELS { .Draft } else { .Final }
+}
+
+priv fn loader_document_load(mut d: LoaderDocument, move path: str) {
+    d.path = move path
+    d.file = wire.Size {}
+    d.size = wire.Size {}
+    d.edit = .None
+    d.detail = .None
+    d.overview = wire.Size {}
+}
+
+priv fn loader_document_reset_file(mut d: LoaderDocument, size: wire.Size) {
+    d.file = size
+    d.size = size
+    d.edit = .None
+    d.detail = .None
+}
+
+priv fn loader_document_apply_edit(mut d: LoaderDocument, e: wire.Edit) {
+    d.edit = .Some(e)
+    d.size = wire.Size { w: e.width, h: e.height }
+}
+
+priv fn loader_mailbox_any(m: LoaderMailbox) -> bool {
+    m.path.is_some() || m.edit.is_some() || m.overview.is_some() || m.detail.is_some()
+        || m.next_frame || m.work != .None
+}
+
+priv fn loader_mailbox_load(mut m: LoaderMailbox, path: str, box: wire.Size) {
+    m.path = .Some(path.clone())
+    m.edit = .None
+    m.overview = .Some(box)
+    m.detail = .None
+    m.next_frame = false
+    m.work = .None
+}
+
+priv fn loader_mailbox_edit(mut m: LoaderMailbox, e: wire.Edit, box: wire.Size) {
+    m.edit = .Some(e)
+    m.overview = .Some(box)
+    m.detail = .None
+    m.next_frame = false
+}
+
+priv fn loader_mailbox_overview(mut m: LoaderMailbox, size: wire.Size) {
+    m.overview = .Some(size)
+}
+
+priv fn loader_mailbox_detail(mut m: LoaderMailbox, part: wire.Region, size: wire.Size) {
+    m.detail = .Some(LoaderDetail { part: part, size: size })
+}
+
+priv fn loader_mailbox_next(mut m: LoaderMailbox) {
+    m.next_frame = true
+}
+
+priv fn loader_mailbox_work(mut m: LoaderMailbox, work: LoaderWorkJob) {
+    m.work = work
+}
+
+priv fn loader_mailbox_refine(mut m: LoaderMailbox, size: wire.Size) {
+    if m.path.is_none() && m.overview.is_none() {
+        m.overview = .Some(size)
+    }
+}
+
+priv fn loader_mailbox_take(mut m: LoaderMailbox) -> LoaderMailbox {
+    let path = std.mem.take(mut m.path)
+    let out = LoaderMailbox {
+        path: move path, edit: m.edit, overview: m.overview,
+        detail: m.detail, next_frame: m.next_frame, work: m.work,
+    }
+    m.edit = .None
+    m.overview = .None
+    m.detail = .None
+    m.next_frame = false
+    m.work = .None
+    out
+}
+
+priv fn loader_work_post(mut slot: LoaderWorkSlot) {
+    slot.phase = .Pending
+}
+
+priv fn loader_work_complete(mut slot: LoaderWorkSlot, move done: LoaderWorkDone) {
+    slot.done = .Some(move done)
+    slot.phase = .Ready
+}
+
+priv fn loader_work_take(mut slot: LoaderWorkSlot) -> LoaderWorkDone {
+    if slot.phase != .Ready { return LoaderWorkDone {} }
+    slot.phase = .Idle
+    let done = std.mem.take(mut slot.done)
+    match done {
+        .Some(d) => d,
+        .None => LoaderWorkDone {},
+    }
+}
+
+priv fn loader_result_queue_offer(mut q: LoaderResultQueue, move result: LoaderResult) {
+    q.items.push_back(move result)
+}
+
+priv fn loader_result_queue_take(mut q: LoaderResultQueue) -> Option<LoaderResult> {
+    q.items.pop_front()
+}
+
+priv fn loader_result_release(mut result: LoaderResult) needs { Client, std.Unsafe } {
+    if result.overview.data != 0u64 { pixels_free(mut result.overview) }
+    if result.detail.data != 0u64 { pixels_free(mut result.detail) }
 }
 
 priv fn loader_decode_hwnd(h: u64, cs: u64) -> u64 needs { LoaderApi } {
@@ -140,11 +359,17 @@ priv fn loader_decode_hwnd(h: u64, cs: u64) -> u64 needs { LoaderApi } {
     r ?? 0u64
 }
 
-priv fn loader_state_ready(h: u64, cs: u64) -> (bool, bool) needs { LoaderApi } {
+priv fn loader_state_wake(s: LoaderState) -> LoaderWake {
+    if s.life == .Stopping { LoaderWake.Stopping }
+    else if loader_mailbox_any(s.mailbox) { LoaderWake.Pending }
+    else { LoaderWake.Idle }
+}
+
+priv fn loader_worker_wake(h: u64, cs: u64) -> LoaderWake needs { LoaderApi } {
     LoaderApi.enter_critical_section(cs)
-    let r = std.hot.try_with_box<LoaderState, (bool, bool)>(h) { s => (s.quit, loader_jobs_any(s.jobs)) }
+    let r = std.hot.try_with_box<LoaderState, LoaderWake>(h) { s => loader_state_wake(s) }
     LoaderApi.leave_critical_section(cs)
-    r ?? (false, false)
+    r ?? LoaderWake.Stopping
 }
 
 priv fn loader_state_ctx(ctx: u64) -> LoaderCtx {
@@ -189,10 +414,7 @@ priv fn loader_post_load(h: u64, cs: u64, path: str, box: wire.Size) -> u64 need
     let out = 0u64
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.jobs = LoaderJobs {}
-            s.jobs.path = .Some(path.clone())
-            s.jobs.has_overview = true
-            s.jobs.overview = box
+            loader_mailbox_load(mut s.mailbox, path, box)
             s.generation = s.generation.wrapping_add(1u64)
             out = s.generation
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
@@ -208,12 +430,7 @@ priv fn loader_post_edit(h: u64, cs: u64, e: wire.Edit, box: wire.Size) -> u64 n
     let out = 0u64
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.jobs.has_edit = true
-            s.jobs.edit = e
-            s.jobs.has_overview = true
-            s.jobs.overview = box
-            s.jobs.has_detail = false
-            s.jobs.next_frame = false
+            loader_mailbox_edit(mut s.mailbox, e, box)
             s.generation = s.generation.wrapping_add(1u64)
             out = s.generation
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
@@ -228,8 +445,7 @@ priv fn loader_post_overview(h: u64, cs: u64, size: wire.Size) needs { LoaderApi
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.jobs.has_overview = true
-            s.jobs.overview = size
+            loader_mailbox_overview(mut s.mailbox, size)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -241,8 +457,7 @@ priv fn loader_post_detail(h: u64, cs: u64, part: wire.Region, size: wire.Size) 
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.jobs.has_detail = true
-            s.jobs.detail = LoaderDetail { part: part, size: size }
+            loader_mailbox_detail(mut s.mailbox, part, size)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -254,7 +469,7 @@ priv fn loader_post_next(h: u64, cs: u64) needs { LoaderApi } {
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.jobs.next_frame = true
+            loader_mailbox_next(mut s.mailbox)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -262,17 +477,12 @@ priv fn loader_post_next(h: u64, cs: u64) needs { LoaderApi } {
     LoaderApi.leave_critical_section(cs)
 }
 
-priv fn loader_post_work(h: u64, cs: u64, kind: u32, file: u64, part: wire.Region, format: u32,
-                         quality: u32) needs { LoaderApi } {
+priv fn loader_post_work(h: u64, cs: u64, work: LoaderWorkJob) needs { LoaderApi } {
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.jobs.work = kind
-            s.jobs.work_file = file
-            s.jobs.work_part = part
-            s.jobs.work_format = format
-            s.jobs.work_quality = quality
-            s.work_done = false
+            loader_mailbox_work(mut s.mailbox, work)
+            loader_work_post(mut s.work)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -284,7 +494,7 @@ priv fn loader_set_quit(h: u64, cs: u64) needs { LoaderApi } {
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.quit = true
+            loader_life_stop(mut s.life)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -292,14 +502,14 @@ priv fn loader_set_quit(h: u64, cs: u64) needs { LoaderApi } {
     LoaderApi.leave_critical_section(cs)
 }
 
-priv fn loader_take_batch(h: u64, cs: u64) -> (bool, u64, LoaderJobs) needs { LoaderApi } {
+priv fn loader_take_batch(h: u64, cs: u64) -> Option<(u64, LoaderMailbox)> needs { LoaderApi } {
     LoaderApi.enter_critical_section(cs)
-    let out = (true, 0u64, LoaderJobs {})
+    let out: Option<(u64, LoaderMailbox)> = .None
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            if !s.quit {
-                let j = std.mem.take(mut s.jobs)
-                out = (false, s.generation, j)
+            if s.life == .Running {
+                let mailbox = loader_mailbox_take(mut s.mailbox)
+                out = .Some((s.generation, move mailbox))
             }
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
@@ -313,10 +523,7 @@ priv fn loader_auto_overview(h: u64, cs: u64, size: wire.Size) needs { LoaderApi
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            if s.jobs.path.is_none() && !s.jobs.has_overview {
-                s.jobs.has_overview = true
-                s.jobs.overview = size
-            }
+            loader_mailbox_refine(mut s.mailbox, size)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -328,7 +535,7 @@ priv fn loader_push_result(h: u64, cs: u64, move result: LoaderResult) needs { L
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.results.push_back(move result)
+            loader_result_queue_offer(mut s.results, move result)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -341,7 +548,7 @@ priv fn loader_pop_result(h: u64, cs: u64) -> Option<LoaderResult> needs { Loade
     let out: Option<LoaderResult> = .None
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            out = s.results.pop_front()
+            out = loader_result_queue_take(mut s.results)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -350,28 +557,11 @@ priv fn loader_pop_result(h: u64, cs: u64) -> Option<LoaderResult> needs { Loade
     out
 }
 
-priv fn loader_pop_last_result(h: u64, cs: u64) -> Option<LoaderResult> needs { LoaderApi } {
-    LoaderApi.enter_critical_section(cs)
-    let out: Option<LoaderResult> = .None
-    match std.hot.try_box_take<LoaderState>(h) {
-        .Some(s) => {
-            out = s.results.pop_back()
-            let _ = std.hot.try_box_put<LoaderState>(h, move s)
-        },
-        .None => {},
-    }
-    LoaderApi.leave_critical_section(cs)
-    out
-}
-
-priv fn loader_set_work(h: u64, cs: u64, status: u32, pixels: Pixels, move png: Vec<u8>) needs { LoaderApi } {
+priv fn loader_set_work(h: u64, cs: u64, move done: LoaderWorkDone) needs { LoaderApi } {
     LoaderApi.enter_critical_section(cs)
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            s.work_status = status
-            s.work_pixels = pixels
-            s.work_png = move png
-            s.work_done = true
+            loader_work_complete(mut s.work, move done)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -379,15 +569,12 @@ priv fn loader_set_work(h: u64, cs: u64, status: u32, pixels: Pixels, move png: 
     LoaderApi.leave_critical_section(cs)
 }
 
-priv fn loader_take_work(h: u64, cs: u64) -> (u32, Pixels, Vec<u8>) needs { LoaderApi } {
+priv fn loader_take_work(h: u64, cs: u64) -> LoaderWorkDone needs { LoaderApi } {
     LoaderApi.enter_critical_section(cs)
-    let out = (LOADER_STATUS_CRASHED, Pixels {}, [])
+    let out = LoaderWorkDone {}
     match std.hot.try_box_take<LoaderState>(h) {
         .Some(s) => {
-            let png = std.mem.take(mut s.work_png)
-            out = (s.work_status, s.work_pixels, move png)
-            s.work_pixels = Pixels {}
-            s.work_done = false
+            out = loader_work_take(mut s.work)
             let _ = std.hot.try_box_put<LoaderState>(h, move s)
         },
         .None => {},
@@ -445,7 +632,7 @@ priv fn loader_encode_to_memory(mut d: Decoder, part: wire.Region) -> Vec<u8> ne
     if ok { bytes } else { [] }
 }
 
-priv fn loader_do_copy(mut d: Decoder, part: wire.Region) -> LoaderCopy needs { LoaderApi, Client, std.Unsafe } {
+priv fn loader_do_copy(mut d: Decoder, part: wire.Region) -> LoaderWorkDone needs { LoaderApi, Client, std.Unsafe } {
     let white = Pixels {}
     let black = Pixels {}
     let png: Vec<u8> = []
@@ -469,7 +656,7 @@ priv fn loader_do_copy(mut d: Decoder, part: wire.Region) -> LoaderCopy needs { 
     } else {
         out_pixels = white
     }
-    LoaderCopy { status: out_status, pixels: out_pixels, png: png }
+    LoaderWorkDone { status: out_status, pixels: out_pixels, png: move png }
 }
 
 @c_fn("coverslip_loader_thread_proc")
@@ -489,32 +676,22 @@ priv fn loader_worker(ctx_box: u64) -> u32 needs { LoaderApi, Client, std.Unsafe
     let work_event = ctx.work_event
 
     let decoder = Decoder {}
-    let active = dec_start(mut decoder)
+    let started = dec_start(mut decoder)
     loader_state_set_decoder(h, cs, decoder)
-
-    let path = ""
-    let overview = wire.Size {}
-    let detail: Option<LoaderDetail> = .None
-    let edit: Option<wire.Edit> = .None
-    let file_width = 0u32
-    let file_height = 0u32
-    let width = 0u32
-    let height = 0u32
-    let open = false
-    let animated = false
+    let residency = if started { DecoderResidency.ActiveClosed } else { DecoderResidency.Parked }
+    let doc = LoaderDocument {}
 
     while true {
-        let (quit, any) = loader_state_ready(h, cs)
-        if quit { break }
-        if !any {
-            if active && !animated {
+        let wake = loader_worker_wake(h, cs)
+        if wake == .Stopping { break }
+        if wake == .Idle {
+            if loader_residency_can_park(residency) {
                 let woke = LoaderApi.wait_for_single_object(jobs_event, LOADER_IDLE_MS)
                 if woke == LOADER_WAIT_TIMEOUT {
                     // The viewport lives in the viewer. Release the sandbox, including
                     // its scheduler, mapped inputs and codec heaps, until the next job.
                     dec_park(decoder)
-                    active = false
-                    open = false
+                    loader_residency_park(mut residency)
                 }
             } else {
                 let _ = LoaderApi.wait_for_single_object(jobs_event, LOADER_WAIT_INFINITE)
@@ -522,154 +699,167 @@ priv fn loader_worker(ctx_box: u64) -> u32 needs { LoaderApi, Client, std.Unsafe
             continue
         }
 
-        let (quit, generation, jobs) = loader_take_batch(h, cs)
-        if quit { break }
-        let LoaderJobs {
-            path: job_path, edit: job_edit, has_edit: job_has_edit,
-            detail: job_detail, has_detail: job_has_detail,
-            overview: job_overview, has_overview: job_has_overview,
-            next_frame: job_next_frame,
-            work: job_work, work_file: job_work_file, work_part: job_work_part,
-            work_format: job_work_format, work_quality: job_work_quality,
+        let batch = match loader_take_batch(h, cs) {
+            .Some(b) => b,
+            .None => break,
+        }
+        let (generation, jobs) = batch
+        let LoaderMailbox {
+            path: job_path, edit: job_edit, overview: job_overview,
+            detail: job_detail, next_frame: job_next_frame, work: job_work,
         } = jobs
         let has_path = job_path.is_some()
+        let has_overview = job_overview.is_some()
+        let overview_box = job_overview ?? wire.Size {}
+        let has_detail = job_detail.is_some()
+        let detail_box = job_detail ?? LoaderDetail {}
         let result = LoaderResult { generation: generation }
+        result.requested_detail = job_detail
 
         if job_path is .Some(p) {
-            path = p
-            detail = .None
-            edit = .None
-            open = false
-            animated = false
-            file_width = 0u32
-            file_height = 0u32
+            loader_document_load(mut doc, move p)
         }
-        if job_has_edit { edit = .Some(job_edit) }
-        let set_edit = job_has_edit
-        let has_detail = job_has_detail
-        let has_overview = job_has_overview
-        let overview_box = job_overview
-        let detail_box = job_detail
+        if has_path {
+            loader_residency_closed(mut residency)
+        }
 
-        if !open {
-            let reply = dec_open(mut decoder, path)
-            active = true
+        let outcome = LoaderOpenOutcome.Skipped
+        let open_kind = false
+        let pending_edit = job_edit
+        if !loader_residency_is_open(residency) {
+            let reply = dec_open(mut decoder, doc.path)
             loader_state_set_decoder(h, cs, decoder)
-            result.status = reply.status
-            if reply.status == LOADER_STATUS_OK {
-                open = true
-                set_edit = edit.is_some()
-                if reply.width != file_width || reply.height != file_height {
-                    if !has_path {
-                        let rect = LoaderRect {}
-                        let _ = LoaderApi.get_client_rect(loader_decode_hwnd(h, cs), mut rect)
-                        has_overview = true
-                        overview_box = wire.Size { w: rect.right.to_u32(), h: rect.bottom.to_u32() }
-                    }
+            if has_path {
+                outcome = .Explicit
+                open_kind = true
+                pending_edit = .None
+                result.status = reply.status
+                if reply.status == LOADER_STATUS_OK {
+                    loader_document_reset_file(mut doc, wire.Size { w: reply.width, h: reply.height })
+                    loader_residency_opened(mut residency)
                     has_detail = false
                     detail_box = LoaderDetail {}
-                    edit = .None
-                    set_edit = false
-                    result.opened = true
-                    width = reply.width
-                    file_width = reply.width
-                    height = reply.height
-                    file_height = reply.height
+                } else {
+                    loader_residency_closed(mut residency)
+                }
+            } else if reply.status == LOADER_STATUS_OK {
+                if reply.width != doc.file.w || reply.height != doc.file.h {
+                    loader_document_reset_file(mut doc, wire.Size { w: reply.width, h: reply.height })
+                    outcome = .Replaced
+                    open_kind = true
+                    pending_edit = .None
+                    has_detail = false
+                    detail_box = LoaderDetail {}
+                    let rect = LoaderRect {}
+                    let _ = LoaderApi.get_client_rect(loader_decode_hwnd(h, cs), mut rect)
+                    has_overview = true
+                    overview_box = wire.Size { w: rect.right.to_u32(), h: rect.bottom.to_u32() }
+                    loader_residency_opened(mut residency)
+                } else {
+                    outcome = .Restored
+                    loader_residency_opened(mut residency)
                 }
             } else {
-                result.opened = true
+                outcome = .ReopenFailed
+                result.status = reply.status
+                loader_residency_closed(mut residency)
             }
         }
 
-        if open && set_edit {
-            let e = edit ?? wire.Edit {}
-            let reply = dec_edit(mut decoder, e)
-            result.status = reply.status
-            result.edited = job_has_edit
-            if reply.status == LOADER_STATUS_OK {
-                width = e.width
-                height = e.height
+        let edit_attempted = false
+        if pending_edit is .Some(e) {
+            if loader_residency_is_open(residency) {
+                let reply = dec_edit(mut decoder, e)
+                result.status = reply.status
+                edit_attempted = true
+                if reply.status == LOADER_STATUS_OK {
+                    loader_document_apply_edit(mut doc, e)
+                }
+            } else {
+                edit_attempted = true
+            }
+        } else if outcome == .Restored && loader_residency_is_open(residency) {
+            if doc.edit is .Some(e) {
+                let reply = dec_edit(mut decoder, e)
+                result.status = reply.status
+                if reply.status == LOADER_STATUS_OK {
+                    loader_document_apply_edit(mut doc, e)
+                }
             }
         }
 
-        if open {
-            if has_overview { overview = wire.fit(width, height, overview_box) }
+        let refresh_job = has_overview || has_detail
+        result.kind = loader_result_kind(open_kind, edit_attempted, job_next_frame, refresh_job,
+                                         job_work != .None)
+
+        if has_overview {
+            let fitted = wire.fit(doc.size.w, doc.size.h, overview_box)
+            if doc.size.w != 0u32 && doc.size.h != 0u32 {
+                result.requested_overview = .Some(fitted)
+            }
+            if loader_residency_is_open(residency) {
+                doc.overview = fitted
+            }
+        }
+        if loader_residency_is_open(residency) {
             if has_detail {
-                detail = .Some(detail_box)
-            } else if has_path || job_has_edit {
-                detail = .None
+                doc.detail = .Some(detail_box)
+            } else if has_path || job_edit.is_some() {
+                doc.detail = .None
             }
-            if job_next_frame { result.status = dec_next(mut decoder).status }
-            let reply = wire.Reply {}
-            let last_reply = reply
+        }
+
+        if loader_residency_is_open(residency) {
+            let last_reply = wire.Reply {}
             if result.status == LOADER_STATUS_OK && (has_overview || job_next_frame) {
-                let draft = (result.opened || result.edited)
-                    && file_width.to_u64() * file_height.to_u64() > LOADER_DRAFT_PIXELS
-                if draft { loader_auto_overview(h, cs, overview) }
-                let source = wire.Region { w: width, h: height }
-                last_reply = dec_render(mut decoder, overview.w, overview.h, source, draft,
-                                        LOADER_BACKGROUND, mut result.overview)
+                let mode = loader_render_mode(result.kind, doc.file)
+                if mode == .Draft { loader_auto_overview(h, cs, doc.overview) }
+                let source = wire.Region { w: doc.size.w, h: doc.size.h }
+                last_reply = dec_render(mut decoder, doc.overview.w, doc.overview.h, source,
+                                        mode == .Draft, LOADER_BACKGROUND, mut result.overview)
                 result.status = last_reply.status
             }
-            let have_detail = false
-            let detail_now = LoaderDetail {}
-            if detail is .Some(d) { detail_now = d; have_detail = true }
-            if result.status == LOADER_STATUS_OK && have_detail && (has_detail || job_next_frame) {
-                last_reply = dec_render(mut decoder, detail_now.size.w, detail_now.size.h, detail_now.part,
+            if result.status == LOADER_STATUS_OK && doc.detail is .Some(d) && (has_detail || job_next_frame) {
+                last_reply = dec_render(mut decoder, d.size.w, d.size.h, d.part,
                                         false, LOADER_BACKGROUND, mut result.detail)
-                result.r#region = detail_now.part
+                result.r#region = d.part
                 result.status = last_reply.status
             }
             if has_overview || has_detail || job_next_frame {
                 result.delay_ms = last_reply.delay_ms
-                animated = last_reply.delay_ms != 0u32
+                loader_residency_rendered(mut residency, last_reply.delay_ms)
             }
             if result.status != LOADER_STATUS_OK {
-                open = false
-                animated = false
+                loader_residency_closed(mut residency)
             }
         }
 
-        if job_work != 0u32 {
-            let work_status = LOADER_STATUS_CRASHED
-            let work_pixels = Pixels {}
-            let work_png: Vec<u8> = []
-            let replaced = result.opened && !has_path
-            if replaced {
-                work_status = LOADER_STATUS_IO
-            } else if open {
-                if job_work == LOADER_WORK_SAVE {
-                    work_status = dec_save(mut decoder, job_work_file, job_work_part,
-                                           job_work_format, job_work_quality).status
-                } else if job_work == LOADER_WORK_COPY {
-                    let copied = loader_do_copy(mut decoder, job_work_part)
-                    work_status = copied.status
-                    work_pixels = copied.pixels
-                    work_png = copied.png
+        if job_work != .None {
+            let replaced = outcome == .Replaced || outcome == .ReopenFailed
+            let work = if replaced {
+                LoaderWorkDone { status: LOADER_STATUS_IO }
+            } else if loader_residency_is_open(residency) {
+                match job_work {
+                    LoaderWorkJob.Save { file, part, format, quality } =>
+                        LoaderWorkDone { status: dec_save(mut decoder, file, part, format, quality).status },
+                    LoaderWorkJob.Copy { part } => loader_do_copy(mut decoder, part),
+                    LoaderWorkJob.None => LoaderWorkDone {},
                 }
             } else {
-                work_status = result.status
+                LoaderWorkDone { status: result.status }
             }
             dec_close(mut decoder)
-            open = false
-            animated = false
-            loader_set_work(h, cs, work_status, work_pixels, move work_png)
+            loader_residency_closed(mut residency)
+            loader_set_work(h, cs, move work)
             let _ = LoaderApi.set_event(work_event)
         }
 
-        result.width = width
-        result.height = height
+        result.width = doc.size.w
+        result.height = doc.size.h
         let hwnd = loader_decode_hwnd(h, cs)
         loader_push_result(h, cs, move result)
-        if LoaderApi.post_message_w(hwnd, LOADER_RESULT_MESSAGE, 0u64, 0i64) == 0 {
-            match loader_pop_last_result(h, cs) {
-                .Some(r) => {
-                    let dropped = r
-                    if dropped.overview.data != 0u64 { pixels_free(mut dropped.overview) }
-                    if dropped.detail.data != 0u64 { pixels_free(mut dropped.detail) }
-                },
-                .None => {},
-            }
+        if LoaderApi.post_message_w(hwnd, LOADER_RESULT_MESSAGE, 0u64, 0i64) == 0 && hwnd != 0u64 {
+            let _ = LoaderApi.set_timer(hwnd, LOADER_RESULT_TIMER, 30u32, 0u64)
         }
     }
     0u32
@@ -756,8 +946,7 @@ pub fn loader_stop(mut l: Loader) needs { LoaderApi, Client, std.Unsafe } {
         match loader_pop_result(l.state, l.lock) {
             .Some(r) => {
                 let dropped = r
-                if dropped.overview.data != 0u64 { pixels_free(mut dropped.overview) }
-                if dropped.detail.data != 0u64 { pixels_free(mut dropped.detail) }
+                loader_result_release(mut dropped)
             },
             .None => break,
         }
@@ -819,12 +1008,14 @@ pub fn loader_next(mut l: Loader) needs { LoaderApi } {
 pub fn loader_save(mut l: Loader, file: u64, part: wire.Region, format: u32,
                    quality: u32) -> u32 needs { LoaderApi, Client } {
     if l.state == 0u64 { return LOADER_STATUS_CRASHED }
-    loader_post_work(l.state, l.lock, LOADER_WORK_SAVE, file, part, format, quality)
+    loader_post_work(l.state, l.lock,
+                     LoaderWorkJob.Save { file: file, part: part, format: format, quality: quality })
     let _ = LoaderApi.set_event(l.jobs_event)
     if LoaderApi.wait_for_single_object(l.work_event, LOADER_WAIT_INFINITE) != 0u32 {
         return LOADER_STATUS_CRASHED
     }
-    let (status, pixels, png) = loader_take_work(l.state, l.lock)
+    let done = loader_take_work(l.state, l.lock)
+    let LoaderWorkDone { status, pixels, png } = done
     let _ = pixels
     let _ = png
     status
@@ -833,12 +1024,13 @@ pub fn loader_save(mut l: Loader, file: u64, part: wire.Region, format: u32,
 pub fn loader_copy(mut l: Loader, part: wire.Region, mut pixels: Pixels) -> Vec<u8> needs { LoaderApi, Client, std.Unsafe } {
     pixels = Pixels {}
     if l.state == 0u64 { return [] }
-    loader_post_work(l.state, l.lock, LOADER_WORK_COPY, 0u64, part, 0u32, 0u32)
+    loader_post_work(l.state, l.lock, LoaderWorkJob.Copy { part: part })
     let _ = LoaderApi.set_event(l.jobs_event)
     if LoaderApi.wait_for_single_object(l.work_event, LOADER_WAIT_INFINITE) != 0u32 {
         return []
     }
-    let (status, out_pixels, png) = loader_take_work(l.state, l.lock)
+    let done = loader_take_work(l.state, l.lock)
+    let LoaderWorkDone { status, pixels: out_pixels, png } = done
     if status != LOADER_STATUS_OK {
         if out_pixels.data != 0u64 { pixels_free(mut out_pixels) }
         return []

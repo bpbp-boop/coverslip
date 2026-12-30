@@ -2,8 +2,14 @@
 /// The ways in which cameras pack what their sensor saw. Each gives one number for every dot of the sensor.
 namespace transfuse
 
+@derive(Copy, Eq)
+enum Stuffing { Plain, Stuffed }
+
 /// Takes bits from the front, highest bit first.
-struct Sips { at: u64, end: u64, hold: u64 = 0, have: u64 = 0, stuffed: bool = false }
+struct Sips { at: u64, end: u64, hold: u64 = 0, have: u64 = 0, stuffing: Stuffing = Stuffing.Plain }
+
+/// What `Sips.lean` answers for a length that cannot hold a signed step.
+const LEAN_TOO_WIDE: i64 = -32768
 
 /// Has at least 32 bits at hand. After the end there are only zeros.
 @inline
@@ -15,7 +21,7 @@ priv fn Sips.fill(mut s: Sips, d: [u8]) {
             b = d[s.at].to_u64()
             s.at += 1
             // In a JPEG a zero follows every FF, and anything else is a mark: there the numbers end.
-            if s.stuffed && b == 255 { if s.at < s.end && d[s.at] == 0 { s.at += 1 } else { s.at -= 1; s.end = s.at; b = 0 } }
+            if s.stuffing is .Stuffed && b == 255 { if s.at < s.end && d[s.at] == 0 { s.at += 1 } else { s.at -= 1; s.end = s.at; b = 0 } }
         }
         s.hold = s.hold << 8 | b
         s.have += 8
@@ -81,92 +87,189 @@ fn Sips.code(mut s: Sips, d: [u8], t: Lookup) -> u64 {
 @overflow(wrap)
 fn Sips.lean(mut s: Sips, d: [u8], n: u64) -> i64 {
     if n == 0 { return 0 }
-    if n >= 16 { return -32768 }
+    if n >= 16 { return LEAN_TOO_WIDE }
     let v = s.take(d, n).to_i64()
     if v >> (n - 1).to_i64() == 0 { v - (1i64 << n.to_i64()) + 1 } else { v }
 }
 
 struct Film { w: u64 = 0, h: u64 = 0, ways: u64 = 0, bits: u64 = 0, v: Vec<u16> = [] }
 
-/// A JPEG without loss, as cameras write it: much quicker than one that also takes the odd ones of scanners.
+/// How the next sample of a scan follows from the ones before it.
+@derive(Copy, Eq)
+priv enum ScanPredict { Flat, Left, Up, UpLeft, LeftUpLessUpLeft, LeftHalfUpLessUpLeft, UpHalfLeftLessUpLeft, AverageLeftUp }
+
+/// What the start of a scan says: where its bits begin, and how each row is predicted and restarted.
+priv struct ScanStart {
+    from: u64,
+    used: Vec<u64>,
+    predict: ScanPredict,
+    half: i64,
+    again: u64,
+}
+
+/// The markers before a scan, and the bits they lend to it.
+priv struct JpegWalk {
+    at: u64
+    tables: Vec<Lookup>
+    again: u64
+    frame: Film
+}
+
+priv fn JpegWalk.new() -> JpegWalk {
+    JpegWalk { at: 2, tables: [Lookup {}, Lookup {}, Lookup {}, Lookup {}], again: 0, frame: Film {} }
+}
+
+priv fn ScanPredict.of(code: u64) -> ScanPredict {
+    match code {
+        1 => .Left,
+        2 => .Up,
+        3 => .UpLeft,
+        4 => .LeftUpLessUpLeft,
+        5 => .LeftHalfUpLessUpLeft,
+        6 => .UpHalfLeftLessUpLeft,
+        7 => .AverageLeftUp,
+        _ => .Flat,
+    }
+}
+
+@inline
 @overflow(wrap)
-fn camera_jpeg(d: [u8]) -> Film fails { Error } {
-    let o = Film {}
-    let tables: Vec<Lookup> = [Lookup {}, Lookup {}, Lookup {}, Lookup {}]
-    let again: u64 = 0
-    let at: u64 = 2
-    while at + 4 <= d.len() {
-        if d[at] != 255 { at += 1; continue }
-        let mark = d[at + 1]
-        if mark == 255 { at += 1; continue }
-        let end = at + 2 + HIGH.u16(d, at + 2)
-        let i = at + 4
-        if end > d.len() || end < i { break }
+priv fn ScanPredict.across(p: ScanPredict, w: i64, u: i64, q: i64) -> i64 {
+    match p {
+        .Up => u,
+        .UpLeft => q,
+        .LeftUpLessUpLeft => w + u - q,
+        .LeftHalfUpLessUpLeft => w + ((u - q) >> 1),
+        .UpHalfLeftLessUpLeft => u + ((w - q) >> 1),
+        .AverageLeftUp => (w + u) >> 1,
+        _ => 0,
+    }
+}
+
+@overflow(wrap)
+priv fn JpegWalk.step(mut w: JpegWalk, d: [u8]) -> Option<ScanStart> fails { Error } {
+    while w.at + 4 <= d.len() {
+        if d[w.at] != 255 { w.at += 1; continue }
+        let mark = d[w.at + 1]
+        if mark == 255 { w.at += 1; continue }
+        let end = w.at + 2 + HIGH.u16(d, w.at + 2)
+        let i = w.at + 4
+        if end > d.len() || end < i { return .None }
         match mark {
             0xc3 => {
-                if end < i + 6 { break }
-                o.bits = d[i].to_u64(); o.h = HIGH.u16(d, i + 1); o.w = HIGH.u16(d, i + 3); o.ways = d[i + 5].to_u64()
+                if end < i + 6 { return .None }
+                w.frame.bits = d[i].to_u64()
+                w.frame.h = HIGH.u16(d, i + 1)
+                w.frame.w = HIGH.u16(d, i + 3)
+                w.frame.ways = d[i + 5].to_u64()
             }
             0xc4 => {
                 while i + 17 <= end {
                     let n: u64 = 0
                     for k in 1..17u64 { n += d[i + k].to_u64() }
                     if i + 17 + n > end { break }
-                    tables[(d[i] & 3).to_u64()] = lookup_of(d[i + 1..i + 17], d[i + 17..i + 17 + n])
+                    w.tables[(d[i] & 3).to_u64()] = lookup_of(d[i + 1..i + 17], d[i + 17..i + 17 + n])
                     i += 17 + n
                 }
             }
-            0xdd => again = HIGH.u16(d, i)
+            0xdd => w.again = HIGH.u16(d, i),
             0xda => {
                 let n = d[i].to_u64()
-                if o.w == 0 || o.h == 0 || o.ways == 0 || o.ways > 4 || o.bits < 2 || o.bits > 16 || n != o.ways || end < i + n * 2 + 4 || o.w * o.h * o.ways > 2 * image.MAX_RASTER_PIXELS { break }
+                if w.frame.w == 0 || w.frame.h == 0 || w.frame.ways == 0 || w.frame.ways > 4 || w.frame.bits < 2 || w.frame.bits > 16 || n != w.frame.ways || end < i + n * 2 + 4 || w.frame.w * w.frame.h * w.frame.ways > 2 * image.MAX_RASTER_PIXELS { return .None }
                 let used: Vec<u64> = []
-                for k in 0..n { let t = (d[i + 2 + k * 2] >> 4).to_u64() & 3; if tables[t].wide == 0 { t = 0 }; if tables[t].wide == 0 { fail raw_bad() }; used.push(t) }
+                for k in 0..n {
+                    let t = (d[i + 2 + k * 2] >> 4).to_u64() & 3
+                    let slot = if w.tables[t].wide == 0 { 0 } else { t }
+                    if w.tables[slot].wide == 0 { fail raw_bad() }
+                    used.push(slot)
+                }
                 let guess = d[i + 1 + n * 2].to_u64()
-                let half = 1i64 << (o.bits - 1 - std.num.min<u64>((d[i + 3 + n * 2] & 15).to_u64(), o.bits - 1)).to_i64()
-                if (d.len() - end) * 16 < o.w * o.h { fail raw_bad() }
-                camera_rows(d, end, mut o, tables, used, guess, half, again)
-                return o
+                let half = 1i64 << (w.frame.bits - 1 - std.num.min<u64>((d[i + 3 + n * 2] & 15).to_u64(), w.frame.bits - 1)).to_i64()
+                if (d.len() - end) * 16 < w.frame.w * w.frame.h { fail raw_bad() }
+                return .Some(ScanStart { from: end, used, predict: ScanPredict.of(guess), half, again: w.again })
             }
             _ => {}
         }
-        at = end
+        w.at = end
     }
-    fail raw_bad()
+    .None
+}
+
+/// A JPEG without loss, as cameras write it: much quicker than one that also takes the odd ones of scanners.
+@overflow(wrap)
+fn camera_jpeg(d: [u8]) -> Film fails { Error } {
+    let walk = JpegWalk.new()
+    let found = walk.step(d)?
+    let plan = found ?? fail raw_bad()
+    camera_rows(d, plan, mut walk.frame, walk.tables)
+    move walk.frame
+}
+
+/// Where one scan's predictor stands, and how many dots are left before its next restart.
+priv struct ScanState {
+    sips: Sips,
+    again: u64,
+    left: u64,
+    fresh: bool,
+    predict: ScanPredict,
+    half: i64,
 }
 
 @overflow(wrap)
-priv fn camera_rows(d: [u8], from: u64, mut o: Film, tables: [Lookup], used: [u64], guess: u64, half: i64, again: u64) {
+priv fn ScanState.start(plan: ScanStart, d: [u8]) -> ScanState {
+    ScanState {
+        sips: Sips { at: plan.from, end: d.len(), stuffing: .Stuffed },
+        again: plan.again,
+        left: plan.again,
+        fresh: true,
+        predict: plan.predict,
+        half: plan.half,
+    }
+}
+
+@overflow(wrap)
+priv fn ScanState.begin_row(mut s: ScanState, d: [u8], y: u64) {
+    if s.again > 0 && y > 0 && s.left == 0 {
+        // To just after the next mark.
+        let p = s.sips.at
+        while p + 1 < d.len() && !(d[p] == 255 && d[p + 1] >= 0xd0 && d[p + 1] < 0xd8) { p += 1 }
+        s.sips = Sips { at: std.num.min<u64>(p + 2, d.len()), end: d.len(), stuffing: .Stuffed }
+        s.left = s.again
+        s.fresh = true
+    }
+}
+
+@overflow(wrap)
+priv fn ScanState.end_row(mut s: ScanState, w: u64) {
+    s.fresh = false
+    if s.again > 0 { s.left -= std.num.min<u64>(s.left, w) }
+}
+
+@overflow(wrap)
+priv fn camera_rows(d: [u8], plan: ScanStart, mut o: Film, tables: [Lookup]) {
     let (row, n) = (o.w * o.ways, o.ways)
     let v: Vec<u16> = Vec.filled(row * o.h, 0u16)
-    let s = Sips { at: from, end: d.len(), stuffed: true }
-    let left = again
-    let fresh = true
+    let st = ScanState.start(plan, d)
+    let left_mode = match st.predict { .Left => true, _ => false }
     for y in 0..o.h {
-        if again > 0 && y > 0 && left == 0 {
-            s.have = 0
-            // To just after the next mark.
-            let p = s.at
-            while p + 1 < d.len() && !(d[p] == 255 && d[p + 1] >= 0xd0 && d[p + 1] < 0xd8) { p += 1 }
-            s = Sips { at: std.num.min<u64>(p + 2, d.len()), end: d.len(), stuffed: true }
-            left = again
-            fresh = true
-        }
+        st.begin_row(d, y)
         let b = y * row
         for x in 0..row {
             let c = x % n
-            let diff = s.lean(d, s.code(d, tables[used[c]]))
-            let p: i64 = if x < n { if fresh { half } else { v[b - row + x].to_i64() } } else {
+            let code = st.sips.code(d, tables[plan.used[c]])
+            let diff = st.sips.lean(d, code)
+            let p: i64 = if x < n {
+                if st.fresh { st.half } else { v[b - row + x].to_i64() }
+            } else {
                 let w = v[b + x - n].to_i64()
-                if fresh || guess == 1 { w } else {
+                if st.fresh || left_mode { w } else {
                     let (u, q) = (v[b - row + x].to_i64(), v[b - row + x - n].to_i64())
-                    match guess { 2 => u, 3 => q, 4 => w + u - q, 5 => w + (u - q >> 1), 6 => u + (w - q >> 1), 7 => w + u >> 1, _ => 0 }
+                    st.predict.across(w, u, q)
                 }
             }
             v[b + x] = (p + diff & 0xffff).to_u16()
         }
-        fresh = false
-        if again > 0 { left -= std.num.min<u64>(left, o.w) }
+        st.end_row(o.w)
     }
     o.v = move v
 }
@@ -220,35 +323,42 @@ fn packed_low(d: [u8], at: u64, bits: u64, w: u64, h: u64, row: u64) -> Vec<u16>
     out
 }
 
+/// Where one colour of Olympus's predictor stands: its last value, its running average, and how long its length has stayed small.
+priv struct OlympusPredict { past: [i64; 6] = [0, 0, 0, 0, 0, 0] }
+
+@inline
+@overflow(wrap)
+priv fn OlympusPredict.step(mut p: OlympusPredict, mut s: Sips, d: [u8], x: u64, y: u64, mut v: Vec<u16>, w: u64) {
+    let c = (x & 1) * 3
+    let i: u64 = if p.past[c + 2] < 3 { 2 } else { 0 }
+    let n = 2 + i
+    while (p.past[c] & 0xffff) >> (n + i).to_i64() != 0 { n += 1 }
+    let sign = s.take(d, 3).to_i64()
+    let low = sign & 3
+    let high: i64 = 0
+    while high < 12 && s.take(d, 1) == 0 { high += 1 }
+    if high == 12 { high = (s.take(d, if n < 16 { 16 - n } else { 1 }) >> 1).to_i64() }
+    p.past[c] = high << n.to_i64() | s.take(d, n).to_i64()
+    let diff = (if sign & 4 != 0 { p.past[c] ^ -1 } else { p.past[c] }) + p.past[c + 1]
+    p.past[c + 1] = diff * 3 + p.past[c + 1] >> 5
+    p.past[c + 2] = if p.past[c] > 16 { 0 } else { p.past[c + 2] + 1 }
+    let o = y * w + x
+    let guess: i64 = if y < 2 { if x < 2 { 0 } else { v[o - 2].to_i64() } } else if x < 2 { v[o - 2 * w].to_i64() } else {
+        let (l, u, q) = (v[o - 2].to_i64(), v[o - 2 * w].to_i64(), v[o - 2 * w - 2].to_i64())
+        let (a, b) = (if l > q { l - q } else { q - l }, if u > q { u - q } else { q - u })
+        if (l < q && q < u) || (u < q && q < l) { if a > 32 || b > 32 { l + u - q } else { l + u >> 1 } } else if a > b { l } else { u }
+    }
+    v[o] = (guess + (diff << 2 | low) & 0xffff).to_u16()
+}
+
 /// Olympus: each dot follows from the ones to its left and above, with a length that follows from the ones before.
 @overflow(wrap)
 fn olympus_dots(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
     let v: Vec<u16> = Vec.filled(w * h, 0u16)
     let s = Sips { at: std.num.min<u64>(at + 7, d.len()), end: d.len() }
     for y in 0..h {
-        let past: [i64; 6] = [0, 0, 0, 0, 0, 0]
-        for x in 0..w {
-            let c = (x & 1) * 3
-            let i: u64 = if past[c + 2] < 3 { 2 } else { 0 }
-            let n = 2 + i
-            while (past[c] & 0xffff) >> (n + i).to_i64() != 0 { n += 1 }
-            let sign = s.take(d, 3).to_i64()
-            let low = sign & 3
-            let high: i64 = 0
-            while high < 12 && s.take(d, 1) == 0 { high += 1 }
-            if high == 12 { high = (s.take(d, if n < 16 { 16 - n } else { 1 }) >> 1).to_i64() }
-            past[c] = high << n.to_i64() | s.take(d, n).to_i64()
-            let diff = (if sign & 4 != 0 { past[c] ^ -1 } else { past[c] }) + past[c + 1]
-            past[c + 1] = diff * 3 + past[c + 1] >> 5
-            past[c + 2] = if past[c] > 16 { 0 } else { past[c + 2] + 1 }
-            let o = y * w + x
-            let guess: i64 = if y < 2 { if x < 2 { 0 } else { v[o - 2].to_i64() } } else if x < 2 { v[o - 2 * w].to_i64() } else {
-                let (l, u, q) = (v[o - 2].to_i64(), v[o - 2 * w].to_i64(), v[o - 2 * w - 2].to_i64())
-                let (a, b) = (if l > q { l - q } else { q - l }, if u > q { u - q } else { q - u })
-                if (l < q && q < u) || (u < q && q < l) { if a > 32 || b > 32 { l + u - q } else { l + u >> 1 } } else if a > b { l } else { u }
-            }
-            v[o] = (guess + (diff << 2 | low) & 0xffff).to_u16()
-        }
+        let p = OlympusPredict {}
+        for x in 0..w { p.step(mut s, d, x, y, mut v, w) }
     }
     v
 }
@@ -256,13 +366,18 @@ fn olympus_dots(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
 /// Panasonic keeps its bits in blocks of 16 KB, of which two parts have changed places, and reads them from the back.
 priv struct Pana { block: Vec<u8> = [], left: u64 = 0, at: u64, split: u64 }
 
+/// Loads the next block, with its two parts the right way round.
+@overflow(wrap)
+priv fn Pana.load(mut p: Pana, d: [u8]) {
+    p.block = Vec.filled(0x4001, 0u8)
+    for i in 0..0x4000u64 { if p.at + i < d.len() { p.block[(i + p.split) % 0x4000] = d[p.at + i] } }
+    p.at += 0x4000
+}
+
+@inline
 @overflow(wrap)
 priv fn Pana.take(mut p: Pana, d: [u8], n: u64) -> u64 {
-    if p.left == 0 {
-        p.block = Vec.filled(0x4001, 0u8)
-        for i in 0..0x4000u64 { if p.at + i < d.len() { p.block[(i + p.split) % 0x4000] = d[p.at + i] } }
-        p.at += 0x4000
-    }
+    if p.left == 0 { p.load(d) }
     p.left = p.left - n & 0x1ffff
     let b = p.left >> 3 ^ 0x3ff0
     (p.block[b].to_u64() | p.block[b + 1].to_u64() << 8) >> (p.left & 7) & ((1u64 << n) - 1)
@@ -324,6 +439,36 @@ fn pana_packs(d: [u8], at: u64, w: u64, h: u64, bits: u64, split: u64) -> Vec<u1
     v
 }
 
+/// The predictor of one 16-byte group of Panasonic's scaled numbers.
+priv struct PanaScale {
+    odd: [i64; 2] = [0, 0]
+    even: [i64; 2] = [0, 0]
+    scale: i64 = 0
+    near: i64 = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn PanaScale.step(mut p: PanaScale, mut s: Sips, d: [u8], i: u64, first: u64, rest: u64, zero: i64, half: i64) -> u16 {
+    if i % 3 == 2 {
+        let base = s.take(d, 2).to_i64()
+        let level = if base == 3 { 4 } else { base }
+        p.near = zero << level
+        p.scale = 1i64 << level
+    }
+    let e = s.take(d, if i < 2 { first } else { rest }).to_i64()
+    let c = i & 1
+    if p.odd[c] != 0 {
+        e = e * p.scale
+        if p.near < half && p.even[c] > p.near { e += p.even[c] - p.near }
+        p.even[c] = e
+    } else {
+        p.odd[c] = e
+        if e != 0 { p.even[c] = e } else { e = p.even[c] }
+    }
+    std.num.clamp<i64>(e - 15, 0, 65535).to_u16()
+}
+
 /// Panasonic's way with a scale for every three dots: 11 numbers of 14 bits or 14 of 12 in 16 bytes, from the last byte to the first.
 @overflow(wrap)
 fn pana_scaled(d: [u8], at: u64, w: u64, h: u64, deep: bool) -> Vec<u16> {
@@ -336,24 +481,40 @@ fn pana_scaled(d: [u8], at: u64, w: u64, h: u64, deep: bool) -> Vec<u16> {
             for i in 0..16u64 { turned[15 - i] = if p + i < d.len() { d[p + i] } else { 0u8 } }
             p += 16
             let s = Sips { at: 0, end: 16 }
-            let (odd, even): ([i64; 2], [i64; 2]) = ([0, 0], [0, 0])
-            let (scale, near): (i64, i64) = (0, 0)
+            let scaled = PanaScale {}
             for i in 0..each {
-                if i % 3 == 2 { let base = s.take(turned, 2).to_i64(); if base == 3 { base = 4 }; near = zero << base; scale = 1i64 << base }
-                let e = s.take(turned, if i < 2 { first } else { rest }).to_i64()
-                let c = i & 1
-                if odd[c] != 0 {
-                    e = e * scale
-                    if near < half && even[c] > near { e += even[c] - near }
-                    even[c] = e
-                } else { odd[c] = e; if e != 0 { even[c] = e } else { e = even[c] } }
-                v.push(std.num.clamp<i64>(e - 15, 0, 65535).to_u16())
+                let e = scaled.step(mut s, turned, i, first, rest, zero, half)
+                v.push(e)
             }
             let _ = x
         }
         for _ in 0..w % each { v.push(0u16) }
     }
     v
+}
+
+/// The bit reservoir, predictor and cursor of one packed piece of Kodak's rows.
+priv struct KodakRun {
+    at: u64
+    hold: u64 = 0
+    have: u64 = 0
+    past: [i64; 2] = [0, 0]
+}
+
+@inline
+@overflow(wrap)
+priv fn KodakRun.next(mut r: KodakRun, d: [u8], l: u64, i: u64) -> i64 {
+    if r.have < l {
+        for j in 0..4u64 { if r.at + j < d.len() { r.hold += d[r.at + j].to_u64() << (r.have + (j * 8 ^ 8)) } }
+        r.at += 4
+        r.have += 32
+    }
+    let e = (r.hold & ((1u64 << l) - 1)).to_i64()
+    r.hold >>= l
+    r.have -= l
+    if l > 0 && e >> (l - 1).to_i64() == 0 { e -= (1i64 << l.to_i64()) - 1 }
+    r.past[i & 1] += e
+    r.past[i & 1]
 }
 
 /// Kodak: rows in pieces of 256, first the length of every number and then the numbers, or plain ones of 12 bits.
@@ -380,30 +541,43 @@ fn kodak_dots(d: [u8], from: u64, w: u64, h: u64) -> Vec<u16> {
                 }
                 at += (size + 7) / 8 * 12
             } else {
-                at += size / 2
-                let (hold, have): (u64, u64) = (0, 0)
-                if size & 7 == 4 { hold = HIGH.u16(d, at); have = 16; at += 2 }
-                let past: [i64; 2] = [0, 0]
-                for i in 0..size {
-                    let l = lens[i]
-                    if have < l {
-                        for j in 0..4u64 { if at + j < d.len() { hold += d[at + j].to_u64() << (have + (j * 8 ^ 8)) } }
-                        at += 4
-                        have += 32
-                    }
-                    let e = (hold & ((1u64 << l) - 1)).to_i64()
-                    hold >>= l
-                    have -= l
-                    if l > 0 && e >> (l - 1).to_i64() == 0 { e -= (1i64 << l.to_i64()) - 1 }
-                    past[i & 1] += e
-                    out.push(past[i & 1])
-                }
+                let run = KodakRun { at: at + size / 2 }
+                if size & 7 == 4 { run.hold = HIGH.u16(d, run.at); run.have = 16; run.at += 2 }
+                for i in 0..size { out.push(run.next(d, lens[i], i)) }
+                at = run.at
             }
             for i in 0..n { v.push(std.num.clamp<i64>(out[i], 0, 65535).to_u16()) }
             x += n
         }
     }
     v
+}
+
+/// Which of Nikon's code lists is in use, and when it switches to the next one.
+priv struct NikonTables { which: u64, split: u64, table: Lookup }
+
+priv fn NikonTables.of(which: u64, split: u64) -> NikonTables {
+    NikonTables { which, split, table: nikon_list(which) }
+}
+
+priv fn NikonTables.enter_row(mut t: NikonTables, y: u64) {
+    if t.split > 0 && y == t.split { t.table = nikon_list(t.which + 1) }
+}
+
+/// Nikon's predictor: four seeds kept across rows, and a pair of running sums for each row.
+priv struct NikonPredict { past: [i64; 4], run: [i64; 2] = [0, 0] }
+
+priv fn NikonPredict.start_row(mut p: NikonPredict) { p.run = [0, 0] }
+
+@inline
+@overflow(wrap)
+priv fn NikonPredict.step(mut p: NikonPredict, y: u64, x: u64, diff: i64) -> i64 {
+    if x < 2 {
+        let i = (y & 1) * 2 + x
+        p.past[i] += diff
+        p.run[x] = p.past[i]
+    } else { p.run[x & 1] += diff }
+    p.run[x & 1]
 }
 
 /// Nikon: steps from the dot two places back, with one of six lists, and a line of points between what is stored and what was seen.
@@ -426,14 +600,15 @@ fn nikon_dots(d: [u8], at: u64, notes: u64, e: Ends, w: u64, h: u64, bits: u64) 
         for i in 0..top { let k = i / step; if k + 1 >= many { curve[i] = e.u16(d, p + (many - 1) * 2).to_u16(); continue }; let part = i % step; curve[i] = ((e.u16(d, p + k * 2) * (step - part) + e.u16(d, p + k * 2 + 2) * part) / step).to_u16() }
         split = e.u16(d, notes + 562)
     } else if v0 != 0x46 && many <= 0x4001 { for i in 0..0x4000u64 { curve[i] = e.u16(d, p + std.num.min<u64>(i, std.num.max<u64>(many, 1) - 1) * 2).to_u16() } }
-    let t = nikon_list(which)
+    let tables = NikonTables.of(which, split)
+    let pred = NikonPredict { past }
     let s = Sips { at, end: d.len() }
     let v: Vec<u16> = Vec.with_capacity(w * h)
     for y in 0..h {
-        if split > 0 && y == split { t = nikon_list(which + 1) }
-        let run: [i64; 2] = [0, 0]
+        tables.enter_row(y)
+        pred.start_row()
         for x in 0..w {
-            let c = s.code(d, t)
+            let c = s.code(d, tables.table)
             let (n, sh) = (c & 15, c >> 4)
             let diff: i64 = 0
             if n > 0 {
@@ -441,8 +616,8 @@ fn nikon_dots(d: [u8], at: u64, notes: u64, e: Ends, w: u64, h: u64, bits: u64) 
                 diff = (((r << 1) + 1) << sh >> 1).to_i64()
                 if diff >> (n - 1).to_i64() & 1 == 0 { diff -= (1i64 << n.to_i64()) - (if sh == 0 { 1 } else { 0 }) }
             }
-            if x < 2 { past[(y & 1) * 2 + x] = past[(y & 1) * 2 + x] + diff; run[x] = past[(y & 1) * 2 + x] } else { run[x & 1] = run[x & 1] + diff }
-            v.push(curve[std.num.clamp<i64>(run[x & 1], 0, 0x3fff).to_u64()])
+            let e = pred.step(y, x, diff)
+            v.push(curve[std.num.clamp<i64>(e, 0, 0x3fff).to_u64()])
         }
     }
     v
@@ -459,14 +634,25 @@ priv fn nikon_list(which: u64) -> Lookup {
     }
 }
 
+/// Sony's running sum down each column.
+priv struct SonyRun { sum: i64 = 0 }
+
+@inline
+@overflow(wrap)
+priv fn SonyRun.step(mut r: SonyRun, mut s: Sips, d: [u8], t: Lookup) -> u16 {
+    let code = s.code(d, t)
+    r.sum += s.lean(d, code)
+    (r.sum & 0xffff).to_u16()
+}
+
 /// Sony's first way: columns from right to left, the even rows of each before the odd ones.
 @overflow(wrap)
 fn sony_dots(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
     let t = lookup_pairs(15, [0xf11, 0xf10, 0xe0f, 0xd0e, 0xc0d, 0xb0c, 0xa0b, 0x90a, 0x809, 0x708, 0x607, 0x506, 0x405, 0x304, 0x303, 0x300, 0x202, 0x201])
     let v: Vec<u16> = Vec.filled(w * h, 0u16)
     let s = Sips { at, end: d.len() }
-    let sum: i64 = 0
-    for k in 0..w { let x = w - 1 - k; for odd in 0..2u64 { let y = odd; while y < h { sum += s.lean(d, s.code(d, t)); v[y * w + x] = (sum & 0xffff).to_u16(); y += 2 } } }
+    let run = SonyRun {}
+    for k in 0..w { let x = w - 1 - k; for odd in 0..2u64 { let y = odd; while y < h { v[y * w + x] = run.step(mut s, d, t); y += 2 } } }
     v
 }
 
@@ -524,32 +710,57 @@ fn Unsony.next(mut u: Unsony) -> u32 {
     k
 }
 
+const PHASE_STEPS: [u64; 10] = [8, 7, 6, 9, 11, 10, 5, 12, 14, 13]
+
+/// The predictor and the two lengths that one row of a Phase One or Leaf image shares in groups of eight dots.
+priv struct PhaseState {
+    past: [i64; 2] = [0, 0]
+    lens: [u64; 2] = [14, 14]
+}
+
+@inline
+@overflow(wrap)
+priv fn PhaseState.step(mut p: PhaseState, mut s: Sips, d: [u8], x: u64, w: u64, way: u64) -> u16 {
+    if x >= w / 8 * 8 { p.lens = [14, 14] } else if x & 7 == 0 {
+        for i in 0..2u64 {
+            let j: u64 = 0
+            while j < 5 && s.take(d, 1) == 0 { j += 1 }
+            if j > 0 { p.lens[i] = PHASE_STEPS[(j - 1) * 2 + s.take(d, 1)] }
+        }
+    }
+    let c = x & 1
+    if p.lens[c] == 14 { p.past[c] = s.take(d, 16).to_i64() } else { p.past[c] += s.take(d, p.lens[c]).to_i64() + 1 - (1i64 << (p.lens[c] - 1).to_i64()) }
+    let e = p.past[c] & 0xffff
+    if way == 5 && e < 256 { e = (e.to_f64() * e.to_f64() / 3.969 + 0.5).to_i64() }
+    std.num.min<i64>(if way == 8 { e } else { e << 2 }, 65535).to_u16()
+}
+
 /// Phase One and Leaf: eight dots share two lengths. Its bits come in words with the lowest byte first.
 @overflow(wrap)
 fn phase_dots(d: [u8], base: u64, rows: u64, w: u64, h: u64, way: u64) -> Vec<u16> {
     let v: Vec<u16> = Vec.with_capacity(w * h)
-    let steps: [u64; 10] = [8, 7, 6, 9, 11, 10, 5, 12, 14, 13]
     for y in 0..h {
         let from = std.num.min<u64>(base + LOW.u32(d, rows + y * 4), d.len())
         let words = swapped_words(d[from..std.num.min<u64>(from + w * 3 + 64, d.len())])
         let s = Sips { at: 0, end: words.len() }
-        let (past, lens): ([i64; 2], [u64; 2]) = ([0, 0], [14, 14])
-        for x in 0..w {
-            if x >= w / 8 * 8 { lens = [14, 14] } else if x & 7 == 0 {
-                for i in 0..2u64 {
-                    let j: u64 = 0
-                    while j < 5 && s.take(words, 1) == 0 { j += 1 }
-                    if j > 0 { lens[i] = steps[(j - 1) * 2 + s.take(words, 1)] }
-                }
-            }
-            let c = x & 1
-            if lens[c] == 14 { past[c] = s.take(words, 16).to_i64() } else { past[c] += s.take(words, lens[c]).to_i64() + 1 - (1i64 << (lens[c] - 1).to_i64()) }
-            let e = past[c] & 0xffff
-            if way == 5 && e < 256 { e = (e.to_f64() * e.to_f64() / 3.969 + 0.5).to_i64() }
-            v.push(std.num.min<i64>(if way == 8 { e } else { e << 2 }, 65535).to_u16())
-        }
+        let pred = PhaseState {}
+        for x in 0..w { v.push(pred.step(mut s, words, x, w, way)) }
     }
     v
+}
+
+/// Hasselblad's two predictors, one for each dot of a pair, at the start of a row.
+priv struct HasselbladRow { past: [i64; 2] = [0x8000, 0x8000] }
+
+@inline
+@overflow(wrap)
+priv fn HasselbladRow.step(mut p: HasselbladRow, mut s: Sips, d: [u8], t: Lookup) -> (u16, u16) {
+    let a = s.code(d, t)
+    let b = s.code(d, t)
+    // Sixteen bits are there too, unlike in other JPEGs.
+    p.past[0] += if a == 16 { let v = s.take(d, 16).to_i64(); if v == 65535 { -32768 } else if v >> 15 == 0 { v - 65535 } else { v } } else { s.lean(d, a) }
+    p.past[1] += if b == 16 { let v = s.take(d, 16).to_i64(); if v == 65535 { -32768 } else if v >> 15 == 0 { v - 65535 } else { v } } else { s.lean(d, b) }
+    ((p.past[0] & 0xffff).to_u16(), (p.past[1] & 0xffff).to_u16())
 }
 
 /// Hasselblad: a JPEG without loss that takes its dots by two, first both lengths and then both numbers.
@@ -569,32 +780,60 @@ fn hasselblad_dots(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> fails { Error }
     let s = Sips { at: 0, end: words.len() }
     let v: Vec<u16> = Vec.with_capacity(w * h)
     for _ in 0..h {
-        let past: [i64; 2] = [0x8000, 0x8000]
+        let row = HasselbladRow {}
         for _ in 0..(w + 1) / 2 {
-            let (a, b) = (s.code(words, t), s.code(words, t))
-            // Sixteen bits are there too, unlike in other JPEGs.
-            past[0] += if a == 16 { let v = s.take(words, 16).to_i64(); if v == 65535 { -32768 } else if v >> 15 == 0 { v - 65535 } else { v } } else { s.lean(words, a) }
-            past[1] += if b == 16 { let v = s.take(words, 16).to_i64(); if v == 65535 { -32768 } else if v >> 15 == 0 { v - 65535 } else { v } } else { s.lean(words, b) }
-            v.push((past[0] & 0xffff).to_u16())
-            v.push((past[1] & 0xffff).to_u16())
+            let (a, b) = row.step(mut s, words, t)
+            v.push(a)
+            v.push(b)
         }
         if w & 1 == 1 { v.truncate(v.len() - 1) }
     }
     v
 }
 
+/// Canon's predictor across its blocks: two bases, the carry of each block's first step, and where the base next resets.
+priv struct CanonBlocks {
+    base: [i64; 2] = [512, 512]
+    carry: i64 = 0
+    count: u64 = 0
+}
+
+/// Carries the first step of a block into the next block.
+@inline
+@overflow(wrap)
+priv fn CanonBlocks.begin(mut b: CanonBlocks, first: i64) -> i64 {
+    let step = first + b.carry
+    b.carry = step
+    step
+}
+
+/// One dot of a block, resetting the bases at the start of every row.
+@inline
+@overflow(wrap)
+priv fn CanonBlocks.step(mut b: CanonBlocks, w: u64, i: u64, diff: i64) -> u16 {
+    if b.count % w == 0 { b.base = [512, 512] }
+    b.count += 1
+    b.base[i & 1] += diff
+    (b.base[i & 1] & 0x3ff).to_u16()
+}
+
+/// Whether the packed part uses FF stuffing or keeps the two lowest bits apart.
+priv fn canon_low_bits(d: [u8]) -> bool {
+    let low = true
+    for i in 540..std.num.min<u64>(0x3fff, std.num.max<u64>(d.len(), 541) - 1) { if d[i] == 255 { if d[i + 1] != 0 { low = true; break }; low = false } }
+    low
+}
+
 /// Canon's oldest way (CRW): blocks of 64 numbers, a list for the first of them and one for the others.
 @overflow(wrap)
 fn canon_dots(d: [u8], w: u64, h: u64, which: u64) -> (Vec<u16>, u64) {
     // An FF in the packed part always has a zero behind it. Without that the two lowest bits come first, by themselves.
-    let low = true
-    for i in 540..std.num.min<u64>(0x3fff, std.num.max<u64>(d.len(), 541) - 1) { if d[i] == 255 { if d[i + 1] != 0 { low = true; break }; low = false } }
+    let low = canon_low_bits(d)
     let (first, second) = canon_lists(std.num.min<u64>(which, 2))
     let v: Vec<u16> = Vec.filled(w * h, 0u16)
     let from = 540 + (if low { w * h / 4 } else { 0 })
-    let s = Sips { at: std.num.min<u64>(from, d.len()), end: d.len(), stuffed: true }
-    let (carry, count): (i64, u64) = (0, 0)
-    let base: [i64; 2] = [512, 512]
+    let s = Sips { at: std.num.min<u64>(from, d.len()), end: d.len(), stuffing: .Stuffed }
+    let blocks = CanonBlocks {}
     let y: u64 = 0
     while y < h {
         for b in 0..std.num.min<u64>(8, h - y) * w / 64 {
@@ -610,14 +849,11 @@ fn canon_dots(d: [u8], w: u64, h: u64, which: u64) -> (Vec<u16>, u64) {
                 if n > 0 { let e = s.lean(d, n); if i < 64 { diff[i] = e } }
                 i += 1
             }
-            diff[0] += carry
-            carry = diff[0]
+            diff[0] = blocks.begin(diff[0])
             for i in 0..64u64 {
-                if count % w == 0 { base = [512, 512] }
-                count += 1
-                base[i & 1] += diff[i]
+                let e = blocks.step(w, i, diff[i])
                 let o = y * w + b * 64 + i
-                if o < v.len() { v[o] = (base[i & 1] & 0x3ff).to_u16() }
+                if o < v.len() { v[o] = e }
             }
         }
         y += 8

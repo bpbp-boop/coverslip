@@ -38,13 +38,115 @@ priv const DC_OP_CLOSE: u32 = 4u32
 priv const DC_OP_EDIT: u32 = 5u32
 priv const DC_OP_SAVE: u32 = 6u32
 
+@derive(Copy, Eq)
+priv struct DcMapping {
+    addr: u64 = 0u64
+    size: u32 = 0u32
+}
+
+// Owned input snapshot or the file mapping that backs WIC. Empty means no readable source.
+priv enum DcInput {
+    Empty,
+    Snapshot(Vec<u8>),
+    Mapped(DcMapping),
+}
+
+@derive(Copy, Eq)
+priv enum DcProbe {
+    Unsupported,
+    Rejected(u32),
+    Ready { format: u8, width: u32, height: u32 },
+}
+
+// Closed and Loaded describe a session whose Open has not (yet) produced an image. Photo is a
+// transfuse decode already uploaded as the view. Builtin reads snapshotted bytes through the
+// built-in decoders; BuiltinStreamed keeps the built-in probe when WIC inspection failed and
+// reads bands through WIC streams. WicCached decodes one WIC frame into the view; WicStreamed
+// reopens the WIC decoder from the input for each read.
+@derive(Copy, Eq)
+priv enum DcSourceState {
+    Closed,
+    Loaded,
+    Photo,
+    Builtin,
+    BuiltinStreamed,
+    WicCached,
+    WicStreamed,
+}
+
+@derive(Copy, Eq)
+priv enum DcViewCache {
+    Empty,
+    Ready { bitmap: u64, eighths: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum DcLoop {
+    Forever,
+    Remaining(u32),
+    Exhausted,
+}
+
+@derive(Copy, Eq)
+priv enum DcPlayback {
+    None,
+    Playing { gif: u64, frames_shown: u32, loops: DcLoop, delay_ms: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum DcCycle {
+    Restart,
+    Stop,
+}
+
+@derive(Copy, Eq)
+priv enum DcJobSource {
+    Cached(u64),
+    Streamed(u64),
+}
+
+@derive(Copy, Eq)
+priv enum DcOutput {
+    Direct(u64),
+    Turned { scratch: u64, out: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum DcSection {
+    Failed,
+    Ready(u64),
+}
+
+@derive(Copy, Eq)
+priv enum DcLossless {
+    Ineligible,
+    Saved,
+    Retry,
+}
+
+@derive(Copy, Eq)
+priv enum DcOp {
+    Open,
+    Render,
+    NextFrame,
+    Close,
+    Edit,
+    Save,
+    Unknown,
+}
+
+@derive(Copy, Eq)
+priv enum DcSession {
+    Listening,
+    Replying,
+    Done,
+}
+
 priv struct DcSource {
-    bytes: Vec<u8> = []
-    mapped: u64 = 0
-    mapped_size: u32 = 0
-    loaded: bool = false
-    blood: bool = false
-    stream: bool = false
+    input: DcInput = DcInput.Empty
+    state: DcSourceState = DcSourceState.Closed
+    playback: DcPlayback = DcPlayback.None
+    canvas: u64 = 0u64
     format: u8 = 0u8
     raw_w: u32 = 0u32
     raw_h: u32 = 0u32
@@ -53,13 +155,7 @@ priv struct DcSource {
     profile: u64 = 0u64
     decoder: u64 = 0u64
     frame: u64 = 0u64
-    view: u64 = 0u64
-    view_eighths: u32 = 8u32
-    gif: u64 = 0u64
-    canvas: u64 = 0u64
-    delay_ms: u32 = 0u32
-    frames_shown: u32 = 0u32
-    plays: u32 = 0u32
+    view: DcViewCache = DcViewCache.Empty
 }
 
 @derive(Copy)
@@ -73,17 +169,34 @@ priv struct DcPlan {
     out_h: u32 = 0u32
 }
 
-// Plain copy for worker threads: no owned buffers, only pointers and scalars.
+@derive(Copy, Eq)
+priv struct DcBand {
+    top: u32 = 0u32
+    bottom: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+priv struct DcBands {
+    count: u64 = 0u64
+    height: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct DcFrameSet {
+    decoders: [u64; 8] = [0u64; 8]
+    frames: [u64; 8] = [0u64; 8]
+    count: u64 = 0u64
+}
+
+// Plain copy for worker threads: no owned buffers, only pointers, scalars and an explicit source.
 @derive(Copy)
 priv struct DcRenderJob {
     wic: u64 = 0u64
-    view: u64 = 0u64
+    source: DcJobSource = DcJobSource.Cached(0u64)
     profile: u64 = 0u64
-    frame: u64 = 0u64
     stored: u64 = 0u64
     raw_w: u32 = 0u32
     raw_h: u32 = 0u32
-    stream: bool = false
     p: DcPlan = DcPlan {}
     draft: bool = false
     grey: u32 = 0u32
@@ -127,6 +240,84 @@ priv fn dc_inside_edit(r: wire.Region, e: wire.Edit) -> bool {
 
 priv fn dc_whole_part(p: DcPlan) -> bool {
     p.part.x == 0u32 && p.part.y == 0u32 && p.part.w == p.width && p.part.h == p.height
+}
+
+priv fn dc_source_ready(s: DcSource) -> bool {
+    s.state != DcSourceState.Closed
+}
+
+priv fn DcSourceState.streams(state: DcSourceState) -> bool {
+    match state {
+        .BuiltinStreamed | .WicStreamed => true,
+        .Closed | .Loaded | .Photo | .Builtin | .WicCached => false,
+    }
+}
+
+priv fn DcSourceState.after_wic_fallback(state: DcSourceState) -> DcSourceState {
+    match state {
+        .Builtin => .WicCached,
+        .BuiltinStreamed => .WicStreamed,
+        .Closed | .Loaded | .Photo | .WicCached | .WicStreamed => state,
+    }
+}
+
+priv fn dc_band_plan(out_h: u32, cap: u64) -> DcBands {
+    DcBands { count: std.num.min(out_h.to_u64(), cap), height: out_h }
+}
+
+priv fn DcBands.range(bands: DcBands, i: u64) -> DcBand {
+    DcBand {
+        top: (bands.height.to_u64() * i / bands.count).to_u32(),
+        bottom: (bands.height.to_u64() * (i + 1u64) / bands.count).to_u32(),
+    }
+}
+
+priv fn dc_view_satisfies(view: DcViewCache, needed: u32) -> bool {
+    match view {
+        .Ready { bitmap, eighths } => bitmap != 0u64 && eighths >= needed,
+        .Empty => false,
+    }
+}
+
+priv fn dc_view_bitmap(view: DcViewCache) -> u64 {
+    match view {
+        .Ready { bitmap, .. } => bitmap,
+        .Empty => 0u64,
+    }
+}
+
+priv fn dc_view_release(mut view: DcViewCache) needs { DecodeApi, std.Unsafe } {
+    let current = view
+    match current {
+        .Ready { bitmap, .. } => wic_release(bitmap),
+        .Empty => {},
+    }
+    view = DcViewCache.Empty
+}
+
+priv fn dc_view_own(mut view: DcViewCache, bitmap: u64, eighths: u32) needs { DecodeApi, std.Unsafe } {
+    dc_view_release(mut view)
+    view = DcViewCache.Ready { bitmap, eighths }
+}
+
+priv fn dc_view_share(mut view: DcViewCache, bitmap: u64, eighths: u32) needs { DecodeApi, std.Unsafe } {
+    wic_add_ref(bitmap)
+    dc_view_release(mut view)
+    view = DcViewCache.Ready { bitmap, eighths }
+}
+
+priv fn dc_has_animation(s: DcSource) -> bool {
+    match s.playback {
+        .Playing { gif, .. } => gif != 0u64,
+        .None => false,
+    }
+}
+
+priv fn dc_delay(s: DcSource) -> u32 {
+    match s.playback {
+        .Playing { delay_ms, .. } => delay_ms,
+        .None => 0u32,
+    }
 }
 
 @overflow(wrap)
@@ -174,16 +365,18 @@ priv fn dc_codec_status(rc: i32) -> u32 {
 // ---- source lifetime ----
 
 priv fn dc_source_reset(mut s: DcSource) needs { DecodeApi, std.Unsafe } {
-    if s.gif != 0u64 {
-        pic_gif_close(s.gif)
-        s.gif = 0u64
+    let playback = s.playback
+    match playback {
+        .Playing { gif, .. } => pic_gif_close(gif),
+        .None => {},
     }
-    wic_reset(mut s.view)
+    s.playback = DcPlayback.None
+    dc_view_release(mut s.view)
     wic_reset(mut s.frame)
     wic_reset(mut s.decoder)
     wic_reset(mut s.profile)
     wic_reset(mut s.canvas)
-    dc_unmap(s.mapped)
+    dc_input_release(mut s.input)
     s = DcSource {}
 }
 
@@ -226,29 +419,86 @@ priv fn dc_read_metadata(mut s: DcSource, wic: u64) needs { DecodeApi, Transform
 
 priv fn dc_may_have_metadata(s: DcSource) -> bool {
     if s.format == DC_FORMAT_JPEG || s.format == DC_FORMAT_PNG || s.format == DC_FORMAT_WEBP {
-        return has_metadata(s.bytes)
+        return has_metadata(dc_input_bytes(s))
     }
     s.format == DC_FORMAT_TIFF
 }
 
-priv fn dc_add_tga_footer(mut s: DcSource) -> bool {
-    if !s.loaded || s.bytes.len() <= 18u64 { return false }
-    let h = s.bytes
-    let kind = h[2] & 7u8
-    let bits = h[16]
-    let kind_ok = (h[2] & 0xf7u8) == kind && kind >= 1u8 && kind <= 3u8
-        && h[1] == (if kind == 1u8 { 1u8 } else { 0u8 })
-        && (h[12] | h[13]) != 0u8 && (h[14] | h[15]) != 0u8
-        && (bits == 8u8 || (kind == 2u8 && (bits == 15u8 || bits == 16u8 || bits == 24u8 || bits == 32u8)))
-    if !kind_ok { return false }
-    let i: u64 = 0u64
-    while i < 8u64 {
-        s.bytes.push(0u8)
-        i += 1u64
+priv fn dc_probe_from_status(status: u32, header: [u8]) -> DcProbe {
+    if status == DC_STATUS_OK {
+        return DcProbe.Ready {
+            format: header[8],
+            width: std.bytes.load_u32_le(header, 0u64),
+            height: std.bytes.load_u32_le(header, 4u64),
+        }
     }
-    s.bytes.push_bytes(b"TRUEVISION-XFILE.")
-    s.bytes.push(0u8)
-    true
+    if status == DC_STATUS_UNSUPPORTED { return DcProbe.Unsupported }
+    DcProbe.Rejected(status)
+}
+
+priv fn dc_probe_status(probe: DcProbe) -> u32 {
+    match probe {
+        .Ready { .. } => DC_STATUS_OK,
+        .Unsupported => DC_STATUS_UNSUPPORTED,
+        .Rejected(status) => status,
+    }
+}
+
+priv fn dc_probe_builtin(mut s: DcSource, limit: u32) -> DcProbe {
+    let header = [0u8; 16]
+    let status = image.abi.c_probe(dc_input_bytes(s), limit, mut header).to_u32()
+    let probe = dc_probe_from_status(status, header)
+    match probe {
+        .Unsupported => {
+            let jxl_status = dc_codec_status(pic_jxl_probe(dc_input_bytes(s), limit, mut header))
+            let jxl = dc_probe_from_status(jxl_status, header)
+            match jxl {
+                .Unsupported => {
+                    if dc_add_tga_footer(mut s) {
+                        let tga = image.abi.c_probe(dc_input_bytes(s), limit, mut header).to_u32()
+                        return dc_probe_from_status(tga, header)
+                    }
+                    DcProbe.Unsupported
+                },
+                other => other,
+            }
+        },
+        other => other,
+    }
+}
+
+priv fn dc_input_with_tga_footer(move input: DcInput) -> (bool, DcInput) {
+    match move input {
+        .Snapshot(bytes) => {
+            if bytes.len() <= 18u64 { return (false, DcInput.Snapshot(move bytes)) }
+            let h = bytes.view_of()
+            let kind = h[2] & 7u8
+            let bits = h[16]
+            let kind_ok = (h[2] & 0xf7u8) == kind && kind >= 1u8 && kind <= 3u8
+                && h[1] == (if kind == 1u8 { 1u8 } else { 0u8 })
+                && (h[12] | h[13]) != 0u8 && (h[14] | h[15]) != 0u8
+                && (bits == 8u8 || (kind == 2u8 && (bits == 15u8 || bits == 16u8 || bits == 24u8 || bits == 32u8)))
+            if !kind_ok { return (false, DcInput.Snapshot(move bytes)) }
+            let i: u64 = 0u64
+            while i < 8u64 {
+                bytes.push(0u8)
+                i += 1u64
+            }
+            bytes.push_bytes(b"TRUEVISION-XFILE.")
+            bytes.push(0u8)
+            (true, DcInput.Snapshot(move bytes))
+        },
+        .Mapped(mapping) => (false, DcInput.Mapped(mapping)),
+        .Empty => (false, DcInput.Empty),
+    }
+}
+
+priv fn dc_add_tga_footer(mut s: DcSource) -> bool {
+    if !dc_input_is_snapshot(s) { return false }
+    let input = std.mem.replace(mut s.input, DcInput.Empty)
+    let (added, next) = dc_input_with_tga_footer(move input)
+    s.input = next
+    added
 }
 
 // Copies a tightly packed byte buffer into WIC bitmap lock memory and releases the lock.
@@ -297,52 +547,87 @@ priv fn dc_create_bitmap(wic: u64, w: u32, h: u32, mut out: u64) -> u32 needs { 
     if hr >= 0i32 { DC_STATUS_OK } else { DC_STATUS_TOO_LARGE }
 }
 
+priv fn dc_cycle_after_end(frames_shown: u32, loops: DcLoop) -> (DcLoop, DcCycle) {
+    if frames_shown <= 1u32 { return (loops, DcCycle.Stop) }
+    match loops {
+        .Forever => (DcLoop.Forever, DcCycle.Restart),
+        .Remaining(plays) => {
+            if plays > 1u32 { (DcLoop.Remaining(plays - 1u32), DcCycle.Restart) }
+            else { (DcLoop.Exhausted, DcCycle.Stop) }
+        },
+        .Exhausted => (DcLoop.Exhausted, DcCycle.Stop),
+    }
+}
+
+priv fn dc_set_playback(mut s: DcSource, gif: u64, frames_shown: u32, loops: DcLoop, delay_ms: u32) {
+    s.playback = DcPlayback.Playing { gif, frames_shown, loops, delay_ms }
+}
+
 // Composes the next GIF frame into the persistent canvas bitmap.
 @overflow(wrap)
 priv fn dc_compose_gif_frame(mut s: DcSource, wic: u64) -> u32 needs { DecodeApi, std.Unsafe } {
+    let playback = s.playback
+    let (gif0, shown0, loops0) = match playback {
+        .Playing { gif, frames_shown, loops, .. } => (gif, frames_shown, loops),
+        .None => return DC_STATUS_IO,
+    }
     if s.canvas == 0u64 {
         let st = dc_create_bitmap(wic, s.raw_w, s.raw_h, mut s.canvas)
         if st != DC_STATUS_OK { return st }
-        wic_assign(mut s.view, s.canvas)
+        dc_view_share(mut s.view, s.canvas, 8u32)
     }
+    let gif = gif0
+    let frames_shown = shown0
+    let loops = loops0
     let rc: i32 = 0i32
     let delay: u32 = 0u32
-    let st = dc_gif_next_into(s, mut rc, mut delay)
+    let st = dc_gif_next_into(s, gif, mut rc, mut delay)
     if st != DC_STATUS_OK { return st }
     if rc == DC_GIF_END {
-        let again = s.frames_shown > 1u32
-            && (s.plays == 0u32 || dc_dec_play(mut s) > 0u32)
-        s.delay_ms = 0u32
-        if !again { return DC_STATUS_OK }
-        pic_gif_close(s.gif)
-        s.gif = pic_gif_open(s.bytes)
-        s.frames_shown = 0u32
-        let st2 = dc_gif_next_into(s, mut rc, mut delay)
-        if st2 != DC_STATUS_OK { return st2 }
+        let (next_loops, cycle) = dc_cycle_after_end(frames_shown, loops)
+        if cycle is .Stop {
+            dc_set_playback(mut s, gif, frames_shown, next_loops, 0u32)
+            return DC_STATUS_OK
+        }
+        pic_gif_close(gif)
+        let next_gif = pic_gif_open(dc_input_bytes(s))
+        if next_gif == 0u64 {
+            s.playback = DcPlayback.None
+            return DC_STATUS_MALFORMED
+        }
+        let rc2: i32 = 0i32
+        let delay2: u32 = 0u32
+        let st2 = dc_gif_next_into(s, next_gif, mut rc2, mut delay2)
+        if st2 != DC_STATUS_OK {
+            dc_set_playback(mut s, next_gif, 0u32, next_loops, 0u32)
+            return st2
+        }
+        if rc2 != 1i32 {
+            dc_set_playback(mut s, next_gif, 0u32, next_loops, 0u32)
+            return dc_codec_status(rc2)
+        }
+        let next_delay = if delay2 < 20u32 { 100u32 } else { delay2 }
+        dc_set_playback(mut s, next_gif, 1u32, next_loops, next_delay)
+        return DC_STATUS_OK
     }
     if rc != 1i32 {
-        s.delay_ms = 0u32
-        if s.frames_shown != 0u32 { return DC_STATUS_OK }
+        dc_set_playback(mut s, gif, frames_shown, loops, 0u32)
+        if frames_shown != 0u32 { return DC_STATUS_OK }
         return dc_codec_status(rc)
     }
-    s.frames_shown += 1u32
-    s.delay_ms = if delay < 20u32 { 100u32 } else { delay }
+    let next_delay = if delay < 20u32 { 100u32 } else { delay }
+    dc_set_playback(mut s, gif, frames_shown + 1u32, loops, next_delay)
     DC_STATUS_OK
 }
 
-priv fn dc_dec_play(mut s: DcSource) -> u32 {
-    s.plays -= 1u32
-    s.plays
-}
-
 @overflow(wrap)
-priv fn dc_gif_next_into(s: DcSource, mut rc: i32, mut delay: u32) -> u32 needs { DecodeApi, std.Unsafe } {
+priv fn dc_gif_next_into(s: DcSource, gif: u64, mut rc: i32, mut delay: u32) -> u32 needs { DecodeApi, std.Unsafe } {
     let need = s.raw_w.to_u64() * s.raw_h.to_u64() * 4u64
     let buf: Vec<u8> = Vec.new()
     std.Vec.resize_u8(mut buf, need, 0u8)
     let view = buf.view_of_mut()
     delay = 0u32
-    rc = pic_gif_next(s.gif, s.bytes, mut delay, mut view)
+    rc = pic_gif_next(gif, dc_input_bytes(s), mut delay, mut view)
     if rc != OK { return DC_STATUS_OK } // Leave the last frame visible at end of playback.
     dc_bitmap_write(s.canvas, s.raw_w, s.raw_h, buf.view_of())
 }
@@ -400,18 +685,22 @@ priv fn dc_scale(wic: u64, mut image: u64, w: u32, h: u32, enlarge: u32, draft: 
 
 // The planned pixels before turning; each caller builds its own pipeline so threads can read theirs.
 @overflow(wrap)
-priv fn dc_shape_core(wic: u64, view: u64, raw_w: u32, raw_h: u32, stream: bool, frame: u64,
+priv fn dc_shape_core(wic: u64, source: DcJobSource, raw_w: u32, raw_h: u32,
                       p: DcPlan, draft: bool, mut image: u64, open_hr: i32) -> i32 needs { DecodeApi, TransformApi, std.Unsafe } {
-    wic_assign(mut image, view)
     let hr: i32 = 0i32
-    if stream {
-        if open_hr < 0i32 {
-            hr = open_hr
-        } else if frame == 0u64 {
-            hr = -1i32
-        } else {
-            hr = dc_prepare_into(true, frame, mut image, wic)
-        }
+    match source {
+        .Cached(view) => {
+            wic_assign(mut image, view)
+        },
+        .Streamed(frame) => {
+            if open_hr < 0i32 {
+                hr = open_hr
+            } else if frame == 0u64 {
+                hr = -1i32
+            } else {
+                hr = dc_prepare_into(true, frame, mut image, wic)
+            }
+        },
     }
     let target = p.crop
     let resized = p.width != target.w || p.height != target.h
@@ -443,26 +732,29 @@ priv fn dc_shape_core(wic: u64, view: u64, raw_w: u32, raw_h: u32, stream: bool,
 
 @overflow(wrap)
 priv fn dc_shape(s: DcSource, p: DcPlan, draft: bool, mut image: u64, wic: u64) -> i32 needs { DecodeApi, TransformApi, std.Unsafe } {
+    let streamed = s.state.streams()
     let decoder: u64 = 0u64
     let frame: u64 = 0u64
     let open_hr: i32 = 0i32
-    if s.stream {
+    if streamed {
         let (fhr, d, f) = dc_open_frame(wic, s)
         open_hr = fhr
         decoder = d
         frame = f
     }
-    let hr = dc_shape_core(wic, s.view, s.raw_w, s.raw_h, s.stream, frame, p, draft, mut image, open_hr)
+    let source = if streamed { DcJobSource.Streamed(frame) } else { DcJobSource.Cached(dc_view_bitmap(s.view)) }
+    let hr = dc_shape_core(wic, source, s.raw_w, s.raw_h, p, draft, mut image, open_hr)
     wic_release(frame)
     wic_release(decoder)
     hr
 }
 
-priv fn dc_display(mut s: DcSource, raw: u64, wic: u64) -> u32 needs { DecodeApi, TransformApi, std.Unsafe } {
+priv fn dc_display(mut s: DcSource, raw: u64, wic: u64, eighths: u32) -> u32 needs { DecodeApi, TransformApi, std.Unsafe } {
+    let streamed = s.state.streams()
     let ready: u64 = 0u64
-    let hr = dc_prepare_into(s.stream, raw, mut ready, wic)
+    let hr = dc_prepare_into(streamed, raw, mut ready, wic)
     let ok = hr >= 0i32
-    if ok && !s.stream && ready != raw {
+    if ok && !streamed && ready != raw {
         let cached: u64 = 0u64
         let chr = wic_factory_bitmap_from_source(wic, ready, WIC_BITMAP_CACHE_ON_LOAD, mut cached)
         if chr >= 0i32 {
@@ -473,52 +765,56 @@ priv fn dc_display(mut s: DcSource, raw: u64, wic: u64) -> u32 needs { DecodeApi
         }
     }
     if ok {
-        wic_assign(mut s.view, ready)
+        dc_view_own(mut s.view, ready, eighths)
+        return DC_STATUS_OK
     }
     wic_release(ready)
-    if ok { DC_STATUS_OK } else { DC_STATUS_MALFORMED }
+    DC_STATUS_MALFORMED
 }
 
 @overflow(wrap)
 priv fn dc_ensure_view(mut s: DcSource, eighths_in: u32, wic: u64) -> u32 needs { DecodeApi, TransformApi, std.tasks.Tasks, std.Unsafe } {
-    let eighths = eighths_in
-    if s.view != 0u64 && s.view_eighths >= eighths { return DC_STATUS_OK }
-    if s.gif != 0u64 { return dc_compose_gif_frame(mut s, wic) }
-    wic_reset(mut s.view)
-    s.view_eighths = 8u32
-    if s.blood {
-        let raw: u64 = 0u64
-        let status = DC_STATUS_OK
-        if s.format != DC_FORMAT_JPEG {
-            status = dc_fill_blood(s, mut raw, wic)
-        } else {
-            // The render plan now knows EXIF orientation, crop and output size. Decode
-            // only the requested scale, and skip pixels altogether for lossless saves.
-            status = dc_decode_jpeg(s, eighths, mut raw, wic)
-            if status != DC_STATUS_OK && eighths < 8u32 {
-                wic_reset(mut raw)
-                eighths = 8u32
-                status = dc_decode_jpeg(s, 8u32, mut raw, wic)
+    if dc_view_satisfies(s.view, eighths_in) { return DC_STATUS_OK }
+    if dc_has_animation(s) { return dc_compose_gif_frame(mut s, wic) }
+    dc_view_release(mut s.view)
+    let state = s.state
+    match state {
+        .Builtin | .BuiltinStreamed => {
+            let raw: u64 = 0u64
+            let used = 8u32
+            let status = DC_STATUS_OK
+            if s.format != DC_FORMAT_JPEG {
+                status = dc_fill_blood(s, mut raw, wic)
+            } else {
+                // The render plan now knows EXIF orientation, crop and output size. Decode
+                // only the requested scale, and skip pixels altogether for lossless saves.
+                used = eighths_in
+                status = dc_decode_jpeg(s, eighths_in, mut raw, wic)
+                if status != DC_STATUS_OK && eighths_in < 8u32 {
+                    wic_reset(mut raw)
+                    used = 8u32
+                    status = dc_decode_jpeg(s, 8u32, mut raw, wic)
+                }
             }
-            s.view_eighths = eighths
-        }
-        if status == DC_STATUS_OK {
-            let dst = dc_display(mut s, raw, wic)
+            if status == DC_STATUS_OK {
+                let dst = dc_display(mut s, raw, wic, used)
+                wic_release(raw)
+                return dst
+            }
             wic_release(raw)
-            return dst
-        }
-        wic_release(raw)
-        let w: u32 = 0u32
-        let h: u32 = 0u32
-        if dc_open_wic(mut s, wic) < 0i32
-            || wic_source_get_size(s.frame, mut w, mut h) < 0i32
-            || w != s.raw_w || h != s.raw_h {
-            return status
-        }
-        s.blood = false
-        s.view_eighths = 8u32
+            let w: u32 = 0u32
+            let h: u32 = 0u32
+            if dc_open_wic(mut s, wic) < 0i32
+                || wic_source_get_size(s.frame, mut w, mut h) < 0i32
+                || w != s.raw_w || h != s.raw_h {
+                return status
+            }
+            s.state = s.state.after_wic_fallback()
+            dc_display(mut s, s.frame, wic, 8u32)
+        },
+        .WicCached | .WicStreamed => dc_display(mut s, s.frame, wic, 8u32),
+        .Closed | .Loaded | .Photo => DC_STATUS_MALFORMED,
     }
-    dc_display(mut s, s.frame, wic)
 }
 
 // ---- render ----
@@ -576,11 +872,67 @@ priv fn dc_turn_rows(from: u64, w: u32, h: u32, orientation: u32, top: u32, bott
     }
 }
 
+priv fn dc_frame_set_open(mut set: DcFrameSet, wic: u64, s: DcSource, count: u64) -> bool needs { DecodeApi, std.Unsafe } {
+    while set.count < count {
+        let (hr, decoder, frame) = dc_open_frame(wic, s)
+        if hr < 0i32 {
+            dc_frame_set_close(mut set)
+            return false
+        }
+        set.decoders[set.count] = decoder
+        set.frames[set.count] = frame
+        set.count += 1u64
+    }
+    true
+}
+
+priv fn dc_frame_set_close(mut set: DcFrameSet) needs { DecodeApi, std.Unsafe } {
+    let k: u64 = 0u64
+    while k < set.count {
+        wic_release(set.frames[k])
+        wic_release(set.decoders[k])
+        k += 1u64
+    }
+    set.count = 0u64
+}
+
+@overflow(wrap)
+priv fn dc_map_section(section: u64, bytes: u64) -> DcSection needs { DecodeApi, std.Unsafe } {
+    let addr = if bytes != 0u64 && bytes <= 0xFFFF_FFFFu64 {
+        DecodeApi.map_view_of_file(section, DC_FILE_MAP_WRITE, 0u32, 0u32, bytes)
+    } else {
+        0u64
+    }
+    let _ = DecodeApi.close_handle(section)
+    if addr == 0u64 { DcSection.Failed } else { DcSection.Ready(addr) }
+}
+
+priv fn dc_section_release(section: DcSection) needs { DecodeApi, std.Unsafe } {
+    match section {
+        .Ready(addr) => dc_unmap(addr),
+        .Failed => {},
+    }
+}
+
+priv fn dc_output_stored(output: DcOutput) -> u64 {
+    match output {
+        .Direct(addr) => addr,
+        .Turned { scratch, .. } => scratch,
+    }
+}
+
+priv fn dc_output_release(output: DcOutput) needs { DecodeApi, std.Unsafe } {
+    match output {
+        .Direct(_) => {},
+        .Turned { scratch, .. } => dc_vfree(scratch),
+    }
+}
+
 @overflow(wrap)
 priv fn dc_render_rows_core(job: DcRenderJob) -> bool needs { DecodeApi, TransformApi, std.Unsafe } {
     let image: u64 = 0u64
     let shown: u64 = 0u64
-    let hr = dc_shape_core(job.wic, job.view, job.raw_w, job.raw_h, job.stream, job.frame,
+    let hr = dc_shape_core(job.wic, job.source, job.raw_w, job.raw_h,
         job.p, job.draft, mut image, 0i32)
     if hr >= 0i32 {
         hr = to_display(job.wic, image, 1u32, job.profile, mut shown)
@@ -608,25 +960,41 @@ priv fn dc_render_rows_core(job: DcRenderJob) -> bool needs { DecodeApi, Transfo
 @overflow(wrap)
 priv fn dc_render_rows(s: DcSource, p: DcPlan, draft: bool, grey: u32, top: u32, bottom: u32,
                         stored: u64, wic: u64) -> bool needs { DecodeApi, TransformApi, std.Unsafe } {
-    let job = DcRenderJob {
-        wic,
-        view: s.view,
-        profile: s.profile,
-        frame: 0u64,
-        stored,
-        raw_w: s.raw_w,
-        raw_h: s.raw_h,
-        stream: s.stream,
-        p,
-        draft,
-        grey,
-        top,
-        bottom,
+    if !s.state.streams() {
+        let job = DcRenderJob {
+            wic,
+            source: DcJobSource.Cached(dc_view_bitmap(s.view)),
+            profile: s.profile,
+            stored,
+            raw_w: s.raw_w,
+            raw_h: s.raw_h,
+            p,
+            draft,
+            grey,
+            top,
+            bottom,
+        }
+        return dc_render_rows_core(job)
     }
-    if !s.stream { return dc_render_rows_core(job) }
     let (hr, decoder, frame) = dc_open_frame(wic, s)
-    let j2 = DcRenderJob { frame, ..job }
-    let ok = if hr >= 0i32 { dc_render_rows_core(j2) } else { false }
+    let ok = if hr >= 0i32 {
+        let job = DcRenderJob {
+            wic,
+            source: DcJobSource.Streamed(frame),
+            profile: s.profile,
+            stored,
+            raw_w: s.raw_w,
+            raw_h: s.raw_h,
+            p,
+            draft,
+            grey,
+            top,
+            bottom,
+        }
+        dc_render_rows_core(job)
+    } else {
+        false
+    }
     wic_release(frame)
     wic_release(decoder)
     ok
@@ -651,60 +1019,50 @@ pub fn dc_turn_worker_entry(param: u64) -> u32 {
 
 @overflow(wrap)
 priv fn dc_parallel_render(s: DcSource, p: DcPlan, draft: bool, grey: u32, stored: u64, cap: u64, wic: u64) -> bool needs { DecodeApi, TransformApi, std.Unsafe } {
-    let bands = std.num.min(p.out_h.to_u64(), cap)
-    if bands == 1 { return dc_render_rows(s, p, draft, grey, 0, p.out_h, stored, wic) }
+    let bands = dc_band_plan(p.out_h, cap)
+    if bands.count == 0u64 { return true }
+    if bands.count == 1u64 {
+        let band = bands.range(0u64)
+        return dc_render_rows(s, p, draft, grey, band.top, band.bottom, stored, wic)
+    }
     let job_size = std.mem.size_of<DcRenderJob>()
-    let jobs_addr = DecodeApi.virtual_alloc(0u64, bands * job_size, DC_MEM_COMMIT_RESERVE, DC_PAGE_READWRITE)
+    let jobs_addr = DecodeApi.virtual_alloc(0u64, bands.count * job_size, DC_MEM_COMMIT_RESERVE, DC_PAGE_READWRITE)
     if jobs_addr == 0u64 {
         let i: u64 = 0u64
-        while i < bands {
-            let top = (p.out_h.to_u64() * i / bands).to_u32()
-            let bottom = (p.out_h.to_u64() * (i + 1u64) / bands).to_u32()
-            if !dc_render_rows(s, p, draft, grey, top, bottom, stored, wic) { return false }
+        while i < bands.count {
+            let band = bands.range(i)
+            if !dc_render_rows(s, p, draft, grey, band.top, band.bottom, stored, wic) { return false }
             i += 1u64
         }
         return true
     }
     defer dc_vfree(jobs_addr)
-    let decoders = [0u64; 8]
-    let frames = [0u64; 8]
-    let opened: u64 = 0u64
-    if s.stream {
-        while opened < bands {
-            let (hr, dec, fr) = dc_open_frame(wic, s)
-            if hr < 0i32 { break }
-            decoders[opened] = dec
-            frames[opened] = fr
-            opened += 1u64
-        }
-        if opened != bands {
-            let k: u64 = 0u64
-            while k < opened {
-                wic_release(frames[k])
-                wic_release(decoders[k])
-                k += 1u64
-            }
-            return false
-        }
+    let streamed = s.state.streams()
+    let frames = DcFrameSet {}
+    if streamed {
+        if !dc_frame_set_open(mut frames, wic, s, bands.count) { return false }
     }
+    let view = dc_view_bitmap(s.view)
     let i: u64 = 0u64
-    while i < bands {
-        let top = (p.out_h.to_u64() * i / bands).to_u32()
-        let bottom = (p.out_h.to_u64() * (i + 1u64) / bands).to_u32()
+    while i < bands.count {
+        let band = bands.range(i)
+        let source = if streamed {
+            DcJobSource.Streamed(frames.frames[i])
+        } else {
+            DcJobSource.Cached(view)
+        }
         let job = DcRenderJob {
             wic,
-            view: s.view,
+            source,
             profile: s.profile,
-            frame: frames[i],
             stored,
             raw_w: s.raw_w,
             raw_h: s.raw_h,
-            stream: s.stream,
             p,
             draft,
             grey,
-            top,
-            bottom,
+            top: band.top,
+            bottom: band.bottom,
         }
         std.ffi.MutPtr<DcRenderJob>.from_raw(jobs_addr + i * job_size).write(job)
         i += 1u64
@@ -714,7 +1072,7 @@ priv fn dc_parallel_render(s: DcSource, p: DcPlan, draft: bool, grey: u32, store
     let hcount: u64 = 0u64
     let failed = false
     let j: u64 = 1u64
-    while j < bands {
+    while j < bands.count {
         let tid: u32 = 0u32
         let h = DecodeApi.create_thread(0u64, 0u64, start, jobs_addr + j * job_size, 0u32, mut tid)
         if h == 0u64 {
@@ -737,36 +1095,30 @@ priv fn dc_parallel_render(s: DcSource, p: DcPlan, draft: bool, grey: u32, store
         let _ = DecodeApi.close_handle(h)
         w += 1u64
     }
-    let k: u64 = 0u64
-    while k < opened {
-        wic_release(frames[k])
-        wic_release(decoders[k])
-        k += 1u64
-    }
+    dc_frame_set_close(mut frames)
     !failed
 }
 
 @overflow(wrap)
 priv fn dc_parallel_turn(stored: u64, w: u32, h: u32, orientation: u32, out_addr: u64, out_h: u32, cap: u64) needs { DecodeApi, std.Unsafe } {
-    let bands = std.num.min(out_h.to_u64(), cap)
+    let bands = dc_band_plan(out_h, cap)
+    if bands.count == 0u64 { return }
     let job_size = std.mem.size_of<DcTurnJob>()
-    let jobs_addr = DecodeApi.virtual_alloc(0u64, bands * job_size, DC_MEM_COMMIT_RESERVE, DC_PAGE_READWRITE)
+    let jobs_addr = DecodeApi.virtual_alloc(0u64, bands.count * job_size, DC_MEM_COMMIT_RESERVE, DC_PAGE_READWRITE)
     if jobs_addr == 0u64 {
         let i: u64 = 0u64
-        while i < bands {
-            let top = (out_h.to_u64() * i / bands).to_u32()
-            let bottom = (out_h.to_u64() * (i + 1u64) / bands).to_u32()
-            dc_turn_rows(stored, w, h, orientation, top, bottom, out_addr)
+        while i < bands.count {
+            let band = bands.range(i)
+            dc_turn_rows(stored, w, h, orientation, band.top, band.bottom, out_addr)
             i += 1u64
         }
         return
     }
     defer dc_vfree(jobs_addr)
     let i: u64 = 0u64
-    while i < bands {
-        let top = (out_h.to_u64() * i / bands).to_u32()
-        let bottom = (out_h.to_u64() * (i + 1u64) / bands).to_u32()
-        let job = DcTurnJob { stored, out: out_addr, w, h, orientation, top, bottom }
+    while i < bands.count {
+        let band = bands.range(i)
+        let job = DcTurnJob { stored, out: out_addr, w, h, orientation, top: band.top, bottom: band.bottom }
         std.ffi.MutPtr<DcTurnJob>.from_raw(jobs_addr + i * job_size).write(job)
         i += 1u64
     }
@@ -774,7 +1126,7 @@ priv fn dc_parallel_turn(stored: u64, w: u32, h: u32, orientation: u32, out_addr
     let handles = [0u64; 8]
     let hcount: u64 = 0u64
     let j: u64 = 1u64
-    while j < bands {
+    while j < bands.count {
         let tid: u32 = 0u32
         let handle = DecodeApi.create_thread(0u64, 0u64, start, jobs_addr + j * job_size, 0u32, mut tid)
         if handle == 0u64 {
@@ -799,16 +1151,14 @@ priv fn dc_parallel_turn(stored: u64, w: u32, h: u32, orientation: u32, out_addr
 
 @overflow(wrap)
 priv fn dc_render(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { DecodeApi, TransformApi, std.tasks.Tasks, std.Unsafe } {
-    let section = req.handle
     let bytes = req.width.to_u64() * req.height.to_u64() * 4u64
-    let mapped = if bytes != 0u64 && bytes <= 0xFFFF_FFFFu64 {
-        DecodeApi.map_view_of_file(section, DC_FILE_MAP_WRITE, 0u32, 0u32, bytes)
-    } else {
-        0u64
+    let section = dc_map_section(req.handle, bytes)
+    defer dc_section_release(section)
+    let mapped = match section {
+        .Ready(addr) => addr,
+        .Failed => return DC_STATUS_IO,
     }
-    let _ = DecodeApi.close_handle(section)
-    defer dc_unmap(mapped)
-    if mapped == 0u64 || !s.loaded || !dc_inside_edit(req.source, s.edit) {
+    if !dc_source_ready(s) || !dc_inside_edit(req.source, s.edit) {
         return DC_STATUS_IO
     }
     let p = dc_plan_for(s, req.source, req.width, req.height)
@@ -821,14 +1171,15 @@ priv fn dc_render(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { D
     }
     let status = dc_ensure_view(mut s, eighths, wic)
     if status != DC_STATUS_OK { return status }
-    let scratch = if p.orientation != 1u32 {
-        DecodeApi.virtual_alloc(0u64, bytes, DC_MEM_COMMIT_RESERVE, DC_PAGE_READWRITE)
+    let output = if p.orientation != 1u32 {
+        let scratch = DecodeApi.virtual_alloc(0u64, bytes, DC_MEM_COMMIT_RESERVE, DC_PAGE_READWRITE)
+        if scratch == 0u64 { return DC_STATUS_TOO_LARGE }
+        DcOutput.Turned { scratch, out: mapped }
     } else {
-        0u64
+        DcOutput.Direct(mapped)
     }
-    if p.orientation != 1u32 && scratch == 0u64 { return DC_STATUS_TOO_LARGE }
-    defer dc_vfree(scratch)
-    let stored = if p.orientation != 1u32 { scratch } else { mapped }
+    defer dc_output_release(output)
+    let stored = dc_output_stored(output)
     let grey = req.background & 0xffu32
     let draft = req.draft != 0u32
 
@@ -839,8 +1190,9 @@ priv fn dc_render(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { D
     if !dc_parallel_render(s, p, draft, grey, stored, cap, wic) {
         return DC_STATUS_MALFORMED
     }
-    if p.orientation != 1u32 {
-        dc_parallel_turn(stored, p.out_w, p.out_h, p.orientation, mapped, req.height, cap)
+    match output {
+        .Direct(_) => {},
+        .Turned { scratch, out } => dc_parallel_turn(scratch, p.out_w, p.out_h, p.orientation, out, req.height, cap),
     }
     DC_STATUS_OK
 }
@@ -848,41 +1200,41 @@ priv fn dc_render(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { D
 // ---- open / edit / save ----
 
 priv fn dc_set_edit(req: wire.Request, mut s: DcSource) -> u32 {
-    if !s.loaded { return DC_STATUS_IO }
+    if !dc_source_ready(s) { return DC_STATUS_IO }
     if !wire.valid_edit(req.edit, dc_width(s), dc_height(s)) { return DC_STATUS_TOO_LARGE }
     s.edit = req.edit
     DC_STATUS_OK
 }
 
 @overflow(wrap)
-priv fn dc_save_losslessly(req: wire.Request, s: DcSource, file: u64, wic: u64) -> bool needs { DecodeApi, EncodeApi, std.Unsafe } {
-    if !s.loaded || s.format != DC_FORMAT_JPEG || req.format != DC_SAVE_JPEG || req.quality < 100u32 {
-        return false
+priv fn dc_save_losslessly(req: wire.Request, s: DcSource, file: u64, wic: u64) -> DcLossless needs { DecodeApi, EncodeApi, std.Unsafe } {
+    if !dc_source_ready(s) || s.format != DC_FORMAT_JPEG || req.format != DC_SAVE_JPEG || req.quality < 100u32 {
+        return DcLossless.Ineligible
     }
     let e = s.edit
     let w = dc_width(s)
     let h = dc_height(s)
     let turned = wire.turned(wire.unedited(w, h), w, h, e.orientation)
     if e != turned || !dc_region_eq(req.source, wire.Region { x: 0u32, y: 0u32, w: e.width, h: e.height }) {
-        return false
+        return DcLossless.Ineligible
     }
     let orientation = wire.combine(s.orientation, e.orientation)
-    if turn_jpeg_losslessly(wic, s.bytes, orientation, file) {
-        return true
+    if turn_jpeg_losslessly(wic, dc_input_bytes(s), orientation, file) {
+        return DcLossless.Saved
     }
     let _ = DecodeApi.set_file_pointer_ex(file, 0i64, 0u64, 0u32)  // FILE_BEGIN
     let _ = DecodeApi.set_end_of_file(file)
-    false
+    DcLossless.Retry
 }
 
 @overflow(wrap)
 priv fn dc_save(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { DecodeApi, TransformApi, EncodeApi, std.tasks.Tasks, std.Unsafe } {
     let file = req.handle
-    if dc_save_losslessly(req, s, file, wic) {
+    if dc_save_losslessly(req, s, file, wic) == .Saved {
         let _ = DecodeApi.close_handle(file)
         return DC_STATUS_OK
     }
-    let status = if s.loaded && dc_inside_edit(req.source, s.edit) {
+    let status = if dc_source_ready(s) && dc_inside_edit(req.source, s.edit) {
         dc_ensure_view(mut s, 8u32, wic)
     } else {
         DC_STATUS_IO
@@ -927,56 +1279,72 @@ priv fn dc_inspect_wic(mut s: DcSource, wic: u64) -> bool needs { DecodeApi, Tra
         let h: u32 = 0u32
         if wic_source_get_size(s.frame, mut w, mut h) >= 0i32 && w == s.raw_w && h == s.raw_h {
             dc_read_metadata(mut s, wic)
-            s.blood = !s.stream
             return true
         }
     }
     false
 }
 
+priv fn dc_start_animation(mut s: DcSource) {
+    let gif = pic_gif_open(dc_input_bytes(s))
+    if gif != 0u64 {
+        let count = pic_gif_loops(gif)
+        let loops = if count == 0u32 { DcLoop.Forever } else { DcLoop.Remaining(count) }
+        s.playback = DcPlayback.Playing { gif, frames_shown: 0u32, loops, delay_ms: 0u32 }
+    }
+}
+
 priv fn dc_open(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { DecodeApi, TransformApi, std.tasks.Tasks, std.Unsafe } {
     let handle = req.handle
     dc_source_reset(mut s)
-    if !dc_read_file(handle, mut s) { return DC_STATUS_IO }
+    let .Some(input) = dc_read_file(handle) else { return DC_STATUS_IO }
+    s.input = input
+    s.state = DcSourceState.Loaded
 
-    let header = [0u8; 16]
     let limit = DC_MAX_CACHED_PIXELS.to_u32()
-    let status = DC_STATUS_UNSUPPORTED
-    if s.mapped == 0 {
+    let probe = DcProbe.Unsupported
+    if dc_input_is_snapshot(s) {
         // A DNG or NEF can also look like a small TIFF. Let the camera reader see it first.
-        if dc_open_photo(mut s, wic) is .Some(photo_status) { return photo_status }
-        status = image.abi.c_probe(s.bytes, limit, mut header).to_u32()
-        if status == DC_STATUS_UNSUPPORTED {
-            status = dc_codec_status(pic_jxl_probe(s.bytes, limit, mut header))
+        match dc_open_photo(mut s, wic) {
+            .Opened => return DC_STATUS_OK,
+            .TooLarge => return DC_STATUS_TOO_LARGE,
+            .Failed(status) => return status,
+            .NotPhoto => {},
         }
-        if status == DC_STATUS_UNSUPPORTED && dc_add_tga_footer(mut s) {
-            status = image.abi.c_probe(s.bytes, limit, mut header).to_u32()
-        }
+        probe = dc_probe_builtin(mut s, limit)
     }
-    if status == DC_STATUS_OK {
-        s.format = header[8]
-        s.raw_w = std.bytes.load_u32_le(header, 0u64)
-        s.raw_h = std.bytes.load_u32_le(header, 4u64)
-        s.blood = true
-        s.stream = (s.format == DC_FORMAT_TIFF || s.format == DC_FORMAT_BMP)
-            && dc_pixels(s) > DC_STREAM_UNCOMPRESSED_PIXELS
-        if s.stream || dc_may_have_metadata(s) {
-            let _ = dc_inspect_wic(mut s, wic)
-        }
-        if s.format == DC_FORMAT_GIF {
-            s.gif = pic_gif_open(s.bytes)
-            s.plays = if s.gif != 0u64 { pic_gif_loops(s.gif) } else { 0u32 }
-        }
-    } else {
-        let w: u32 = 0u32
-        let h: u32 = 0u32
-        if dc_open_wic(mut s, wic) < 0i32 || wic_source_get_size(s.frame, mut w, mut h) < 0i32 {
-            return status
-        }
-        s.raw_w = w
-        s.raw_h = h
-        dc_read_metadata(mut s, wic)
-        s.stream = s.mapped != 0 || dc_pixels(s) > DC_MAX_CACHED_PIXELS
+    match probe {
+        .Ready { format, width, height } => {
+            s.format = format
+            s.raw_w = width
+            s.raw_h = height
+            let streamed = (format == DC_FORMAT_TIFF || format == DC_FORMAT_BMP)
+                && dc_pixels(s) > DC_STREAM_UNCOMPRESSED_PIXELS
+            let inspected = if streamed || dc_may_have_metadata(s) {
+                dc_inspect_wic(mut s, wic)
+            } else {
+                false
+            }
+            s.state = if streamed {
+                if inspected { DcSourceState.WicStreamed } else { DcSourceState.BuiltinStreamed }
+            } else {
+                DcSourceState.Builtin
+            }
+            if format == DC_FORMAT_GIF { dc_start_animation(mut s) }
+        },
+        other => {
+            let status = dc_probe_status(other)
+            let w: u32 = 0u32
+            let h: u32 = 0u32
+            if dc_open_wic(mut s, wic) < 0i32 || wic_source_get_size(s.frame, mut w, mut h) < 0i32 {
+                return status
+            }
+            s.raw_w = w
+            s.raw_h = h
+            dc_read_metadata(mut s, wic)
+            let streamed = dc_input_is_mapped(s) || dc_pixels(s) > DC_MAX_CACHED_PIXELS
+            s.state = if streamed { DcSourceState.WicStreamed } else { DcSourceState.WicCached }
+        },
     }
     if s.raw_w == 0u32 || s.raw_h == 0u32 { return DC_STATUS_MALFORMED }
     s.edit = wire.unedited(dc_width(s), dc_height(s))
@@ -985,33 +1353,70 @@ priv fn dc_open(req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { Dec
 
 // ---- command line and pipe loop ----
 
+priv fn dc_op_from_wire(op: u32) -> DcOp {
+    match op {
+        DC_OP_OPEN => .Open,
+        DC_OP_RENDER => .Render,
+        DC_OP_NEXT_FRAME => .NextFrame,
+        DC_OP_CLOSE => .Close,
+        DC_OP_EDIT => .Edit,
+        DC_OP_SAVE => .Save,
+        _ => .Unknown,
+    }
+}
+
+priv fn dc_handle(op: DcOp, req: wire.Request, mut s: DcSource, wic: u64) -> u32 needs { DecodeApi, TransformApi, EncodeApi, std.tasks.Tasks, std.Unsafe } {
+    match op {
+        .Open => dc_open(req, mut s, wic),
+        .Render => dc_render(req, mut s, wic),
+        .NextFrame => if dc_has_animation(s) {
+            dc_compose_gif_frame(mut s, wic)
+        } else {
+            DC_STATUS_IO
+        },
+        .Close => {
+            dc_source_reset(mut s)
+            DC_STATUS_OK
+        },
+        .Edit => dc_set_edit(req, mut s),
+        .Save => dc_save(req, mut s, wic),
+        .Unknown => DC_STATUS_UNSUPPORTED,
+    }
+}
+
 priv fn dc_run(in_h: u64, out_h: u64, wic: u64) needs { DecodeApi, TransformApi, EncodeApi, std.tasks.Tasks, std.Unsafe } {
     let source = DcSource {}
-    let running = true
-    while running {
-        let req = wire.Request {}
-        let got = 0u32
-        if DecodeApi.read_request(in_h, mut req, 80, mut got, 0) == 0 || got != 80 {
-            running = false
-        } else {
-            let status = match req.op {
-                DC_OP_OPEN => dc_open(req, mut source, wic),
-                DC_OP_RENDER => dc_render(req, mut source, wic),
-                DC_OP_NEXT_FRAME => if source.gif != 0u64 {
-                    dc_compose_gif_frame(mut source, wic)
+    let req = wire.Request {}
+    let status = DC_STATUS_OK
+    let session = DcSession.Listening
+    while session != DcSession.Done {
+        let current = session
+        match current {
+            .Listening => {
+                req = wire.Request {}
+                let got = 0u32
+                if DecodeApi.read_request(in_h, mut req, 80, mut got, 0) == 0 || got != 80 {
+                    session = DcSession.Done
                 } else {
-                    DC_STATUS_IO
-                },
-                DC_OP_CLOSE => { dc_source_reset(mut source); DC_STATUS_OK },
-                DC_OP_EDIT => dc_set_edit(req, mut source),
-                DC_OP_SAVE => dc_save(req, mut source, wic),
-                _ => DC_STATUS_UNSUPPORTED,
-            }
-            let reply = wire.Reply { status, width: source.edit.width, height: source.edit.height, delay_ms: source.delay_ms }
-            let put = 0u32
-            if DecodeApi.write_reply(out_h, reply, 16, mut put, 0) == 0 || put != 16 {
-                running = false
-            }
+                    status = dc_handle(dc_op_from_wire(req.op), req, mut source, wic)
+                    session = DcSession.Replying
+                }
+            },
+            .Replying => {
+                let reply = wire.Reply {
+                    status,
+                    width: source.edit.width,
+                    height: source.edit.height,
+                    delay_ms: dc_delay(source),
+                }
+                let put = 0u32
+                if DecodeApi.write_reply(out_h, reply, 16, mut put, 0) == 0 || put != 16 {
+                    session = DcSession.Done
+                } else {
+                    session = DcSession.Listening
+                }
+            },
+            .Done => {},
         }
     }
 }

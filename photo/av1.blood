@@ -51,10 +51,38 @@ struct Crumb {
 @derive(Copy)
 struct Mender { kind: u8 = 0, set: u8 = 0, c: [i16; 6] = [0i16; 6] }
 
+/// Which sides of a block have already been decoded.
+@derive(Copy, Eq)
+struct Neighbours { up: bool = false, left: bool = false, up_uv: bool = false, left_uv: bool = false }
+
+/// Whether the first block of this superblock still has to read its delta.
+@derive(Copy, Eq)
+enum DeltaGate { Pending, Done }
+
+/// Prediction availability for the superblock row being decoded: one bit per
+/// 4 by 4 cell and plane, with the border cell used by directional predictors.
+struct Avail { bits: [u64; 102] = [0u64; 102] }
+
+@inline(always) @overflow(wrap)
+fn Avail.begin(mut v: Avail, base: u64, w: u64, h: u64, last: u64) {
+    v.bits[base] = (1u64 << std.num.min<u64>(w + 1, 34)) - 1
+    for y in 1..last { v.bits[base + y] = if y <= h { 1 } else { 0 } }
+    v.bits[base + last] = 0
+}
+
+@inline(always) @overflow(wrap)
+fn Avail.has(v: Avail, row: u64, col: u64) -> bool { (v.bits[row] & (1u64 << col)) != 0 }
+
+@inline(always) @overflow(wrap)
+fn Avail.cover(mut v: Avail, row: u64, h4: u64, col: u64, w4: u64) {
+    let ready = ((1u64 << w4) - 1) << (col + 1)
+    for j in 0..h4 { v.bits[row + j + 1] |= ready }
+}
+
 /// The block at hand.
 @derive(Copy)
 struct Tuft {
-    row: u64 = 0, col: u64 = 0, size: u64 = 0, bw: u64 = 0, bh: u64 = 0, uv: bool = false, up: bool = false, left: bool = false, up_uv: bool = false, left_uv: bool = false,
+    row: u64 = 0, col: u64 = 0, size: u64 = 0, bw: u64 = 0, bh: u64 = 0, uv: bool = false, near: Neighbours = Neighbours {},
     skip: bool = false, copy: bool = false, seg: u64 = 0, exact: bool = false, mode: u64 = 0, uv_mode: u64 = 0, angle: i64 = 0, uv_angle: i64 = 0,
     filter: u64 = 5, cfl_u: i32 = 0, cfl_v: i32 = 0, pal: u64 = 0, pal_uv: u64 = 0, tx: u64 = 0, seen_w: u64 = 0, seen_h: u64 = 0,
     /// Where it is copied from: down and across in eighths of a dot.
@@ -70,10 +98,8 @@ struct Av1 {
     pal_above: Vec<u16> = [], pal_beside: Vec<u16> = [], pal: [u16; 24] = [0u16; 24], map: Vec<u8> = [], map_uv: Vec<u8> = [],
     y: Vec<u16> = [], u: Vec<u16> = [], v: Vec<u16> = [], wide: [u64; 3] = [0; 3],
     r0: u64 = 0, r1: u64 = 0, c0: u64 = 0, c1: u64 = 0,
-    q: i64 = 0, lf: [i64; 4] = [0i64; 4], fresh: bool = false, wiener: [i64; 18] = [0i64; 18], guided: [i64; 6] = [0i64; 6],
-    // One prediction-availability bit per 4x4 cell. Each superblock row includes
-    // the border used by upper-right and lower-left directional predictors.
-    done: [u64; 102] = [0u64; 102], coded: Vec<u8> = [], scans: Vec<Vec<u32>> = [],
+    q: i64 = 0, lf: [i64; 4] = [0i64; 4], delta: DeltaGate = DeltaGate.Done, wiener: [i64; 18] = [0i64; 18], guided: [i64; 6] = [0i64; 6],
+    done: Avail = Avail {}, coeff_near: CoeffNear = CoeffNear {}, scans: Vec<Vec<u32>> = [],
     /// Steps the entropy decoder records for reconstruction.
     ops: Vec<Op> = [], coeffs: Vec<u32> = [], maps: Vec<u8> = [], pals: Vec<[u16; 24]> = []
 }
@@ -99,10 +125,14 @@ struct Batch {
 @derive(Copy)
 struct TileBit { t: u64 = 0, at: u64 = 0, size: u64 = 0, r0: u64 = 0, r1: u64 = 0, c0: u64 = 0, c1: u64 = 0 }
 
+/// Where reconstruction batches run.
+@derive(Copy, Eq)
+enum ReconPath { Inline, Pipelined }
+
 /// What reconstruction needs to know about the frame, without the bitstream state.
 @derive(Copy)
 struct ReconCfg {
-    sx: u64, sy: u64, depth: u64, edges: bool, mono: bool, pipelined: bool,
+    sx: u64, sy: u64, depth: u64, edges: bool, mono: bool, path: ReconPath,
     x: u64, y: u64, w: u64, h: u64, stride: u64, padded_h: u64
 }
 
@@ -443,9 +473,23 @@ priv fn av1_tiles(mut b: Plain, r: Av1Rules, mut f: Av1Frame) fails { Error } {
     if f.tile_bits > 0 { let _ = b.u(f.tile_bits); f.size_bytes = b.u(2) + 1 }
 }
 
+/// What one OBU holds.
+@derive(Copy, Eq)
+enum Av1ObuKind { Sequence, FrameHeader, TileGroup, Frame, Other }
+
 /// One part of the stream: what kind, which layer, and where it is.
 @derive(Copy)
-struct Av1Part { kind: u64 = 0, layer: u64 = 0, layered: bool = false, from: u64 = 0, to: u64 = 0 }
+struct Av1Part { kind: Av1ObuKind = Av1ObuKind.Other, layer: u64 = 0, layered: bool = false, from: u64 = 0, to: u64 = 0 }
+
+priv fn av1_obu_kind(kind: u64) -> Av1ObuKind {
+    match kind {
+        1 => Av1ObuKind.Sequence,
+        3 => Av1ObuKind.FrameHeader,
+        4 => Av1ObuKind.TileGroup,
+        6 => Av1ObuKind.Frame,
+        _ => Av1ObuKind.Other,
+    }
+}
 
 fn av1_parts(d: [u8]) -> Vec<Av1Part> fails { Error } {
     let out: Vec<Av1Part> = []
@@ -454,7 +498,7 @@ fn av1_parts(d: [u8]) -> Vec<Av1Part> fails { Error } {
         let head = d[at]
         at += 1
         if (head & 128) != 0 { fail av1_damaged() }
-        let p = Av1Part { kind: ((head >> 3) & 15).to_u64(), layered: (head & 4) != 0 }
+        let p = Av1Part { kind: av1_obu_kind(((head >> 3) & 15).to_u64()), layered: (head & 4) != 0 }
         if p.layered {
             if at >= d.len() { break }
             p.layer = (d[at] >> 5).to_u64() | (((d[at] >> 3) & 3).to_u64() << 3)
@@ -481,48 +525,177 @@ fn av1_parts(d: [u8]) -> Vec<Av1Part> fails { Error } {
     out
 }
 
+/// How much of the current picture's tile order has been read.
+@derive(Copy, Eq)
+enum TileOrder { Start, At(u64), Complete }
+
+priv fn TileOrder.next(o: TileOrder) -> Option<u64> {
+    match o {
+        TileOrder.Start => .Some(0),
+        TileOrder.At(n) => .Some(n),
+        TileOrder.Complete => .None,
+    }
+}
+
+priv fn TileOrder.at(n: u64, total: u64) -> TileOrder { if n == total { TileOrder.Complete } else { TileOrder.At(n) } }
+
+priv fn TileOrder.started(o: TileOrder) -> bool {
+    match o { TileOrder.Start => false, _ => true }
+}
+
+/// The picture assembled from tile groups read so far.
+enum TileMerger {
+    /// No tile has been merged yet.
+    Empty,
+    /// The first tile owns the picture the other tiles are merged into.
+    Merged(Av1),
+}
+
+/// Adds a decoded tile to the picture being assembled.
+priv fn TileMerger.accept(move m: TileMerger, move tile: Av1, bit: TileBit) -> TileMerger {
+    match move m {
+        TileMerger.Empty => TileMerger.Merged(move tile),
+        TileMerger.Merged(pic) => {
+            let p = pic
+            p.absorb(tile, bit)
+            TileMerger.Merged(p)
+        },
+    }
+}
+
+/// Takes the completed picture out of the merger.
+priv fn TileMerger.take(move m: TileMerger) -> Av1 fails { Error } {
+    match move m {
+        TileMerger.Merged(pic) => pic,
+        TileMerger.Empty => fail av1_damaged(),
+    }
+}
+
+/// Tiles of a picture waiting to be decoded, in groups sized for the workers.
+struct TileSchedule { total: u64 = 0, next: u64 = 0, group: u64 = 1 }
+
+@derive(Copy, Eq)
+struct TileSpan { from: u64 = 0, to: u64 = 0 }
+
+priv fn TileSchedule.of(frame: Av1Frame, total: u64, workers: u64) -> TileSchedule {
+    let cells = frame.rows * frame.cols
+    let group = std.num.max<u64>(1, std.num.min<u64>(workers / 2, 8388608 / cells))
+    TileSchedule { total, group }
+}
+
+priv fn TileSchedule.next_span(mut s: TileSchedule) -> Option<TileSpan> {
+    if s.next >= s.total { return .None }
+    let to = std.num.min<u64>(s.total, s.next + s.group)
+    let span = TileSpan { from: s.next, to }
+    s.next = to
+    .Some(span)
+}
+
+/// Where the OBU sequence has assembled the current picture.
+enum Av1Assembly {
+    /// Nothing has been read yet.
+    Blank,
+    /// The sequence header is known; no picture header yet.
+    Ready(Av1Rules),
+    /// A picture header is known; tile groups arrive in tile order.
+    Tiles { r: Av1Rules, f: Av1Frame, order: TileOrder, tiles: TileMerger },
+}
+
+/// One step of frame assembly.
+enum AssemblyStep {
+    /// More OBUs are needed for the current state.
+    Reading(Av1Assembly),
+    /// Every tile of a shown picture is decoded.
+    Shown(Av1),
+}
+
+priv fn av1_picture_header(r: Av1Rules, p: Av1Part, part: [u8]) -> (Av1Frame, u64) fails { Error } {
+    let b = Plain { d: part.to_vec() }
+    let f = av1_frame(mut b, r, p.layer)?
+    let from = (b.at + 7) / 8
+    if b.at > part.len() * 8 { fail av1_damaged() }
+    (f, from)
+}
+
+/// Reads the tile groups of one picture header.
+priv fn Av1Assembly.tiles(move s: Av1Assembly, body: [u8]) -> AssemblyStep needs { std.tasks.Tasks } fails { Error } {
+    match move s {
+        Av1Assembly.Tiles { r, f, order, tiles } => {
+            let (after, bits) = av1_tile_bits(body, f, order)?
+            let merged = av1_decode_bits(r, f, body, bits, move tiles)?
+            if after == TileOrder.Complete {
+                let a = merged.take()?
+                if a.f.shown { return AssemblyStep.Shown(a) }
+                AssemblyStep.Reading(Av1Assembly.Tiles { r, f, order: TileOrder.Start, tiles: TileMerger.Empty })
+            } else {
+                AssemblyStep.Reading(Av1Assembly.Tiles { r, f, order: after, tiles: merged })
+            }
+        },
+        _ => fail av1_damaged(),
+    }
+}
+
+/// One OBU's contribution to the frame being assembled.
+priv fn Av1Assembly.feed(move s: Av1Assembly, p: Av1Part, part: [u8]) -> AssemblyStep needs { std.tasks.Tasks } fails { Error } {
+    match move s {
+        Av1Assembly.Blank => match p.kind {
+            Av1ObuKind.Sequence => AssemblyStep.Reading(Av1Assembly.Ready(av1_rules(part)?)),
+            Av1ObuKind.FrameHeader | Av1ObuKind.Frame | Av1ObuKind.TileGroup => fail av1_damaged(),
+            Av1ObuKind.Other => AssemblyStep.Reading(Av1Assembly.Blank),
+        },
+        Av1Assembly.Ready(r) => match p.kind {
+            Av1ObuKind.Sequence | Av1ObuKind.Other => AssemblyStep.Reading(Av1Assembly.Ready(r)),
+            Av1ObuKind.TileGroup => fail av1_damaged(),
+            Av1ObuKind.FrameHeader | Av1ObuKind.Frame => {
+                let (f, from) = av1_picture_header(r, p, part)?
+                let st = Av1Assembly.Tiles { r, f, order: TileOrder.Start, tiles: TileMerger.Empty }
+                if p.kind == Av1ObuKind.FrameHeader { return AssemblyStep.Reading(st) }
+                st.tiles(part[from..])?
+            },
+        },
+        Av1Assembly.Tiles { r, f, order, tiles } => match p.kind {
+            Av1ObuKind.Sequence | Av1ObuKind.Other => AssemblyStep.Reading(Av1Assembly.Tiles { r, f, order, tiles }),
+            Av1ObuKind.TileGroup => {
+                let st = Av1Assembly.Tiles { r, f, order, tiles }
+                st.tiles(part)?
+            },
+            Av1ObuKind.FrameHeader | Av1ObuKind.Frame => {
+                // The same header again is allowed, to be safe.
+                if order.started() { return AssemblyStep.Reading(Av1Assembly.Tiles { r, f, order, tiles }) }
+                let (nf, from) = av1_picture_header(r, p, part)?
+                let st = Av1Assembly.Tiles { r, f: nf, order: TileOrder.Start, tiles: TileMerger.Empty }
+                if p.kind == Av1ObuKind.FrameHeader { return AssemblyStep.Reading(st) }
+                st.tiles(part[from..])?
+            },
+        },
+    }
+}
+
 /// Reads the first picture that is meant to be shown.
 fn read_av1(d: [u8]) -> Planes needs { std.tasks.Tasks } fails { Error } {
-    let rules: Vec<Av1Rules> = []
-    let frames: Vec<Av1Frame> = []
-    let master: Vec<Av1> = []
-    let next: u64 = 0
+    let state = Av1Assembly.Blank
     for p in av1_parts(d)? {
         let part = d[p.from..p.to]
-        if p.kind == 1 { if rules.len() == 0 { rules.push(av1_rules(part)?) } }
-        else if p.kind == 3 || p.kind == 6 || p.kind == 4 {
-            if rules.len() == 0 { fail av1_damaged() }
-            let from: u64 = 0
-            if p.kind != 4 {
-                // The same header again is allowed, to be safe.
-                if master.len() > 0 && next > 0 { continue }
-                let b = Plain { d: part.to_vec() }
-                let f = av1_frame(mut b, rules[0], p.layer)?
-                from = (b.at + 7) / 8
-                if b.at > part.len() * 8 { fail av1_damaged() }
-                frames = [move f]
-                master = []
-                next = 0
-            }
-            if p.kind == 3 { continue }
-            if frames.len() == 0 { fail av1_damaged() }
-            let body = part[from..part.len()]
-            let (n2, bits) = av1_tile_bits(body, frames[0], next)?
-            next = n2
-            let got = av1_decode_bits(rules[0], frames[0], body, bits, mut master)?
-            master = [move got]
-            if next == frames[0].count() {
-                let a = master.pop() ?? Av1 { r: Av1Rules {}, f: Av1Frame {} }
-                next = 0
-                if a.f.shown { let done = a.finish(); return av1_view(move done, a.r, a.f.up, a.f.h, a.f.grain) }
-            }
+        let step = state.feed(p, part)?
+        match move step {
+            AssemblyStep.Reading(st) => {
+                state = move st
+            },
+            AssemblyStep.Shown(pic) => {
+                let a = move pic
+                let done = a.finish()
+                return av1_view(move done, a.r, a.f.up, a.f.h, a.f.grain)
+            },
         }
     }
     fail av1_damaged()
 }
 
-/// Reads the tiles of one tile group, and returns which tile comes next.
-fn av1_tile_bits(d: [u8], f: Av1Frame, next: u64) -> (u64, Vec<TileBit>) fails { Error } {
+/// Reads the tiles of one tile group, and returns the tile order after it.
+fn av1_tile_bits(d: [u8], f: Av1Frame, order: TileOrder) -> (TileOrder, Vec<TileBit>) fails { Error } {
+    let next_opt = order.next()
+    if next_opt is .None { fail av1_damaged() }
+    let next = next_opt ?? 0
     let across = f.col_starts.len() - 1
     let all = across * (f.row_starts.len() - 1)
     let h = Plain { d: d[0..std.num.min<u64>(d.len(), 8)].to_vec() }
@@ -548,58 +721,85 @@ fn av1_tile_bits(d: [u8], f: Av1Frame, next: u64) -> (u64, Vec<TileBit>) fails {
         at += size
         t += 1
     }
-    (last + 1, move out)
+    (TileOrder.at(last + 1, f.count()), move out)
+}
+
+/// Batches travel from the parser to reconstruction over `to_recon`; the used
+/// envelopes come back over `from_recon` for the parser to fill again.
+struct BatchRing {
+    to_recon: std.sync.Channel<Batch>,
+    from_recon: std.sync.Channel<Batch>,
+}
+
+priv fn BatchRing.new() -> BatchRing {
+    BatchRing { to_recon: std.sync.Channel.new<Batch>(2), from_recon: std.sync.Channel.new<Batch>(2) }
+}
+
+priv fn BatchRing.send(r: BatchRing, move b: Batch) { let _ = r.to_recon.send(move b) }
+
+priv fn BatchRing.reclaim(r: BatchRing) -> Option<Batch> {
+    match r.from_recon.try_recv() {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}
+
+priv fn BatchRing.retain(r: BatchRing, move b: Batch) { let _ = r.from_recon.try_send(move b) }
+
+priv fn BatchRing.close_parser(r: BatchRing) { std.sync.Channel.close(r.to_recon) }
+
+priv fn BatchRing.release(move r: BatchRing) {
+    std.sync.Channel.release(move r.to_recon)
+    std.sync.Channel.close(r.from_recon)
+    std.sync.Channel.release(move r.from_recon)
 }
 
 /// The first tile owns the final planes. Other workers only hold their own rectangle.
 fn av1_parse_tile(r: Av1Rules, f: Av1Frame, bytes: [u8], bit: TileBit,
-                  ch: std.sync.Channel<Batch>, spare: std.sync.Channel<Batch>,
-                  mut serial: Recon, cfg: ReconCfg) -> Av1 fails { Error } {
+                  ring: BatchRing, mut serial: Recon, cfg: ReconCfg) -> Av1 fails { Error } {
     let a = Av1.open_parse(r.clone(), f.clone())
     a.b.d = bytes[bit.at..bit.at + bit.size].to_vec()
-    a.b.learn = a.f.learn
+    a.b.learn = if a.f.learn { DiceLearning.Adaptive } else { DiceLearning.Frozen }
     a.b.start(0, bit.size)
     a.r0 = bit.r0
     a.r1 = bit.r1
     a.c0 = bit.c0
     a.c1 = bit.c1
-    a.tile(ch, spare, mut serial, cfg)?
+    a.tile(ring, mut serial, cfg)?
     a.b = Dice {}
     a
 }
 
 /// A serial worker consumes each batch immediately; there is no unbounded command queue.
 fn av1_tile_pipelined(r: Av1Rules, f: Av1Frame, d: [u8], bit: TileBit) -> Av1 needs { std.tasks.Tasks } fails { Error } {
-    let cfg = ReconCfg.of(r, f, bit, std.tasks.Tasks.width() > 1)
+    let path = if std.tasks.Tasks.width() > 1 { ReconPath.Pipelined } else { ReconPath.Inline }
+    let cfg = ReconCfg.of(r, f, bit, path)
     let recon = Recon {}
-    let ch = std.sync.Channel.new<Batch>(2)
-    let spare = std.sync.Channel.new<Batch>(2)
-    let parsed = if !cfg.pipelined {
+    let ring = BatchRing.new()
+    let parsed = if path == ReconPath.Inline {
         recon = Recon.new(cfg, f)
-        let pr = try av1_parse_tile(r, f, d, bit, ch, spare, mut recon, cfg)
-        std.sync.Channel.close(ch)
+        let pr = try av1_parse_tile(r, f, d, bit, ring, mut recon, cfg)
+        ring.close_parser()
         pr
     } else {
         scope {
             let tp = fork {
                 let unused = Recon {}
-                let pr = try av1_parse_tile(r, f, d, bit, ch, spare, mut unused, cfg)
-                std.sync.Channel.close(ch)
+                let pr = try av1_parse_tile(r, f, d, bit, ring, mut unused, cfg)
+                ring.close_parser()
                 pr
             }
             // Allocate the planes while the parser reads the first superblocks.
             recon = Recon.new(cfg, f)
             while true {
-                let batch = ch.recv() catch { _ => break }
+                let batch = ring.to_recon.recv() catch { _ => break }
                 av1_recon_apply(mut recon, batch, cfg)
-                let _ = spare.try_send(move batch)
+                ring.retain(move batch)
             }
             std.tasks.Task.join_ok(move tp)
         }
     }
-    std.sync.Channel.release(move ch)
-    std.sync.Channel.close(spare)
-    std.sync.Channel.release(move spare)
+    ring.release()
     let av = parsed?
     av.y = std.mem.replace(mut recon.y, [])
     av.u = std.mem.replace(mut recon.u, [])
@@ -609,23 +809,25 @@ fn av1_tile_pipelined(r: Av1Rules, f: Av1Frame, d: [u8], bit: TileBit) -> Av1 ne
 
 /// Merge each group before starting another. Per-worker metadata is indexed by frame
 /// coordinates, so also cap concurrency by the number of 4x4 cells in the frame.
-fn av1_decode_bits(rules: Av1Rules, frame: Av1Frame, d: [u8], bits: Vec<TileBit>, mut master: Vec<Av1>) -> Av1 needs { std.tasks.Tasks } fails { Error } {
-    if bits.len() == 1 && master.len() == 0 { return av1_tile_pipelined(rules, frame, d, bits[0])? }
-    let cells = frame.rows * frame.cols
-    let group = std.num.max<u64>(1, std.num.min<u64>(std.tasks.Tasks.width() / 2, 8388608 / cells))
-    let start: u64 = 0
-    while start < bits.len() {
-        let end = std.num.min<u64>(bits.len(), start + group)
-        let part = bits.view_of()[start..end]
+fn av1_decode_bits(rules: Av1Rules, frame: Av1Frame, d: [u8], bits: Vec<TileBit>, move merger: TileMerger) -> TileMerger needs { std.tasks.Tasks } fails { Error } {
+    if bits.len() == 1 && merger is TileMerger.Empty { return TileMerger.Merged(av1_tile_pipelined(rules, frame, d, bits[0])?) }
+    let schedule = TileSchedule.of(frame, bits.len(), std.tasks.Tasks.width())
+    let m = merger
+    while true {
+        let span = match schedule.next_span() {
+            .Some(s) => s,
+            .None => break,
+        }
+        let part = bits.view_of()[span.from..span.to]
         let got = std.tasks.par_map(part, { bit => try av1_tile_pipelined(rules, frame, d, bit) })
+        let at = span.from
         for g in move got {
             let tile = g?
-            if master.len() == 0 { master.push(move tile) }
-            else { master[0].absorb(tile, bits[start]) }
-            start += 1
+            m = m.accept(move tile, bits[at])
+            at += 1
         }
     }
-    master.pop() ?? fail av1_damaged()
+    m
 }
 
 /// Copies the part of a plane one tile wrote into another.
@@ -708,11 +910,11 @@ fn Av1.absorb(mut a: Av1, t: Av1, bit: TileBit) {
     }
 }
 
-fn ReconCfg.of(r: Av1Rules, f: Av1Frame, bit: TileBit, pipelined: bool) -> ReconCfg {
+fn ReconCfg.of(r: Av1Rules, f: Av1Frame, bit: TileBit, path: ReconPath) -> ReconCfg {
     let step: u64 = if bit.t == 0 || r.big { 128 } else { 64 }
     let (w, h) = if bit.t == 0 { (f.cols * 4, f.rows * 4) } else { ((bit.c1 - bit.c0) * 4, (bit.r1 - bit.r0) * 4) }
     ReconCfg {
-        sx: r.sx, sy: r.sy, depth: r.depth, edges: r.edges, mono: r.mono, pipelined,
+        sx: r.sx, sy: r.sy, depth: r.depth, edges: r.edges, mono: r.mono, path: path,
         x: bit.c0 * 4, y: bit.r0 * 4, w, h,
         stride: (w + step - 1) / step * step, padded_h: (h + step - 1) / step * step
     }
@@ -868,7 +1070,7 @@ fn Av1.open_parse(move r: Av1Rules, move f: Av1Frame) -> Av1 {
         a.map = Vec.filled(4096, 0u8)
         a.map_uv = Vec.filled(4096, 0u8)
     }
-    a.coded = Vec.filled(36 * 37, 0u8)
+    a.coeff_near = CoeffNear { cells: Vec.filled(36 * 37, 0u8) }
     for t in 0..19u64 {
         let (w, h) = (std.num.min<u64>(1u64 << AV_TW[t], 32), std.num.min<u64>(1u64 << AV_TH[t], 32))
         // Diagonals: in squares they turn round every time.
@@ -936,33 +1138,44 @@ fn av1_chances(q: i64) -> Vec<u16> {
     out
 }
 
-/// Reuse the command and coefficient buffers as soon as reconstruction has consumed
-/// them. Neither worker waits for a spare: the only backpressure is the work queue.
-priv fn Av1.flush(mut a: Av1, ch: std.sync.Channel<Batch>, spare: std.sync.Channel<Batch>, mut serial: Recon, cfg: ReconCfg) {
-    if a.ops.len() == 0 { return }
-    let b = Batch {
+/// Moves the accumulated commands out of the parser into a batch.
+priv fn Av1.take_batch(mut a: Av1) -> Batch {
+    Batch {
         ops: std.mem.replace(mut a.ops, []), coeffs: std.mem.replace(mut a.coeffs, []),
         maps: std.mem.replace(mut a.maps, []), pals: std.mem.replace(mut a.pals, [])
     }
-    let next = if cfg.pipelined {
-        let _ = ch.send(move b)
-        let .Ok(free) = spare.try_recv() else { return }
+}
+
+/// Empties a consumed batch and gives its buffers back to the parser.
+priv fn Av1.reuse_batch(mut a: Av1, mut b: Batch) {
+    b.ops.clear()
+    b.coeffs.clear()
+    b.maps.clear()
+    b.pals.clear()
+    a.ops = std.mem.replace(mut b.ops, [])
+    a.coeffs = std.mem.replace(mut b.coeffs, [])
+    a.maps = std.mem.replace(mut b.maps, [])
+    a.pals = std.mem.replace(mut b.pals, [])
+}
+
+/// Reuse the command and coefficient buffers as soon as reconstruction has consumed
+/// them. Inline reconstruction reuses them at once; the pipelined worker sends the
+/// batch over `ring` and reclaims a used envelope when one is waiting.
+priv fn Av1.flush(mut a: Av1, ring: BatchRing, mut serial: Recon, cfg: ReconCfg) {
+    if a.ops.len() == 0 { return }
+    let b = a.take_batch()
+    let next = if cfg.path == ReconPath.Pipelined {
+        ring.send(move b)
+        let .Some(free) = ring.reclaim() else { return }
         move free
     } else {
         av1_recon_apply(mut serial, b, cfg)
         move b
     }
-    next.ops.clear()
-    next.coeffs.clear()
-    next.maps.clear()
-    next.pals.clear()
-    a.ops = std.mem.replace(mut next.ops, [])
-    a.coeffs = std.mem.replace(mut next.coeffs, [])
-    a.maps = std.mem.replace(mut next.maps, [])
-    a.pals = std.mem.replace(mut next.pals, [])
+    a.reuse_batch(mut next)
 }
 
-priv fn Av1.tile(mut a: Av1, ch: std.sync.Channel<Batch>, spare: std.sync.Channel<Batch>, mut serial: Recon, cfg: ReconCfg) fails { Error } {
+priv fn Av1.tile(mut a: Av1, ring: BatchRing, mut serial: Recon, cfg: ReconCfg) fails { Error } {
     a.q = a.f.q
     a.lf = [0i64; 4]
     let planes: u64 = if a.r.mono { 1 } else { 3 }
@@ -982,23 +1195,19 @@ priv fn Av1.tile(mut a: Av1, ch: std.sync.Channel<Batch>, spare: std.sync.Channe
         }
         let col = a.c0
         while col < a.c1 {
-            a.fresh = a.f.delta_q
+            a.delta = if a.f.delta_q { DeltaGate.Pending } else { DeltaGate.Done }
             for p in 0..planes {
                 let (sx, sy): (u64, u64) = if p > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
                 let (w, h) = ((a.c1 - col) >> sx, (a.r1 - row) >> sy)
-                let base = p * 34
-                let last = (step >> sy) + 1
-                a.done[base] = (1u64 << std.num.min<u64>(w + 1, 34)) - 1
-                for y in 1..last { a.done[base + y] = if y <= h { 1 } else { 0 } }
-                a.done[base + last] = 0
+                a.done.begin(p * 34, w, h, (step >> sy) + 1)
                 if a.f.restore[p] > 0 { a.read_menders(p, row, col, step) }
             }
             a.part(row, col, if a.r.big { 5 } else { 4 })?
             col += step
-            if a.ops.len() >= 2048 { a.flush(ch, spare, mut serial, cfg) }
+            if a.ops.len() >= 2048 { a.flush(ring, mut serial, cfg) }
         }
         if a.b.at > a.b.end + 64 { fail av1_damaged() }
-        a.flush(ch, spare, mut serial, cfg)
+        a.flush(ring, mut serial, cfg)
         row += step
     }
 }

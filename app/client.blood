@@ -64,6 +64,31 @@ struct ClientAnchor {
     ptr: u64 = 0u64
 }
 
+@derive(Copy, Eq)
+priv enum CallAbort {
+    Clear,
+    Interrupted,
+    Abandoned,
+}
+
+// A request is in flight between arming the watchdog and clearing its start tick. The
+// abort state persists after the tick clears so the owner can tell why a call failed.
+@derive(Copy, Eq)
+priv enum RequestState {
+    Idle(CallAbort),
+    Active { since: u64, abort: CallAbort },
+}
+
+// A sandbox process either has no handles or owns its job, pipes and process together.
+@derive(Copy, Eq)
+priv enum ProcessState {
+    Stopped,
+    Running { process: u64, job: u64, requests: u64, replies: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum ProcessReuse { Fresh, Reused }
+
 @repr(C)
 @derive(Copy)
 struct ClientPipe {
@@ -249,6 +274,21 @@ pub struct Pixels {
     pub height: u32 = 0u32
 }
 
+// A render mapping owns either the section handle or, once mapped, the file view that
+// Pixels hands to the UI. Each state has one release path.
+@derive(Copy, Eq)
+priv struct RenderSection {
+    handle: u64,
+    bytes: u32,
+}
+
+@derive(Copy, Eq)
+priv struct RenderView {
+    data: u64,
+    width: u32,
+    height: u32,
+}
+
 // A handle to shared decoder state. Copies of this value reach the same block, so an
 // interrupt or abandon from another thread affects the running call. All zero is unstarted.
 @repr(C)
@@ -262,7 +302,7 @@ fn coverslip_dec_timer_cb(instance: u64, context: u64, timer: u64) {
     provide { std.Unsafe } {
         provide { Client } {
             if context != 0u64 {
-                client_interrupt_state(context, CLIENT_CALL_LIMIT_MS)
+                client_request_interrupt(context, CLIENT_CALL_LIMIT_MS)
             }
         }
     }
@@ -282,6 +322,179 @@ priv fn client_load(ptr: u64) -> ClientData needs { std.Unsafe } {
 
 priv fn client_store(ptr: u64, data: ClientData) needs { std.Unsafe } {
     let _ = std.ffi.MutPtr<ClientData>.from_raw(ptr).write(data)
+}
+
+// The shared block stays a fixed layout for its SRW lock offset and timer deadline, so
+// typed views encode to and decode from it at the synchronization boundary.
+priv fn ClientData.abort_state(d: ClientData) -> CallAbort {
+    if d.abandoned != 0u32 {
+        CallAbort.Abandoned
+    } else if d.interrupted != 0u32 {
+        CallAbort.Interrupted
+    } else {
+        CallAbort.Clear
+    }
+}
+
+priv fn ClientData.set_abort(mut d: ClientData, abort: CallAbort) {
+    match abort {
+        .Clear => {
+            d.interrupted = 0u32
+            d.abandoned = 0u32
+        },
+        .Interrupted => {
+            d.interrupted = 1u32
+            d.abandoned = 0u32
+        },
+        .Abandoned => {
+            d.interrupted = 1u32
+            d.abandoned = 1u32
+        },
+    }
+}
+
+priv fn ClientData.request_state(d: ClientData) -> RequestState {
+    let abort = d.abort_state()
+    if d.call_since == 0u64 {
+        RequestState.Idle(abort)
+    } else {
+        RequestState.Active { since: d.call_since, abort }
+    }
+}
+
+priv fn ClientData.set_request_state(mut d: ClientData, state: RequestState) {
+    match state {
+        .Idle(abort) => {
+            d.call_since = 0u64
+            d.set_abort(abort)
+        },
+        .Active { since, abort } => {
+            d.call_since = since
+            d.set_abort(abort)
+        },
+    }
+}
+
+priv fn ClientData.process_state(d: ClientData) -> ProcessState {
+    if d.process == 0u64 {
+        ProcessState.Stopped
+    } else {
+        ProcessState.Running {
+            process: d.process,
+            job: d.job,
+            requests: d.requests,
+            replies: d.replies,
+        }
+    }
+}
+
+priv fn ClientData.set_process_state(mut d: ClientData, state: ProcessState) {
+    match state {
+        .Stopped => {
+            d.process = 0u64
+            d.job = 0u64
+            d.requests = 0u64
+            d.replies = 0u64
+        },
+        .Running { process, job, requests, replies } => {
+            d.process = process
+            d.job = job
+            d.requests = requests
+            d.replies = replies
+        },
+    }
+}
+
+priv fn RequestState.abort(r: RequestState) -> CallAbort {
+    match r {
+        .Idle(abort) => abort,
+        .Active { abort, .. } => abort,
+    }
+}
+
+priv fn RequestState.with_abort(r: RequestState, abort: CallAbort) -> RequestState {
+    match r {
+        .Idle(_) => RequestState.Idle(abort),
+        .Active { since, .. } => RequestState.Active { since, abort },
+    }
+}
+
+priv fn RequestState.abandoned(r: RequestState) -> bool {
+    r.abort() == CallAbort.Abandoned
+}
+
+priv fn CallAbort.allows_retry(a: CallAbort) -> bool {
+    match a {
+        .Clear => true,
+        .Interrupted => false,
+        .Abandoned => false,
+    }
+}
+
+priv fn ProcessState.handle(p: ProcessState) -> u64 {
+    match p {
+        .Stopped => 0u64,
+        .Running { process, .. } => process,
+    }
+}
+
+priv fn ProcessState.job(p: ProcessState) -> u64 {
+    match p {
+        .Stopped => 0u64,
+        .Running { job, .. } => job,
+    }
+}
+
+priv fn ProcessState.reuse(p: ProcessState) -> ProcessReuse {
+    match p {
+        .Stopped => ProcessReuse.Fresh,
+        .Running { .. } => ProcessReuse.Reused,
+    }
+}
+
+priv fn RenderSection.open(bytes: u32) -> Option<RenderSection> needs { Client } {
+    let handle = Client.create_file_mapping_w(CLIENT_INVALID_HANDLE, 0u64, 4u32, 0u32, bytes, 0u64)
+    if handle == 0u64 {
+        .None
+    } else {
+        .Some(RenderSection { handle, bytes })
+    }
+}
+
+priv fn RenderSection.close(s: RenderSection) needs { Client } {
+    if s.handle != 0u64 {
+        let _ = Client.close_handle(s.handle)
+    }
+}
+
+priv fn RenderSection.map_view(s: RenderSection, width: u32, height: u32) -> Option<RenderView> needs { Client } {
+    let view = Client.map_view_of_file(s.handle, 4u32, 0u32, 0u32, s.bytes.to_u64())
+    s.close()
+    if view == 0u64 {
+        .None
+    } else {
+        .Some(RenderView { data: view, width, height })
+    }
+}
+
+priv fn RenderView.release(v: RenderView) needs { Client } {
+    if v.data != 0u64 {
+        let _ = Client.unmap_view_of_file(v.data)
+    }
+}
+
+priv fn Pixels.view(p: Pixels) -> Option<RenderView> {
+    if p.data == 0u64 {
+        .None
+    } else {
+        .Some(RenderView { data: p.data, width: p.width, height: p.height })
+    }
+}
+
+priv fn Pixels.set_view(mut p: Pixels, view: RenderView) {
+    p.data = view.data
+    p.width = view.width
+    p.height = view.height
 }
 
 priv fn client_state_ptr(d: Decoder) -> Option<u64> needs { Client } {
@@ -326,21 +539,23 @@ priv fn client_ensure_ptr(mut d: Decoder) -> Option<u64> needs { Client, std.Uns
     }
 }
 
-priv fn client_state_process(ptr: u64) -> u64 needs { Client, std.Unsafe } {
+priv fn client_process_state(ptr: u64) -> ProcessState needs { Client, std.Unsafe } {
     client_lock(ptr)
     let d = client_load(ptr)
     client_unlock(ptr)
-    d.process
+    d.process_state()
 }
 
-priv fn client_state_interrupted(ptr: u64) -> bool needs { Client, std.Unsafe } {
+priv fn client_request_abort(ptr: u64) -> CallAbort needs { Client, std.Unsafe } {
     client_lock(ptr)
     let d = client_load(ptr)
     client_unlock(ptr)
-    d.interrupted != 0u32
+    d.request_state().abort()
 }
 
-priv fn client_stop_state(ptr: u64) needs { Client, std.Unsafe } {
+// Stop detaches both pipes before their handles are closed, then detaches the job and
+// process under the lock. The two phases keep a reader from duplicating into a dying job.
+priv fn client_process_stop(ptr: u64) needs { Client, std.Unsafe } {
     client_lock(ptr)
     let d = client_load(ptr)
     let requests = d.requests
@@ -357,34 +572,49 @@ priv fn client_stop_state(ptr: u64) needs { Client, std.Unsafe } {
     let job = d2.job
     let process = d2.process
     let nd2 = d2
-    nd2.job = 0u64
-    nd2.process = 0u64
+    nd2.set_process_state(ProcessState.Stopped)
     client_store(ptr, nd2)
     if job != 0u64 { let _ = Client.close_handle(job) }
     if process != 0u64 { let _ = Client.close_handle(process) }
     client_unlock(ptr)
 }
 
-priv fn client_interrupt_state(ptr: u64, milliseconds: u64) needs { Client, std.Unsafe } {
+// Park retires an idle sandbox process but keeps the synchronized block and watchdog.
+priv fn client_process_park(ptr: u64) needs { Client, std.Unsafe } {
+    client_process_stop(ptr)
+}
+
+priv fn client_request_interrupt(ptr: u64, milliseconds: u64) needs { Client, std.Unsafe } {
     client_lock(ptr)
     let d = client_load(ptr)
-    if d.call_since != 0u64 && Client.get_tick_count64() - d.call_since >= milliseconds {
-        let nd = d
-        nd.interrupted = 1u32
-        client_store(ptr, nd)
-        if d.job != 0u64 { let _ = Client.terminate_job_object(d.job, 1u32) }
+    match d.request_state() {
+        .Active { since, abort } => {
+            if Client.get_tick_count64() - since >= milliseconds {
+                let next = match abort {
+                    .Abandoned => CallAbort.Abandoned,
+                    .Interrupted => CallAbort.Interrupted,
+                    .Clear => CallAbort.Interrupted,
+                }
+                let nd = d
+                nd.set_request_state(RequestState.Active { since, abort: next })
+                client_store(ptr, nd)
+                let job = d.process_state().job()
+                if job != 0u64 { let _ = Client.terminate_job_object(job, 1u32) }
+            }
+        },
+        .Idle(_) => {},
     }
     client_unlock(ptr)
 }
 
-priv fn client_abandon_state(ptr: u64) needs { Client, std.Unsafe } {
+priv fn client_process_abandon(ptr: u64) needs { Client, std.Unsafe } {
     client_lock(ptr)
     let d = client_load(ptr)
     let nd = d
-    nd.abandoned = 1u32
-    nd.interrupted = 1u32
+    nd.set_request_state(d.request_state().with_abort(CallAbort.Abandoned))
     client_store(ptr, nd)
-    if d.job != 0u64 { let _ = Client.terminate_job_object(d.job, 1u32) }
+    let job = d.process_state().job()
+    if job != 0u64 { let _ = Client.terminate_job_object(job, 1u32) }
     client_unlock(ptr)
 }
 
@@ -466,8 +696,8 @@ priv fn client_launch(exe: [u16], mut cmd: Vec<u16>, startup: ClientStartupInfoE
     Client.create_process_w(exe, mut cmd.items.slice_mut(0u64, len), 0u64, 0u64, 1i32, CLIENT_CREATE_FLAGS, 0u64, 0u64, startup, mut info)
 }
 
-priv fn client_start_state(ptr: u64) -> bool needs { Client, std.Unsafe } {
-    client_stop_state(ptr)
+priv fn client_process_launch(ptr: u64) -> bool needs { Client, std.Unsafe } {
+    client_process_stop(ptr)
     let name = wire.wide("coverslip.decoder")
     let raw_sid = 0u64
     let hr = Client.derive_app_container_sid_from_app_container_name(name.view_of(), mut raw_sid)
@@ -592,10 +822,12 @@ priv fn client_start_state(ptr: u64) -> bool needs { Client, std.Unsafe } {
     client_lock(ptr)
     let d = client_load(ptr)
     let nd = d
-    nd.process = pinfo.process
-    nd.job = job
-    nd.requests = requests
-    nd.replies = replies
+    nd.set_process_state(ProcessState.Running {
+        process: pinfo.process,
+        job,
+        requests,
+        replies,
+    })
     client_store(ptr, nd)
     client_unlock(ptr)
     true
@@ -612,12 +844,12 @@ priv fn client_timer_due() -> u64 {
 }
 
 priv fn client_call_io(ptr: u64, mut request: wire.Request, local: u64, access: u32) -> wire.Reply needs { Client, std.Unsafe } {
-    let process = client_state_process(ptr)
+    let process = client_process_state(ptr).handle()
     if process == 0u64 { return wire.Reply { status: CLIENT_CRASHED } }
     let remote = 0u64
     if local != 0u64 {
         if Client.duplicate_handle(CLIENT_CURRENT_PROCESS, local, process, mut remote, access, 0i32, 0u32) == 0 {
-            client_stop_state(ptr)
+            client_process_stop(ptr)
             return wire.Reply { status: CLIENT_CRASHED }
         }
     }
@@ -631,69 +863,16 @@ priv fn client_call_io(ptr: u64, mut request: wire.Request, local: u64, access: 
 
     let written = 0u32
     if Client.write_file(requests, request, 80u32, mut written, 0u64) == 0 || written != 80u32 {
-        client_stop_state(ptr)
+        client_process_stop(ptr)
         return wire.Reply { status: CLIENT_CRASHED }
     }
     let reply = wire.Reply {}
     let read = 0u32
     if Client.read_file(replies, mut reply, 16u32, mut read, 0u64) == 0
         || read != 16u32 || reply.status > CLIENT_CRASHED {
-        client_stop_state(ptr)
+        client_process_stop(ptr)
         return wire.Reply { status: CLIENT_CRASHED }
     }
-    reply
-}
-
-priv fn client_call(ptr: u64, mut request: wire.Request, local: u64, access: u32) -> wire.Reply needs { Client, std.Unsafe } {
-    if client_state_process(ptr) == 0u64 {
-        if !client_start_state(ptr) { return wire.Reply { status: CLIENT_CRASHED } }
-    }
-
-    client_lock(ptr)
-    let d = client_load(ptr)
-    let timer = d.timer
-    client_unlock(ptr)
-    if timer == 0u64 {
-        let cb = std.ffi.CFn.raw(Client.timer_sym())
-        let created = Client.create_threadpool_timer(cb, ptr, 0u64)
-        if created != 0u64 {
-            client_lock(ptr)
-            let d2 = client_load(ptr)
-            let nd2 = d2
-            nd2.timer = created
-            client_store(ptr, nd2)
-            client_unlock(ptr)
-            timer = created
-        }
-    }
-
-    client_lock(ptr)
-    let d3 = client_load(ptr)
-    if d3.abandoned != 0u32 {
-        client_unlock(ptr)
-        return wire.Reply { status: CLIENT_CRASHED }
-    }
-    let nd3 = d3
-    nd3.interrupted = 0u32
-    nd3.call_since = Client.get_tick_count64()
-    nd3.due = client_timer_due()
-    client_store(ptr, nd3)
-    // Windows copies the deadline synchronously. Keep it locked like the rest of ClientData.
-    if timer != 0u64 { Client.set_threadpool_timer(timer, ptr + 56u64, 0u32, 1000u32) }
-    client_unlock(ptr)
-
-    let reply = client_call_io(ptr, mut request, local, access)
-
-    let timer_now = client_state_timer(ptr)
-    if timer_now != 0u64 {
-        Client.set_threadpool_timer(timer_now, 0u64, 0u32, 0u32)
-    }
-    client_lock(ptr)
-    let d4 = client_load(ptr)
-    let nd4 = d4
-    nd4.call_since = 0u64
-    client_store(ptr, nd4)
-    client_unlock(ptr)
     reply
 }
 
@@ -704,39 +883,102 @@ priv fn client_state_timer(ptr: u64) -> u64 needs { Client, std.Unsafe } {
     d.timer
 }
 
+priv fn client_watchdog_ensure(ptr: u64) -> u64 needs { Client, std.Unsafe } {
+    let timer = client_state_timer(ptr)
+    if timer != 0u64 { return timer }
+    let cb = std.ffi.CFn.raw(Client.timer_sym())
+    let created = Client.create_threadpool_timer(cb, ptr, 0u64)
+    if created == 0u64 { return 0u64 }
+    client_lock(ptr)
+    let d = client_load(ptr)
+    let nd = d
+    nd.timer = created
+    client_store(ptr, nd)
+    client_unlock(ptr)
+    created
+}
+
+priv fn client_watchdog_disarm(ptr: u64) needs { Client, std.Unsafe } {
+    let timer = client_state_timer(ptr)
+    if timer != 0u64 {
+        Client.set_threadpool_timer(timer, 0u64, 0u32, 0u32)
+    }
+}
+
+priv fn client_watchdog_close(ptr: u64) needs { Client, std.Unsafe } {
+    let timer = client_state_timer(ptr)
+    if timer == 0u64 { return }
+    Client.set_threadpool_timer(timer, 0u64, 0u32, 0u32)
+    Client.wait_for_threadpool_timer_callbacks(timer, 1i32)
+    Client.close_threadpool_timer(timer)
+    client_lock(ptr)
+    let d = client_load(ptr)
+    let nd = d
+    nd.timer = 0u64
+    client_store(ptr, nd)
+    client_unlock(ptr)
+}
+
+priv fn client_state_destroy(ptr: u64) needs { Client, std.Unsafe } {
+    client_process_stop(ptr)
+    client_watchdog_close(ptr)
+    let _ = Client.heap_free(Client.get_process_heap(), 0u32, ptr)
+}
+
+priv fn client_call(ptr: u64, mut request: wire.Request, local: u64, access: u32) -> wire.Reply needs { Client, std.Unsafe } {
+    if client_process_state(ptr) is .Stopped {
+        if !client_process_launch(ptr) { return wire.Reply { status: CLIENT_CRASHED } }
+    }
+
+    let timer = client_watchdog_ensure(ptr)
+    client_lock(ptr)
+    let d3 = client_load(ptr)
+    if d3.request_state().abandoned() {
+        client_unlock(ptr)
+        return wire.Reply { status: CLIENT_CRASHED }
+    }
+    let nd3 = d3
+    nd3.set_request_state(RequestState.Active {
+        since: Client.get_tick_count64(),
+        abort: CallAbort.Clear,
+    })
+    nd3.due = client_timer_due()
+    client_store(ptr, nd3)
+    // Windows copies the deadline synchronously. Keep it locked like the rest of ClientData.
+    if timer != 0u64 { Client.set_threadpool_timer(timer, ptr + 56u64, 0u32, 1000u32) }
+    client_unlock(ptr)
+
+    let reply = client_call_io(ptr, mut request, local, access)
+
+    client_watchdog_disarm(ptr)
+    client_lock(ptr)
+    let d4 = client_load(ptr)
+    let abort4 = d4.request_state().abort()
+    let nd4 = d4
+    nd4.set_request_state(RequestState.Idle(abort4))
+    client_store(ptr, nd4)
+    client_unlock(ptr)
+    reply
+}
+
 pub fn dec_start(mut d: Decoder) -> bool needs { Client, std.Unsafe } {
     let ptr = match client_ensure_ptr(mut d) {
         .Some(p) => p,
         .None => return false,
     }
-    client_start_state(ptr)
+    client_process_launch(ptr)
 }
 
 // Only the owning worker retires an idle process. Leave its synchronized state
 // alive for the UI's interrupt handle; client_call starts the next process lazily.
 fn dec_park(d: Decoder) needs { Client, std.Unsafe } {
-    if client_state_ptr(d) is .Some(ptr) { client_stop_state(ptr) }
+    if client_state_ptr(d) is .Some(ptr) { client_process_park(ptr) }
 }
 
 pub fn dec_stop(mut d: Decoder) needs { Client, std.Unsafe } {
     if d.state == 0u64 { return }
     match client_state_ptr(d) {
-        .Some(ptr) => {
-            client_stop_state(ptr)
-            let timer = client_state_timer(ptr)
-            if timer != 0u64 {
-                Client.set_threadpool_timer(timer, 0u64, 0u32, 0u32)
-                Client.wait_for_threadpool_timer_callbacks(timer, 1i32)
-                Client.close_threadpool_timer(timer)
-                client_lock(ptr)
-                let d2 = client_load(ptr)
-                let nd2 = d2
-                nd2.timer = 0u64
-                client_store(ptr, nd2)
-                client_unlock(ptr)
-            }
-            let _ = Client.heap_free(Client.get_process_heap(), 0u32, ptr)
-        },
+        .Some(ptr) => client_state_destroy(ptr),
         .None => {},
     }
     let _ = std.hot.try_box_drop<ClientAnchor>(d.state)
@@ -745,14 +987,14 @@ pub fn dec_stop(mut d: Decoder) needs { Client, std.Unsafe } {
 
 pub fn dec_interrupt(mut d: Decoder, milliseconds: u64) needs { Client, std.Unsafe } {
     match client_state_ptr(d) {
-        .Some(ptr) => client_interrupt_state(ptr, milliseconds),
+        .Some(ptr) => client_request_interrupt(ptr, milliseconds),
         .None => {},
     }
 }
 
 pub fn dec_abandon(mut d: Decoder) needs { Client, std.Unsafe } {
     match client_state_ptr(d) {
-        .Some(ptr) => client_abandon_state(ptr),
+        .Some(ptr) => client_process_abandon(ptr),
         .None => {},
     }
 }
@@ -777,17 +1019,17 @@ pub fn dec_open(mut d: Decoder, path: str) -> wire.Reply needs { Client, std.Uns
             return wire.Reply { status: CLIENT_CRASHED }
         },
     }
-    let reused = client_state_process(ptr) != 0u64
+    let reuse = client_process_state(ptr).reuse()
     let request = wire.Request { op: CLIENT_OP_OPEN }
     let reply = client_call(ptr, mut request, file, CLIENT_FILE_GENERIC_READ)
     // The process may have died since the last file. A file that kills a fresh one is
     // not tried again.
-    if reply.status == CLIENT_CRASHED && reused && !client_state_interrupted(ptr) {
+    if reply.status == CLIENT_CRASHED && reuse == ProcessReuse.Reused && client_request_abort(ptr).allows_retry() {
         reply = client_call(ptr, mut request, file, CLIENT_FILE_GENERIC_READ)
     }
     // Or it may not be allowed to read its own files here yet. Checked only after a
     // failure, to keep starting fast.
-    if reply.status == CLIENT_CRASHED && !client_state_interrupted(ptr) {
+    if reply.status == CLIENT_CRASHED && client_request_abort(ptr).allows_retry() {
         if client_let_sandbox_read() {
             reply = client_call(ptr, mut request, file, CLIENT_FILE_GENERIC_READ)
         }
@@ -823,12 +1065,14 @@ pub fn dec_next(mut d: Decoder) -> wire.Reply needs { Client, std.Unsafe } {
 pub fn dec_render(mut d: Decoder, width: u32, height: u32, part: wire.Region, draft: bool, background: u32, mut pixels: Pixels) -> wire.Reply needs { Client, std.Unsafe } {
     let bytes = client_render_bytes(width, height)
     if bytes == 0u64 || bytes > 0xffffffffu64 { return wire.Reply { status: CLIENT_TOO_LARGE } }
-    let section = Client.create_file_mapping_w(CLIENT_INVALID_HANDLE, 0u64, 4u32, 0u32, bytes.to_u32(), 0u64)
-    if section == 0u64 { return wire.Reply { status: CLIENT_TOO_LARGE } }
+    let section = match RenderSection.open(bytes.to_u32()) {
+        .Some(s) => s,
+        .None => return wire.Reply { status: CLIENT_TOO_LARGE },
+    }
     let ptr = match client_ensure_ptr(mut d) {
         .Some(p) => p,
         .None => {
-            let _ = Client.close_handle(section)
+            section.close()
             return wire.Reply { status: CLIENT_CRASHED }
         },
     }
@@ -840,18 +1084,18 @@ pub fn dec_render(mut d: Decoder, width: u32, height: u32, part: wire.Region, dr
         source: part,
         background,
     }
-    let reply = client_call(ptr, mut request, section, 2u32)
+    let reply = client_call(ptr, mut request, section.handle, 2u32)
     if reply.status != CLIENT_OK {
-        let _ = Client.close_handle(section)
+        section.close()
         return reply
     }
-    let view = Client.map_view_of_file(section, 4u32, 0u32, 0u32, bytes)
-    let _ = Client.close_handle(section)
-    if view == 0u64 { return wire.Reply { status: CLIENT_TOO_LARGE } }
-    pixels.data = view
-    pixels.width = width
-    pixels.height = height
-    reply
+    match section.map_view(width, height) {
+        .Some(view) => {
+            pixels.set_view(view)
+            reply
+        },
+        .None => wire.Reply { status: CLIENT_TOO_LARGE },
+    }
 }
 
 pub fn dec_save(mut d: Decoder, file: u64, part: wire.Region, format: u32, quality: u32) -> wire.Reply needs { Client, std.Unsafe } {
@@ -866,7 +1110,7 @@ pub fn dec_save(mut d: Decoder, file: u64, part: wire.Region, format: u32, quali
 pub fn dec_close(mut d: Decoder) needs { Client, std.Unsafe } {
     match client_state_ptr(d) {
         .Some(ptr) => {
-            if client_state_process(ptr) != 0u64 {
+            if client_process_state(ptr).handle() != 0u64 {
                 let request = wire.Request { op: CLIENT_OP_CLOSE }
                 let _ = client_call(ptr, mut request, 0u64, 0u32)
             }
@@ -876,8 +1120,9 @@ pub fn dec_close(mut d: Decoder) needs { Client, std.Unsafe } {
 }
 
 pub fn pixels_free(mut pixels: Pixels) needs { Client, std.Unsafe } {
-    if pixels.data != 0u64 {
-        let _ = Client.unmap_view_of_file(pixels.data)
+    match pixels.view() {
+        .Some(view) => view.release(),
+        .None => {},
     }
     pixels.data = 0u64
     pixels.width = 0u32

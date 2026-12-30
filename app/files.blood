@@ -80,6 +80,44 @@ struct FilesFindDataW {
     alternate_name: [u16; 14] = [0u16; 14]
 }
 
+@derive(Copy, Eq)
+priv enum OutputPhase {
+    Invalid,
+    Writing,
+    Flushed,
+    Closed,
+    Committed,
+    Discarded,
+}
+
+priv struct OutputTransaction {
+    file: u64 = 0u64
+    temp: str = ""
+    target: str = ""
+    phase: OutputPhase = OutputPhase.Invalid
+}
+
+@derive(Copy, Eq)
+priv enum NavigationPosition {
+    Present { index: u64 },
+    Missing { insert: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum NavigationOutcome {
+    None,
+    Neighbour { index: u64 },
+    Wrapped { index: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum Registration {
+    Unregistered,
+    Partial,
+    User,
+    Machine,
+}
+
 pub struct Output {
     pub file: u64 = 0u64
     pub temp: str = ""
@@ -250,6 +288,51 @@ pub fn images_in(folder: str) -> Vec<str> needs { Files } {
     names
 }
 
+priv fn files_navigation_index(position: NavigationPosition) -> u64 {
+    match position {
+        NavigationPosition.Present { index } => index,
+        NavigationPosition.Missing { insert } => insert,
+    }
+}
+
+priv fn files_navigation_step(position: NavigationPosition, by: i32) -> i64 {
+    match position {
+        NavigationPosition.Present { index } => {
+            let _ = index
+            by.to_i64()
+        },
+        NavigationPosition.Missing { insert } => {
+            let _ = insert
+            if by > 0i32 { 0i64 } else { by.to_i64() }
+        },
+    }
+}
+
+priv fn files_navigation_stays(position: NavigationPosition, chosen: u64) -> bool {
+    match position {
+        NavigationPosition.Present { index } => index == chosen,
+        NavigationPosition.Missing { insert } => {
+            let _ = insert
+            false
+        },
+    }
+}
+
+priv fn files_navigation_target(position: NavigationPosition, by: i32, count: u64) -> NavigationOutcome {
+    let start = files_navigation_index(position)
+    let step = files_navigation_step(position, by)
+    let count_i = count.to_i64()
+    let raw = start.to_i64() + step
+    let remainder = raw % count_i
+    let chosen = (if remainder < 0i64 { remainder + count_i } else { remainder }).to_u64()
+    if files_navigation_stays(position, chosen) { return NavigationOutcome.None }
+    if raw < 0i64 || raw >= count_i {
+        NavigationOutcome.Wrapped { index: chosen }
+    } else {
+        NavigationOutcome.Neighbour { index: chosen }
+    }
+}
+
 pub fn neighbour(path: str, by: i32) -> str needs { Files } {
     let slash = -1i64
     let i = 0u64
@@ -271,14 +354,18 @@ pub fn neighbour(path: str, by: i32) -> str needs { Files } {
         let middle = low + (high - low) / 2u64
         if files_explorer_less(names[middle], current) { low = middle + 1u64 } else { high = middle }
     }
-    let index = low
-    let present = index < names.len() && !files_explorer_less(current, names[index])
-    let count = names.len().to_i64()
-    let step = if by > 0i32 && !present { 0i64 } else { by.to_i64() }
-    let remainder = (index.to_i64() + step) % count
-    let chosen = (if remainder < 0i64 { remainder + count } else { remainder }).to_u64()
-    if present && chosen == index { return "" }
-    std.text.concat(folder, names[chosen])
+    let at = low
+    let present = at < names.len() && !files_explorer_less(current, names[at])
+    let position = if present {
+        NavigationPosition.Present { index: at }
+    } else {
+        NavigationPosition.Missing { insert: at }
+    }
+    match files_navigation_target(position, by, names.len()) {
+        NavigationOutcome.None => "",
+        NavigationOutcome.Neighbour { index } => std.text.concat(folder, names[index]),
+        NavigationOutcome.Wrapped { index } => std.text.concat(folder, names[index]),
+    }
 }
 
 pub fn folder_of(path: str) -> str {
@@ -320,24 +407,71 @@ pub fn new_output(path: str) -> Output needs { Files } {
     Output { file, temp }
 }
 
+priv fn files_output_begin(out: Output, target: str) -> OutputTransaction {
+    let tx = OutputTransaction {
+        file: out.file,
+        temp: out.temp.clone(),
+        target: target.clone(),
+        phase: OutputPhase.Invalid,
+    }
+    if out.file != 0u64 && out.file != FILES_INVALID_HANDLE {
+        tx.phase = OutputPhase.Writing
+    }
+    tx
+}
+
+priv fn files_output_flush(mut tx: OutputTransaction, success: bool) needs { Files } {
+    if tx.phase != OutputPhase.Writing { return }
+    if success && Files.flush_file_buffers(tx.file) != 0i32 {
+        tx.phase = OutputPhase.Flushed
+    } else {
+        tx.phase = OutputPhase.Discarded
+    }
+}
+
+priv fn files_output_close(mut tx: OutputTransaction) needs { Files } {
+    if tx.phase != OutputPhase.Flushed && tx.phase != OutputPhase.Discarded { return }
+    if tx.file != 0u64 && tx.file != FILES_INVALID_HANDLE {
+        let _ = Files.close_handle(tx.file)
+        tx.file = 0u64
+    }
+    if tx.phase == OutputPhase.Flushed {
+        tx.phase = OutputPhase.Closed
+    }
+}
+
+priv fn files_output_commit(mut tx: OutputTransaction) needs { Files } {
+    if tx.phase != OutputPhase.Closed { return }
+    let target = wire.wide(tx.target)
+    let draft = wire.wide(tx.temp)
+    let moved = if Files.get_file_attributes_w(target.view_of()) == FILES_INVALID_ATTRIBUTES {
+        Files.move_file_ex_w(draft.view_of(), target.view_of(), 0u32) != 0i32
+    } else {
+        Files.replace_file_w(target.view_of(), draft.view_of(), 0u64, 0u32, 0u64, 0u64) != 0i32
+    }
+    if moved {
+        tx.phase = OutputPhase.Committed
+    } else {
+        tx.phase = OutputPhase.Discarded
+    }
+}
+
+priv fn files_output_discard(mut tx: OutputTransaction) needs { Files } {
+    if tx.phase != OutputPhase.Discarded { return }
+    let draft = wire.wide(tx.temp)
+    let _ = Files.delete_file_w(draft.view_of())
+}
+
 pub fn finish_output(out: Output, path: str, success: bool) -> bool needs { Files } {
-    if out.file == 0u64 || out.file == FILES_INVALID_HANDLE { return false }
-    let ok = success && Files.flush_file_buffers(out.file) != 0i32
-    let _ = Files.close_handle(out.file)
-    let target = wire.wide(path)
-    let draft = wire.wide(out.temp)
-    let written = ok
-    if written {
-        written = if Files.get_file_attributes_w(target.view_of()) == FILES_INVALID_ATTRIBUTES {
-            Files.move_file_ex_w(draft.view_of(), target.view_of(), 0u32) != 0i32
-        } else {
-            Files.replace_file_w(target.view_of(), draft.view_of(), 0u64, 0u32, 0u64, 0u64) != 0i32
-        }
+    let tx = files_output_begin(out, path)
+    files_output_flush(mut tx, success)
+    files_output_close(mut tx)
+    files_output_commit(mut tx)
+    files_output_discard(mut tx)
+    match tx.phase {
+        OutputPhase.Committed => true,
+        _ => false,
     }
-    if !written {
-        let _ = Files.delete_file_w(draft.view_of())
-    }
-    written
 }
 
 priv fn files_image_patterns() -> str {
@@ -466,12 +600,15 @@ priv fn files_set_string(subkey: str, name: str, value: str) -> i32 needs { File
                               .Some(value_wide.view_of()), bytes)
 }
 
-priv fn files_register_body() -> bool needs { Files } {
+priv fn files_register_body() -> Registration needs { Files } {
     let exe = files_module_path()
-    if exe.is_empty() { return false }
+    if exe.is_empty() { return Registration.Unregistered }
 
     let command = "\"${exe}\" \"%1\""
-    if files_set_string(FILES_PROG_ID_KEY, "", "Image") != FILES_ERROR_SUCCESS { return false }
+    if files_set_string(FILES_PROG_ID_KEY, "", "Image") != FILES_ERROR_SUCCESS {
+        return Registration.Unregistered
+    }
+    let state = Registration.Partial
 
     // The plain picture icon of Windows, for files it has no thumbnail for.
     let system = Vec.filled<u16>(FILES_MAX_PATH, 0u16)
@@ -484,10 +621,10 @@ priv fn files_register_body() -> bool needs { Files } {
     let icon = std.text.concat(system_path, "\\imageres.dll,-72")
     let icon_key = FILES_PROG_ID_KEY.clone()
     icon_key.push("\\DefaultIcon")
-    if files_set_string(icon_key, "", icon) != FILES_ERROR_SUCCESS { return false }
+    if files_set_string(icon_key, "", icon) != FILES_ERROR_SUCCESS { return state }
     let open_key = FILES_PROG_ID_KEY.clone()
     open_key.push("\\shell\\open\\command")
-    if files_set_string(open_key, "", command) != FILES_ERROR_SUCCESS { return false }
+    if files_set_string(open_key, "", command) != FILES_ERROR_SUCCESS { return state }
 
     for extension in EXTENSIONS {
         let key = "Software\\Classes\\."
@@ -497,35 +634,35 @@ priv fn files_register_body() -> bool needs { Files } {
         let prog_wide = wire.wide(FILES_PROG_ID)
         let status = Files.reg_set_key_value_w(FILES_HKEY_CURRENT_USER, key_wide.view_of(), prog_wide.view_of(),
                                                FILES_REG_NONE, .None, 0u32)
-        if status != FILES_ERROR_SUCCESS { return false }
+        if status != FILES_ERROR_SUCCESS { return state }
     }
 
-    if files_set_string(FILES_CAPABILITIES, "ApplicationName", "Coverslip") != FILES_ERROR_SUCCESS { return false }
+    if files_set_string(FILES_CAPABILITIES, "ApplicationName", "Coverslip") != FILES_ERROR_SUCCESS { return state }
     if files_set_string(FILES_CAPABILITIES, "ApplicationDescription", "Lightweight image viewer")
         != FILES_ERROR_SUCCESS {
-        return false
+        return state
     }
     let associations = FILES_CAPABILITIES.clone()
     associations.push("\\FileAssociations")
     for extension in EXTENSIONS {
         let name = "."
         name.push(extension)
-        if files_set_string(associations, name, FILES_PROG_ID) != FILES_ERROR_SUCCESS { return false }
+        if files_set_string(associations, name, FILES_PROG_ID) != FILES_ERROR_SUCCESS { return state }
     }
     if files_set_string(FILES_REGISTERED_APPLICATIONS, "Coverslip", FILES_CAPABILITIES)
         != FILES_ERROR_SUCCESS {
-        return false
+        return state
     }
 
     Files.sh_change_notify(FILES_SHCNE_ASSOCCHANGED, FILES_SHCNF_IDLIST, 0u64, 0u64)
-    true
+    Registration.User
 }
 
 pub fn register_app() -> bool needs { Files } {
     let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
-    if init < 0i32 { return files_register_body() }
+    if init < 0i32 { return files_register_body() == Registration.User }
     defer Files.co_uninitialize()
-    files_register_body()
+    files_register_body() == Registration.User
 }
 
 priv fn files_registered(root: u64) -> bool needs { Files } {
@@ -536,25 +673,35 @@ priv fn files_registered(root: u64) -> bool needs { Files } {
                           0u64, 0u64, mut size) == FILES_ERROR_SUCCESS
 }
 
+priv fn files_registration() -> Registration needs { Files } {
+    if files_registered(FILES_HKEY_CURRENT_USER) { return Registration.User }
+    if files_registered(FILES_HKEY_LOCAL_MACHINE) { return Registration.Machine }
+    Registration.Unregistered
+}
+
 fn open_default_apps(owner: u64) -> bool needs { Files } {
     let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
     defer { if init >= 0i32 { Files.co_uninitialize() } }
 
     // Both distributions share a ProgID. Don't overwrite an existing registration just to open Settings.
-    let uri = if files_registered(FILES_HKEY_CURRENT_USER) {
-        "ms-settings:defaultapps?registeredAppUser=Coverslip"
-    } else if files_registered(FILES_HKEY_LOCAL_MACHINE) {
-        "ms-settings:defaultapps?registeredAppMachine=Coverslip"
-    } else {
-        if !files_register_body() { return false }
-        "ms-settings:defaultapps?registeredAppUser=Coverslip"
+    let uri = match files_registration() {
+        Registration.User => "ms-settings:defaultapps?registeredAppUser=Coverslip",
+        Registration.Machine => "ms-settings:defaultapps?registeredAppMachine=Coverslip",
+        Registration.Unregistered => {
+            if files_register_body() != Registration.User { return false }
+            "ms-settings:defaultapps?registeredAppUser=Coverslip"
+        },
+        Registration.Partial => {
+            if files_register_body() != Registration.User { return false }
+            "ms-settings:defaultapps?registeredAppUser=Coverslip"
+        },
     }
     let verb = wire.wide("open")
     let target = wire.wide(uri)
     Files.shell_execute_w(owner, verb.view_of(), target.view_of(), 0u64, 0u64, 1i32) > 32i64
 }
 
-priv fn files_unregister_body() -> bool needs { Files } {
+priv fn files_unregister_body() -> Registration needs { Files } {
     let ok = true
     for extension in EXTENSIONS {
         let key = "Software\\Classes\\."
@@ -581,12 +728,12 @@ priv fn files_unregister_body() -> bool needs { Files } {
     let container = wire.wide("coverslip.decoder")
     let _ = Files.delete_app_container_profile(container.view_of())
     Files.sh_change_notify(FILES_SHCNE_ASSOCCHANGED, FILES_SHCNF_IDLIST, 0u64, 0u64)
-    ok
+    if ok { Registration.Unregistered } else { Registration.Partial }
 }
 
 pub fn unregister_app() -> bool needs { Files } {
     let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
-    if init < 0i32 { return files_unregister_body() }
+    if init < 0i32 { return files_unregister_body() == Registration.Unregistered }
     defer Files.co_uninitialize()
-    files_unregister_body()
+    files_unregister_body() == Registration.Unregistered
 }

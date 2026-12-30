@@ -100,9 +100,14 @@ const DIALOG_EV_OBJECT_SIZE: u64 = 40u64
 const DIALOG_EV_VTABLE_SIZE: u64 = 80u64
 const DIALOG_EV_REFS: u64 = 8u64
 const DIALOG_EV_CUSTOMIZE: u64 = 16u64
-const DIALOG_EV_FALLBACK: u64 = 24u64
-const DIALOG_EV_QUALITY_VISIBLE: u64 = 28u64
-const DIALOG_EV_CHOSEN: u64 = 32u64
+const DIALOG_EV_FALLBACK_QUALITY: u64 = 24u64
+const DIALOG_EV_SELECTED_FORMAT: u64 = 28u64
+const DIALOG_EV_CHOSEN_QUALITY: u64 = 32u64
+
+const DIALOG_PROMPT_RESULT_CANCEL: i64 = 0i64
+const DIALOG_PROMPT_RESULT_SAVE: i64 = 1i64
+const DIALOG_PROMPT_RESULT_DISCARD: i64 = 2i64
+const DIALOG_BOX_FAILED: i64 = -1i64
 
 @repr(C) @derive(Copy)
 priv struct DialogRect {
@@ -170,6 +175,50 @@ priv struct DialogFontTemplate {
     face: [u16; 32] = [0u16; 32]
 }
 
+@derive(Copy, Eq)
+priv enum DialogEditSource { Initial, Width, Height, Percent, Preset }
+
+@derive(Copy, Eq)
+priv enum DialogSizeSync {
+    AcceptingUser,
+    Updating { source: DialogEditSource },
+}
+
+@derive(Copy, Eq)
+priv enum DialogSizeValidation {
+    Invalid,
+    Valid { w: u32, h: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum DialogSizeResult {
+    Pending,
+    Unchanged,
+    Accepted { w: u32, h: u32 },
+    Cancelled,
+}
+
+@derive(Copy, Eq)
+priv enum SaveFormat { Jpeg, Png, Webp, Tiff, Bmp }
+
+@derive(Copy, Eq)
+priv struct DialogQuality {
+    value: u32 = 100u32
+}
+
+@derive(Copy, Eq)
+priv enum DialogEventLifetime {
+    NotCreated,
+    Created,
+    Advised { cookie: u32 },
+}
+
+@derive(Copy, Eq)
+pub enum LeaveChoice { Save, Discard, Cancel }
+
+@derive(Copy, Eq)
+priv enum DialogPromptResult { Save, Discard, Cancel, Failed }
+
 @derive(Copy)
 priv struct DialogSizeContext {
     original_w: u32 = 0u32
@@ -177,10 +226,8 @@ priv struct DialogSizeContext {
     owner: u64 = 0u64
     font: u64 = 0u64
     dpi: u32 = 96u32
-    updating: bool = false
-    accepted: bool = false
-    result_w: u32 = 0u32
-    result_h: u32 = 0u32
+    sync: DialogSizeSync = DialogSizeSync.AcceptingUser
+    result: DialogSizeResult = DialogSizeResult.Pending
 }
 
 priv struct DialogControlSpec {
@@ -206,6 +253,7 @@ priv struct DialogSaveRes {
     customize: u64 = 0u64
     item: u64 = 0u64
     events: u64 = 0u64
+    event_lifetime: DialogEventLifetime = DialogEventLifetime.NotCreated
     filters: u64 = 0u64
     strings: [u64; 10] = [0u64; 10]
 }
@@ -318,8 +366,8 @@ extern service Dialogs {
 
 // ---- Pure helpers ---------------------------------------------------------------------------
 
-// The format a file name's extension asks for: 0 unsupported, else 1 Jpeg, 2 Png, 3 Webp, 4 Tiff, 5 Bmp.
-pub fn save_format(path: str) -> u32 {
+// The format a file name's extension asks for.
+priv fn dialog_save_format(path: str) -> Option<SaveFormat> {
     let slash = 0u64
     let has_slash = false
     let dot = 0u64
@@ -337,20 +385,48 @@ pub fn save_format(path: str) -> u32 {
         }
         i += 1u64
     }
-    if !has_dot || (has_slash && dot < slash) || dot + 1u64 == path.len() { return 0u32 }
+    if !has_dot || (has_slash && dot < slash) || dot + 1u64 == path.len() { return .None }
     let start = dot + 1u64
     let len = path.len() - start
     if len == 3u64 {
-        if dialog_ext_is(path, start, "jpg") { return 1u32 }
-        if dialog_ext_is(path, start, "png") { return 2u32 }
-        if dialog_ext_is(path, start, "tif") { return 4u32 }
-        if dialog_ext_is(path, start, "bmp") { return 5u32 }
+        if dialog_ext_is(path, start, "jpg") { return .Some(SaveFormat.Jpeg) }
+        if dialog_ext_is(path, start, "png") { return .Some(SaveFormat.Png) }
+        if dialog_ext_is(path, start, "tif") { return .Some(SaveFormat.Tiff) }
+        if dialog_ext_is(path, start, "bmp") { return .Some(SaveFormat.Bmp) }
     } else if len == 4u64 {
-        if dialog_ext_is(path, start, "jpeg") { return 1u32 }
-        if dialog_ext_is(path, start, "webp") { return 3u32 }
-        if dialog_ext_is(path, start, "tiff") { return 4u32 }
+        if dialog_ext_is(path, start, "jpeg") { return .Some(SaveFormat.Jpeg) }
+        if dialog_ext_is(path, start, "webp") { return .Some(SaveFormat.Webp) }
+        if dialog_ext_is(path, start, "tiff") { return .Some(SaveFormat.Tiff) }
     }
-    0u32
+    .None
+}
+
+priv fn dialog_save_format_code(format: SaveFormat) -> u32 {
+    match format {
+        SaveFormat.Jpeg => 1u32,
+        SaveFormat.Png => 2u32,
+        SaveFormat.Webp => 3u32,
+        SaveFormat.Tiff => 4u32,
+        SaveFormat.Bmp => 5u32,
+    }
+}
+
+priv fn dialog_format_from_code(code: u32) -> SaveFormat {
+    match code {
+        1u32 => SaveFormat.Jpeg,
+        2u32 => SaveFormat.Png,
+        3u32 => SaveFormat.Webp,
+        4u32 => SaveFormat.Tiff,
+        5u32 => SaveFormat.Bmp,
+        _ => SaveFormat.Png,
+    }
+}
+
+pub fn save_format(path: str) -> u32 {
+    match dialog_save_format(path) {
+        .Some(format) => dialog_save_format_code(format),
+        .None => 0u32,
+    }
 }
 
 priv fn dialog_ext_is(path: str, start: u64, want: str) -> bool {
@@ -365,50 +441,47 @@ priv fn dialog_ext_is(path: str, start: u64, want: str) -> bool {
     true
 }
 
-priv fn dialog_clamp_quality(value: u64) -> u32 {
-    if value < 1u64 { return 1u32 }
-    if value > 100u64 { return 100u32 }
-    value.to_u32()
+priv fn dialog_quality(value: u64) -> DialogQuality {
+    if value < 1u64 { return DialogQuality { value: 1u32 } }
+    if value > 100u64 { return DialogQuality { value: 100u32 } }
+    DialogQuality { value: value.to_u32() }
 }
 
-priv fn dialog_type_index_for_format(format: u32) -> u32 {
-    if format >= 1u32 && format <= 5u32 { format } else { 2u32 }
+priv fn dialog_type_index_for_format(format: SaveFormat) -> u32 {
+    dialog_save_format_code(format)
 }
 
-priv fn dialog_format_for_type_index(index: u32) -> u32 {
-    if index >= 1u32 && index <= 5u32 { index } else { 2u32 }
+priv fn dialog_format_for_type_index(index: u32) -> SaveFormat {
+    if index >= 1u32 && index <= 5u32 { dialog_format_from_code(index) } else { SaveFormat.Png }
 }
 
-priv fn dialog_extension_for_type_index(index: u32) -> str {
-    match index {
-        1u32 => "jpg",
-        2u32 => "png",
-        3u32 => "webp",
-        4u32 => "tif",
-        5u32 => "bmp",
-        _ => "png",
+priv fn dialog_extension_for_format(format: SaveFormat) -> str {
+    match format {
+        SaveFormat.Jpeg => "jpg",
+        SaveFormat.Png => "png",
+        SaveFormat.Webp => "webp",
+        SaveFormat.Tiff => "tif",
+        SaveFormat.Bmp => "bmp",
     }
 }
 
-priv fn dialog_save_type_name(format: u32) -> str {
+priv fn dialog_save_type_name(format: SaveFormat) -> str {
     match format {
-        1u32 => "JPEG (*.jpg;*.jpeg)",
-        2u32 => "PNG (*.png)",
-        3u32 => "WebP (lossless) (*.webp)",
-        4u32 => "TIFF (*.tif;*.tiff)",
-        5u32 => "BMP (*.bmp)",
-        _ => "PNG (*.png)",
+        SaveFormat.Jpeg => "JPEG (*.jpg;*.jpeg)",
+        SaveFormat.Png => "PNG (*.png)",
+        SaveFormat.Webp => "WebP (lossless) (*.webp)",
+        SaveFormat.Tiff => "TIFF (*.tif;*.tiff)",
+        SaveFormat.Bmp => "BMP (*.bmp)",
     }
 }
 
-priv fn dialog_save_type_pattern(format: u32) -> str {
+priv fn dialog_save_type_pattern(format: SaveFormat) -> str {
     match format {
-        1u32 => "*.jpg;*.jpeg",
-        2u32 => "*.png",
-        3u32 => "*.webp",
-        4u32 => "*.tif;*.tiff",
-        5u32 => "*.bmp",
-        _ => "*.png",
+        SaveFormat.Jpeg => "*.jpg;*.jpeg",
+        SaveFormat.Png => "*.png",
+        SaveFormat.Webp => "*.webp",
+        SaveFormat.Tiff => "*.tif;*.tiff",
+        SaveFormat.Bmp => "*.bmp",
     }
 }
 
@@ -921,16 +994,41 @@ priv fn dialog_read_text(dialog: u64, id: i32) -> str needs { Dialogs } {
     wire.text(buf.view_of())
 }
 
-priv fn dialog_read_size(dialog: u64) -> Option<wire.Size> needs { Dialogs } {
+priv fn dialog_validate_size(dialog: u64) -> DialogSizeValidation needs { Dialogs } {
     let width_text = dialog_read_text(dialog, DIALOG_WIDTH_ID)
     let height_text = dialog_read_text(dialog, DIALOG_HEIGHT_ID)
-    let .Some(width) = dialog_parse_number(width_text) else { return .None }
-    let .Some(height) = dialog_parse_number(height_text) else { return .None }
+    let .Some(width) = dialog_parse_number(width_text) else { return DialogSizeValidation.Invalid }
+    let .Some(height) = dialog_parse_number(height_text) else { return DialogSizeValidation.Invalid }
     if width == 0u64 || height == 0u64 || width > DIALOG_MAX_EDIT_SIDE || height > DIALOG_MAX_EDIT_SIDE {
-        return .None
+        return DialogSizeValidation.Invalid
     }
-    if width * height > DIALOG_MAX_PIXELS { return .None }
-    .Some(wire.Size { w: width.to_u32(), h: height.to_u32() })
+    if width * height > DIALOG_MAX_PIXELS { return DialogSizeValidation.Invalid }
+    DialogSizeValidation.Valid { w: width.to_u32(), h: height.to_u32() }
+}
+
+priv fn dialog_sync_begin(mut ctx: DialogSizeContext, source: DialogEditSource) {
+    ctx.sync = DialogSizeSync.Updating { source }
+}
+
+priv fn dialog_sync_end(mut ctx: DialogSizeContext) {
+    ctx.sync = DialogSizeSync.AcceptingUser
+}
+
+priv fn dialog_accepts_user_edits(ctx: DialogSizeContext) -> bool {
+    match ctx.sync {
+        DialogSizeSync.AcceptingUser => true,
+        DialogSizeSync.Updating { source } => {
+            let _ = source
+            false
+        },
+    }
+}
+
+priv fn dialog_edit_source_for_control(id: u32) -> Option<DialogEditSource> {
+    if id == DIALOG_WIDTH_ID.to_u32() { return .Some(DialogEditSource.Width) }
+    if id == DIALOG_HEIGHT_ID.to_u32() { return .Some(DialogEditSource.Height) }
+    if id == DIALOG_PERCENT_ID.to_u32() { return .Some(DialogEditSource.Percent) }
+    .None
 }
 
 priv fn dialog_set_dlg_text(dialog: u64, id: i32, text: str) needs { Dialogs } {
@@ -939,20 +1037,25 @@ priv fn dialog_set_dlg_text(dialog: u64, id: i32, text: str) needs { Dialogs } {
 }
 
 priv fn dialog_update_ok(dialog: u64) needs { Dialogs } {
-    let enable = match dialog_read_size(dialog) {
-        .Some(_) => 1i32,
-        .None => 0i32,
+    let enable = match dialog_validate_size(dialog) {
+        DialogSizeValidation.Valid { w, h } => {
+            let _ = w
+            let _ = h
+            1i32
+        },
+        DialogSizeValidation.Invalid => 0i32,
     }
     let _ = Dialogs.enable_window(Dialogs.get_dlg_item(dialog, DIALOG_IDOK), enable)
 }
 
-priv fn dialog_apply_percent(dialog: u64, mut ctx: DialogSizeContext, percent: u64) needs { Dialogs } {
+priv fn dialog_apply_percent(dialog: u64, mut ctx: DialogSizeContext, source: DialogEditSource,
+        percent: u64) needs { Dialogs } {
     let width = dialog_scale_percent(ctx.original_w, percent)
     let height = dialog_scale_percent(ctx.original_h, percent)
-    ctx.updating = true
+    dialog_sync_begin(mut ctx, source)
     dialog_set_dlg_text(dialog, DIALOG_WIDTH_ID, dialog_dimension_text(width))
     dialog_set_dlg_text(dialog, DIALOG_HEIGHT_ID, dialog_dimension_text(height))
-    ctx.updating = false
+    dialog_sync_end(mut ctx)
 }
 
 priv fn dialog_on_width_changed(dialog: u64, mut ctx: DialogSizeContext) needs { Dialogs } {
@@ -964,13 +1067,12 @@ priv fn dialog_on_width_changed(dialog: u64, mut ctx: DialogSizeContext) needs {
             let height = if raw_height == 0u64 { 1u64 } else { raw_height }
             let raw_percent = (width * 100u64 + ctx.original_w.to_u64() / 2u64) / ctx.original_w.to_u64()
             let percent = if raw_percent > DIALOG_PERCENT_CAP { DIALOG_PERCENT_CAP } else { raw_percent }
-            ctx.updating = true
+            dialog_sync_begin(mut ctx, DialogEditSource.Width)
             dialog_set_dlg_text(dialog, DIALOG_HEIGHT_ID, dialog_dimension_text(height))
             dialog_set_dlg_text(dialog, DIALOG_PERCENT_ID, "$percent")
-            ctx.updating = false
+            dialog_sync_end(mut ctx)
         }
     }
-    dialog_update_ok(dialog)
 }
 
 priv fn dialog_on_height_changed(dialog: u64, mut ctx: DialogSizeContext) needs { Dialogs } {
@@ -982,28 +1084,37 @@ priv fn dialog_on_height_changed(dialog: u64, mut ctx: DialogSizeContext) needs 
             let width = if raw_width == 0u64 { 1u64 } else { raw_width }
             let raw_percent = (height * 100u64 + ctx.original_h.to_u64() / 2u64) / ctx.original_h.to_u64()
             let percent = if raw_percent > DIALOG_PERCENT_CAP { DIALOG_PERCENT_CAP } else { raw_percent }
-            ctx.updating = true
+            dialog_sync_begin(mut ctx, DialogEditSource.Height)
             dialog_set_dlg_text(dialog, DIALOG_WIDTH_ID, dialog_dimension_text(width))
             dialog_set_dlg_text(dialog, DIALOG_PERCENT_ID, "$percent")
-            ctx.updating = false
+            dialog_sync_end(mut ctx)
         }
     }
-    dialog_update_ok(dialog)
 }
 
 priv fn dialog_on_percent_changed(dialog: u64, mut ctx: DialogSizeContext) needs { Dialogs } {
     let parsed = dialog_parse_number(dialog_read_text(dialog, DIALOG_PERCENT_ID))
     if parsed is .Some(percent) {
-        dialog_apply_percent(dialog, mut ctx, percent)
+        dialog_apply_percent(dialog, mut ctx, DialogEditSource.Percent, percent)
+    }
+}
+
+priv fn dialog_size_edited(dialog: u64, mut ctx: DialogSizeContext, source: DialogEditSource) needs { Dialogs } {
+    match source {
+        DialogEditSource.Initial => {},
+        DialogEditSource.Width => dialog_on_width_changed(dialog, mut ctx),
+        DialogEditSource.Height => dialog_on_height_changed(dialog, mut ctx),
+        DialogEditSource.Percent => dialog_on_percent_changed(dialog, mut ctx),
+        DialogEditSource.Preset => {},
     }
     dialog_update_ok(dialog)
 }
 
 priv fn dialog_press_percent(dialog: u64, mut ctx: DialogSizeContext, percent: u64) needs { Dialogs } {
-    ctx.updating = true
+    dialog_sync_begin(mut ctx, DialogEditSource.Preset)
     dialog_set_dlg_text(dialog, DIALOG_PERCENT_ID, "$percent")
-    ctx.updating = false
-    dialog_apply_percent(dialog, mut ctx, percent)
+    dialog_sync_end(mut ctx)
+    dialog_apply_percent(dialog, mut ctx, DialogEditSource.Preset, percent)
     dialog_update_ok(dialog)
 }
 
@@ -1015,11 +1126,11 @@ priv fn dialog_size_proc_state(hwnd: u64, message: u32, wp: u64, lp: i64,
         let _ = Dialogs.send_dlg_item_message_w(hwnd, DIALOG_WIDTH_ID, DIALOG_EM_SETLIMITTEXT, DIALOG_EDIT_LIMIT, 0i64)
         let _ = Dialogs.send_dlg_item_message_w(hwnd, DIALOG_HEIGHT_ID, DIALOG_EM_SETLIMITTEXT, DIALOG_EDIT_LIMIT, 0i64)
         let _ = Dialogs.send_dlg_item_message_w(hwnd, DIALOG_PERCENT_ID, DIALOG_EM_SETLIMITTEXT, DIALOG_EDIT_LIMIT, 0i64)
-        ctx.updating = true
+        dialog_sync_begin(mut ctx, DialogEditSource.Initial)
         dialog_set_dlg_text(hwnd, DIALOG_WIDTH_ID, "${ctx.original_w}")
         dialog_set_dlg_text(hwnd, DIALOG_HEIGHT_ID, "${ctx.original_h}")
         dialog_set_dlg_text(hwnd, DIALOG_PERCENT_ID, "100")
-        ctx.updating = false
+        dialog_sync_end(mut ctx)
         let _ = Dialogs.check_dlg_button(hwnd, DIALOG_KEEP_ID, 1u32)
         let outer = dialog_apply_size_layout(hwnd, ctx.dpi, ctx.font)
         dialog_center_window(hwnd, ctx.owner, outer)
@@ -1055,31 +1166,31 @@ priv fn dialog_size_proc_state(hwnd: u64, message: u32, wp: u64, lp: i64,
         let id = (wp & 0xffffu64).to_u32()
         let code = ((wp >> 16u64) & 0xffffu64).to_u32()
         if code == DIALOG_EN_CHANGE {
-            if !ctx.updating {
-                if id == DIALOG_WIDTH_ID.to_u32() {
-                    dialog_on_width_changed(hwnd, mut ctx)
-                } else if id == DIALOG_HEIGHT_ID.to_u32() {
-                    dialog_on_height_changed(hwnd, mut ctx)
-                } else if id == DIALOG_PERCENT_ID.to_u32() {
-                    dialog_on_percent_changed(hwnd, mut ctx)
+            if dialog_accepts_user_edits(ctx) {
+                let source = dialog_edit_source_for_control(id)
+                if source is .Some(field) {
+                    dialog_size_edited(hwnd, mut ctx, field)
                 }
             }
             return 1i64
         }
         if code == DIALOG_BN_CLICKED {
             if id == DIALOG_IDOK.to_u32() {
-                let size = dialog_read_size(hwnd)
-                if size is .Some(value) {
-                    if value.w != ctx.original_w || value.h != ctx.original_h {
-                        ctx.accepted = true
-                        ctx.result_w = value.w
-                        ctx.result_h = value.h
-                    }
-                    let _ = Dialogs.end_dialog(hwnd, 1i64)
+                match dialog_validate_size(hwnd) {
+                    DialogSizeValidation.Valid { w, h } => {
+                        if w != ctx.original_w || h != ctx.original_h {
+                            ctx.result = DialogSizeResult.Accepted { w, h }
+                        } else {
+                            ctx.result = DialogSizeResult.Unchanged
+                        }
+                        let _ = Dialogs.end_dialog(hwnd, 1i64)
+                    },
+                    DialogSizeValidation.Invalid => {},
                 }
                 return 1i64
             }
             if id == DIALOG_IDCANCEL.to_u32() {
+                ctx.result = DialogSizeResult.Cancelled
                 let _ = Dialogs.end_dialog(hwnd, 2i64)
                 return 1i64
             }
@@ -1090,6 +1201,7 @@ priv fn dialog_size_proc_state(hwnd: u64, message: u32, wp: u64, lp: i64,
         return 0i64
     }
     if message == DIALOG_WM_CLOSE {
+        ctx.result = DialogSizeResult.Cancelled
         let _ = Dialogs.end_dialog(hwnd, 2i64)
         return 1i64
     }
@@ -1150,12 +1262,15 @@ pub fn ask_size(owner: u64, size: wire.Size) -> wire.Size needs { Dialogs, std.U
     let instance = Dialogs.get_module_handle_w(0u64)
     let proc = std.ffi.CFn.raw(Dialogs.size_proc_sym())
     let _ = Dialogs.dialog_box_indirect_param_w(instance, template.view_of(), owner, proc, handle.to_i64())
-    let outcome = std.hot.try_with_box<DialogSizeContext, (bool, u32, u32)>(handle) { c =>
-        (c.accepted, c.result_w, c.result_h)
+    let outcome = std.hot.try_with_box<DialogSizeContext, DialogSizeResult>(handle) { c =>
+        c.result
     }
     let _ = std.hot.box_drop<DialogSizeContext>(handle)
     match outcome {
-        .Some(value) => if value.0 { wire.Size { w: value.1, h: value.2 } } else { wire.Size {} },
+        .Some(result) => match result {
+            DialogSizeResult.Accepted { w, h } => wire.Size { w, h },
+            _ => wire.Size {},
+        },
         .None => wire.Size {},
     }
 }
@@ -1173,11 +1288,48 @@ priv fn dialog_release_object(obj: u64) needs { Dialogs, std.Unsafe } {
     let _ = Dialogs.dialog_com_release(fp, obj)
 }
 
+priv fn dialog_events_attach(dialog: u64, events: u64, lifetime: DialogEventLifetime) -> DialogEventLifetime
+        needs { Dialogs, std.Unsafe } {
+    if events == 0u64 { return DialogEventLifetime.NotCreated }
+    match lifetime {
+        DialogEventLifetime.Created => {
+            let cookie = 0u32
+            if Dialogs.dialog_advise(dialog_com_slot(dialog, 7u64), dialog, events, mut cookie) >= 0i32 {
+                DialogEventLifetime.Advised { cookie }
+            } else {
+                DialogEventLifetime.Created
+            }
+        },
+        DialogEventLifetime.NotCreated => DialogEventLifetime.NotCreated,
+        DialogEventLifetime.Advised { cookie } => DialogEventLifetime.Advised { cookie },
+    }
+}
+
+priv fn dialog_events_detach(dialog: u64, events: u64, lifetime: DialogEventLifetime) -> DialogEventLifetime
+        needs { Dialogs, std.Unsafe } {
+    match lifetime {
+        DialogEventLifetime.Advised { cookie } => {
+            if dialog != 0u64 && events != 0u64 {
+                let _ = Dialogs.dialog_unadvise(dialog_com_slot(dialog, 8u64), dialog, cookie)
+            }
+            DialogEventLifetime.Created
+        },
+        DialogEventLifetime.Created => DialogEventLifetime.Created,
+        DialogEventLifetime.NotCreated => DialogEventLifetime.NotCreated,
+    }
+}
+
 priv fn dialog_save_cleanup(res: DialogSaveRes) needs { Dialogs, std.Unsafe } {
+    let lifetime = dialog_events_detach(res.dialog, res.events, res.event_lifetime)
     dialog_release_object(res.item)
     dialog_release_object(res.customize)
     dialog_release_object(res.dialog)
-    if res.events != 0u64 { Dialogs.co_task_mem_free(res.events) }
+    match lifetime {
+        DialogEventLifetime.Created => {
+            if res.events != 0u64 { Dialogs.co_task_mem_free(res.events) }
+        },
+        _ => {},
+    }
     if res.filters != 0u64 { Dialogs.co_task_mem_free(res.filters) }
     let i = 0u64
     while i < 10u64 {
@@ -1207,17 +1359,16 @@ priv fn dialog_pictures_path() -> str needs { Dialogs, std.Unsafe } {
     path
 }
 
-priv fn dialog_set_quality_visible(customize: u64, visible: bool) needs { Dialogs, std.Unsafe } {
+priv fn dialog_set_quality_visible(customize: u64, format: SaveFormat) needs { Dialogs, std.Unsafe } {
     if customize == 0u64 { return }
-    let state = if visible { DIALOG_CDCS_ENABLEDVISIBLE } else { DIALOG_CDCS_INACTIVE }
+    let state = if format == SaveFormat.Jpeg { DIALOG_CDCS_ENABLEDVISIBLE } else { DIALOG_CDCS_INACTIVE }
     let fp = dialog_com_slot(customize, 14u64)
     let _ = Dialogs.dialog_customize_set_control_state(fp, customize, DIALOG_QUALITY_ID, state)
     let _ = Dialogs.dialog_customize_set_control_state(fp, customize, DIALOG_QUALITY_LABEL_ID, state)
 }
 
-priv fn dialog_quality_from_wide(ptr: u64, fallback: u32) -> u32 needs { std.Unsafe } {
-    let fb = dialog_clamp_quality(fallback.to_u64())
-    if ptr == 0u64 { return fb }
+priv fn dialog_quality_from_wide(ptr: u64, fallback: DialogQuality) -> DialogQuality needs { std.Unsafe } {
+    if ptr == 0u64 { return fallback }
     let src = std.ffi.Ptr<u16>.from_raw(ptr)
     let limit = 4096u64
     let at = 0u64
@@ -1244,9 +1395,9 @@ priv fn dialog_quality_from_wide(ptr: u64, fallback: u32) -> u32 needs { std.Uns
         at += 1u64
         c = if at < limit { src.read_at(at) } else { 0u16 }
     }
-    if !digits || at >= limit || c != 0u16 { return fb }
-    if negative && value != 0u64 { return 1u32 }
-    dialog_clamp_quality(value)
+    if !digits || at >= limit || c != 0u16 { return fallback }
+    if negative && value != 0u64 { return dialog_quality(1u64) }
+    dialog_quality(value)
 }
 
 priv fn dialog_ev_add_ref_inner(this: u64) -> u32 needs { std.Unsafe } {
@@ -1282,15 +1433,15 @@ priv fn dialog_ev_qi_inner(this: u64, riid: u64, out: u64) -> i32 needs { std.Un
 priv fn dialog_ev_on_file_ok_inner(this: u64, dialog: u64) -> i32 needs { Dialogs, std.Unsafe } {
     let _ = dialog
     let customize = dialog_read_u64(this, DIALOG_EV_CUSTOMIZE)
-    let visible = dialog_read_u32(this, DIALOG_EV_QUALITY_VISIBLE)
-    if customize != 0u64 && visible != 0u32 {
+    let format = dialog_format_from_code(dialog_read_u32(this, DIALOG_EV_SELECTED_FORMAT))
+    if customize != 0u64 && format == SaveFormat.Jpeg {
         let text = 0u64
         let hr = Dialogs.dialog_customize_get_edit_box_text(dialog_com_slot(customize, 15u64),
             customize, DIALOG_QUALITY_ID, mut text)
         if hr >= 0i32 && text != 0u64 {
-            let fallback = dialog_read_u32(this, DIALOG_EV_FALLBACK)
+            let fallback = DialogQuality { value: dialog_read_u32(this, DIALOG_EV_FALLBACK_QUALITY) }
             let chosen = dialog_quality_from_wide(text, fallback)
-            dialog_write_u32(this, DIALOG_EV_CHOSEN, chosen)
+            dialog_write_u32(this, DIALOG_EV_CHOSEN_QUALITY, chosen.value)
         }
         if text != 0u64 { Dialogs.co_task_mem_free(text) }
     }
@@ -1302,12 +1453,12 @@ priv fn dialog_ev_on_type_change_inner(this: u64, dialog: u64) -> i32 needs { Di
     let index = 0u32
     let fp = dialog_com_slot(dialog, 6u64)
     if Dialogs.dialog_get_file_type_index(fp, dialog, mut index) >= 0i32 {
-        let ext = wire.wide(dialog_extension_for_type_index(index))
+        let format = dialog_format_for_type_index(index)
+        let ext = wire.wide(dialog_extension_for_format(format))
         let _ = Dialogs.dialog_set_default_extension(dialog_com_slot(dialog, 22u64), dialog, ext.view_of())
-        let visible = dialog_format_for_type_index(index) == 1u32
-        dialog_write_u32(this, DIALOG_EV_QUALITY_VISIBLE, if visible { 1u32 } else { 0u32 })
+        dialog_write_u32(this, DIALOG_EV_SELECTED_FORMAT, dialog_save_format_code(format))
         let customize = dialog_read_u64(this, DIALOG_EV_CUSTOMIZE)
-        dialog_set_quality_visible(customize, visible)
+        dialog_set_quality_visible(customize, format)
     }
     0i32
 }
@@ -1389,7 +1540,7 @@ priv fn dialog_ev_on_overwrite(this: u64, dialog: u64, item: u64, response: u64)
     0i32
 }
 
-priv fn dialog_events_create(customize: u64, fallback: u32, visible: bool) -> u64
+priv fn dialog_events_create(customize: u64, fallback: DialogQuality, format: SaveFormat) -> u64
         needs { Dialogs, std.Unsafe } {
     let base = Dialogs.co_task_mem_alloc(DIALOG_EV_OBJECT_SIZE + DIALOG_EV_VTABLE_SIZE)
     if base == 0u64 { return 0u64 }
@@ -1398,9 +1549,9 @@ priv fn dialog_events_create(customize: u64, fallback: u32, visible: bool) -> u6
     dialog_write_u64(base, 0u64, table)
     dialog_write_u32(base, DIALOG_EV_REFS, 1u32)
     dialog_write_u64(base, DIALOG_EV_CUSTOMIZE, customize)
-    dialog_write_u32(base, DIALOG_EV_FALLBACK, fallback)
-    dialog_write_u32(base, DIALOG_EV_QUALITY_VISIBLE, if visible { 1u32 } else { 0u32 })
-    dialog_write_u32(base, DIALOG_EV_CHOSEN, fallback)
+    dialog_write_u32(base, DIALOG_EV_FALLBACK_QUALITY, fallback.value)
+    dialog_write_u32(base, DIALOG_EV_SELECTED_FORMAT, dialog_save_format_code(format))
+    dialog_write_u32(base, DIALOG_EV_CHOSEN_QUALITY, fallback.value)
     dialog_write_u64(table, 0u64, std.ffi.CFn.raw(Dialogs.ev_qi_sym()))
     dialog_write_u64(table, 8u64, std.ffi.CFn.raw(Dialogs.ev_addref_sym()))
     dialog_write_u64(table, 16u64, std.ffi.CFn.raw(Dialogs.ev_release_sym()))
@@ -1441,9 +1592,9 @@ priv fn dialog_ask_save_com(owner: u64, path: str, quality: u32) -> SaveChoice
     res.filters = specs
     let i = 0u64
     while i < 5u64 {
-        let format_index = (i + 1u64).to_u32()
-        let name_ptr = dialog_alloc_wide(dialog_save_type_name(format_index))
-        let pattern_ptr = dialog_alloc_wide(dialog_save_type_pattern(format_index))
+        let format = dialog_format_for_type_index((i + 1u64).to_u32())
+        let name_ptr = dialog_alloc_wide(dialog_save_type_name(format))
+        let pattern_ptr = dialog_alloc_wide(dialog_save_type_pattern(format))
         res.strings[i * 2u64] = name_ptr
         res.strings[i * 2u64 + 1u64] = pattern_ptr
         if name_ptr == 0u64 || pattern_ptr == 0u64 { return SaveChoice {} }
@@ -1455,14 +1606,17 @@ priv fn dialog_ask_save_com(owner: u64, path: str, quality: u32) -> SaveChoice
         return SaveChoice {}
     }
 
-    let start_format = 2u32
-    if path.len() > 0u64 {
-        let known = save_format(path)
-        if known != 0u32 { start_format = known }
+    let start_format = if path.len() > 0u64 {
+        match dialog_save_format(path) {
+            .Some(format) => format,
+            .None => SaveFormat.Png,
+        }
+    } else {
+        SaveFormat.Png
     }
     let start_type = dialog_type_index_for_format(start_format)
     let _ = Dialogs.dialog_set_file_type_index(dialog_com_slot(dialog, 5u64), dialog, start_type)
-    let start_ext = wire.wide(dialog_extension_for_type_index(start_type))
+    let start_ext = wire.wide(dialog_extension_for_format(start_format))
     let _ = Dialogs.dialog_set_default_extension(dialog_com_slot(dialog, 22u64), dialog, start_ext.view_of())
 
     if path.len() == 0u64 {
@@ -1476,8 +1630,7 @@ priv fn dialog_ask_save_com(owner: u64, path: str, quality: u32) -> SaveChoice
         }
     }
 
-    let initial_quality = dialog_clamp_quality(quality.to_u64())
-    let start_visible = start_format == 1u32
+    let initial_quality = dialog_quality(quality.to_u64())
     let customize = 0u64
     let iid_customize = dialog_iid_file_dialog_customize()
     if Dialogs.dialog_query_interface(dialog_com_slot(dialog, 0u64), dialog,
@@ -1490,25 +1643,19 @@ priv fn dialog_ask_save_com(owner: u64, path: str, quality: u32) -> SaveChoice
         DIALOG_QUALITY_LABEL_ID, quality_label.view_of())
     let _ = Dialogs.dialog_customize_add_edit_box(dialog_com_slot(customize, 9u64), customize,
         DIALOG_QUALITY_ID, quality_label.view_of())
-    let quality_text = wire.wide("$initial_quality")
+    let quality_text = wire.wide("${initial_quality.value}")
     let _ = Dialogs.dialog_customize_set_edit_box_text(dialog_com_slot(customize, 16u64), customize,
         DIALOG_QUALITY_ID, quality_text.view_of())
-    dialog_set_quality_visible(customize, start_visible)
+    dialog_set_quality_visible(customize, start_format)
 
-    let events = dialog_events_create(customize, initial_quality, start_visible)
+    let events = dialog_events_create(customize, initial_quality, start_format)
     res.events = events
-    let cookie = 0u32
-    let advised = false
-    if events != 0u64 {
-        let hr = Dialogs.dialog_advise(dialog_com_slot(dialog, 7u64), dialog, events, mut cookie)
-        advised = hr >= 0i32
-    }
+    res.event_lifetime = if events != 0u64 { DialogEventLifetime.Created } else { DialogEventLifetime.NotCreated }
+    res.event_lifetime = dialog_events_attach(dialog, res.events, res.event_lifetime)
     let shown = Dialogs.dialog_show(dialog_com_slot(dialog, 3u64), dialog, owner)
-    if advised {
-        let _ = Dialogs.dialog_unadvise(dialog_com_slot(dialog, 8u64), dialog, cookie)
-    }
+    res.event_lifetime = dialog_events_detach(dialog, res.events, res.event_lifetime)
     let chosen_quality = if events != 0u64 {
-        dialog_read_u32(events, DIALOG_EV_CHOSEN)
+        DialogQuality { value: dialog_read_u32(events, DIALOG_EV_CHOSEN_QUALITY) }
     } else {
         initial_quality
     }
@@ -1533,12 +1680,16 @@ priv fn dialog_ask_save_com(owner: u64, path: str, quality: u32) -> SaveChoice
         selected_type = start_type
     }
 
-    let by_extension = save_format(result_path)
-    if by_extension != 0u32 {
-        return SaveChoice { path: result_path, format: by_extension, quality: chosen_quality }
+    let by_extension = dialog_save_format(result_path)
+    if by_extension is .Some(by_format) {
+        return SaveChoice {
+            path: result_path,
+            format: dialog_save_format_code(by_format),
+            quality: chosen_quality.value,
+        }
     }
     let format = dialog_format_for_type_index(selected_type)
-    let extension = dialog_extension_for_type_index(selected_type)
+    let extension = dialog_extension_for_format(format)
     let final_path = if result_path.len() > 0u64 && result_path.byte(result_path.len() - 1u64) == 46u8 {
         std.text.join([result_path, extension], "")
     } else {
@@ -1553,7 +1704,7 @@ priv fn dialog_ask_save_com(owner: u64, path: str, quality: u32) -> SaveChoice
             DIALOG_MB_YESNO | DIALOG_MB_ICONWARNING | DIALOG_MB_DEFBUTTON2)
         if answer != DIALOG_IDYES { return SaveChoice {} }
     }
-    SaveChoice { path: final_path, format, quality: chosen_quality }
+    SaveChoice { path: final_path, format: dialog_save_format_code(format), quality: chosen_quality.value }
 }
 
 pub fn ask_save(owner: u64, path: str, quality: u32) -> SaveChoice needs { Dialogs, std.Unsafe } {
@@ -1565,6 +1716,14 @@ pub fn ask_save(owner: u64, path: str, quality: u32) -> SaveChoice needs { Dialo
 }
 
 // ---- Unsaved-changes prompt -----------------------------------------------------------------
+
+priv fn dialog_prompt_code(choice: LeaveChoice) -> i64 {
+    match choice {
+        LeaveChoice.Save => DIALOG_PROMPT_RESULT_SAVE,
+        LeaveChoice.Discard => DIALOG_PROMPT_RESULT_DISCARD,
+        LeaveChoice.Cancel => DIALOG_PROMPT_RESULT_CANCEL,
+    }
+}
 
 priv fn dialog_apply_prompt_layout(hwnd: u64, dpi: u32, font: u64) -> wire.Size needs { Dialogs } {
     if font != 0u64 {
@@ -1644,22 +1803,22 @@ priv fn dialog_prompt_state(hwnd: u64, message: u32, wp: u64, lp: i64) -> i64
         let code = ((wp >> 16u64) & 0xffffu64).to_u32()
         if code == DIALOG_BN_CLICKED {
             if id == DIALOG_PROMPT_SAVE_ID.to_u32() {
-                let _ = Dialogs.end_dialog(hwnd, 1i64)
+                let _ = Dialogs.end_dialog(hwnd, dialog_prompt_code(LeaveChoice.Save))
                 return 1i64
             }
             if id == DIALOG_PROMPT_DISCARD_ID.to_u32() {
-                let _ = Dialogs.end_dialog(hwnd, 2i64)
+                let _ = Dialogs.end_dialog(hwnd, dialog_prompt_code(LeaveChoice.Discard))
                 return 1i64
             }
             if id == DIALOG_IDCANCEL.to_u32() {
-                let _ = Dialogs.end_dialog(hwnd, 0i64)
+                let _ = Dialogs.end_dialog(hwnd, dialog_prompt_code(LeaveChoice.Cancel))
                 return 1i64
             }
         }
         return 0i64
     }
     if message == DIALOG_WM_CLOSE {
-        let _ = Dialogs.end_dialog(hwnd, 0i64)
+        let _ = Dialogs.end_dialog(hwnd, dialog_prompt_code(LeaveChoice.Cancel))
         return 1i64
     }
     if message == DIALOG_WM_NCDESTROY {
@@ -1680,20 +1839,33 @@ priv fn dialog_prompt_proc(hwnd: u64, message: u32, wp: u64, lp: i64) -> i64 {
     }
 }
 
-pub fn ask_unsaved(owner: u64, name: str) -> u32 needs { Dialogs, std.Unsafe } {
+priv fn dialog_prompt_result(result: i64) -> DialogPromptResult {
+    if result == DIALOG_PROMPT_RESULT_SAVE { return DialogPromptResult.Save }
+    if result == DIALOG_PROMPT_RESULT_DISCARD { return DialogPromptResult.Discard }
+    if result == DIALOG_BOX_FAILED { return DialogPromptResult.Failed }
+    DialogPromptResult.Cancel
+}
+
+priv fn dialog_prompt_fallback(owner: u64, question: str) -> LeaveChoice needs { Dialogs } {
+    let ask = wire.wide(question)
+    let title = wire.wide("Coverslip")
+    let fallback = Dialogs.message_box_w(owner, ask.view_of(), title.view_of(),
+        DIALOG_MB_YESNOCANCEL | DIALOG_MB_ICONWARNING | DIALOG_MB_DEFBUTTON1)
+    if fallback == DIALOG_IDYES { return LeaveChoice.Save }
+    if fallback == DIALOG_IDNO { return LeaveChoice.Discard }
+    LeaveChoice.Cancel
+}
+
+pub fn ask_unsaved(owner: u64, name: str) -> LeaveChoice needs { Dialogs, std.Unsafe } {
     let question = std.text.join(["Save changes to ", name.clone(), "?"], "")
     let template = dialog_build_prompt_template(question, dialog_template_message_font())
     let instance = Dialogs.get_module_handle_w(0u64)
     let proc = std.ffi.CFn.raw(Dialogs.prompt_proc_sym())
     let result = Dialogs.dialog_box_indirect_param_w(instance, template.view_of(), owner, proc, 0i64)
-    if result == 1i64 { return 1u32 }
-    if result == 2i64 { return 2u32 }
-    if result != -1i64 { return 0u32 }
-    let ask = wire.wide(question)
-    let title = wire.wide("Coverslip")
-    let fallback = Dialogs.message_box_w(owner, ask.view_of(), title.view_of(),
-        DIALOG_MB_YESNOCANCEL | DIALOG_MB_ICONWARNING | DIALOG_MB_DEFBUTTON1)
-    if fallback == DIALOG_IDYES { return 1u32 }
-    if fallback == DIALOG_IDNO { return 2u32 }
-    0u32
+    match dialog_prompt_result(result) {
+        DialogPromptResult.Save => LeaveChoice.Save,
+        DialogPromptResult.Discard => LeaveChoice.Discard,
+        DialogPromptResult.Cancel => LeaveChoice.Cancel,
+        DialogPromptResult.Failed => dialog_prompt_fallback(owner, question),
+    }
 }

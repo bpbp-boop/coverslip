@@ -7,7 +7,6 @@ const VIEW_BACKGROUND: u32 = 0x1c1c1c
 const VIEW_TEXT: u32 = 0xb0b0b0
 const VIEW_MAX_ZOOM: f64 = 32.0
 const VIEW_PIXELATED_ZOOM: f64 = 2.0
-const VIEW_STATUS_OK: u32 = 0
 
 const VIEW_COLORONCOLOR: i32 = 3
 const VIEW_DIB_RGB_COLORS: u32 = 0
@@ -129,22 +128,39 @@ pub struct Layer {
 }
 
 @derive(Copy)
+enum Zoom {
+    Fit,
+    Actual,
+    Scaled { factor: f64 },
+    Pixelated { factor: f64 },
+}
+
+@derive(Copy, Eq)
+struct PixelRequest {
+    part: wire.Region
+    size: wire.Size
+}
+
+// Each layer has one coalescing loader slot. The installed pixels, not the
+// previous request, tell us whether the requested view is already available.
+@derive(Copy)
+struct LayerRequests {
+    overview: Option<wire.Size> = .None
+    detail: Option<PixelRequest> = .None
+}
+
+@derive(Copy)
 pub struct ViewState {
     pub hwnd: u64 = 0
     pub width: u32 = 0
     pub height: u32 = 0
-    pub selection: wire.Region = wire.Region {}
-    pub fit: bool = true
-    pub zoom: f64 = 1.0
+    pub selection: Option<wire.Region> = .None
+    pub zoom: Zoom = .Fit
     pub pan_x: f64 = 0.0
     pub pan_y: f64 = 0.0
     pub overview: Layer = Layer {}
     pub detail: Layer = Layer {}
-    pub status: u32 = 0
-    // Last detail/overview request: the region and the output size asked of the loader.
-    pub asked_region: wire.Region = wire.Region {}
-    pub asked_w: u32 = 0
-    pub asked_h: u32 = 0
+    pub pending: LayerRequests = LayerRequests {}
 }
 
 priv struct ViewSpan {
@@ -171,7 +187,12 @@ priv fn view_fit_zoom_size(v: ViewState, c: wire.Size) -> f64 {
 
 // The zoom currently shown: fit zoom while fitted, otherwise the stored zoom.
 priv fn view_current_zoom(v: ViewState, c: wire.Size) -> f64 {
-    if v.fit { view_fit_zoom_size(v, c) } else { v.zoom }
+    match v.zoom {
+        .Fit => view_fit_zoom_size(v, c),
+        .Actual => 1.0,
+        .Scaled(z) => z,
+        .Pixelated(z) => z,
+    }
 }
 
 priv fn view_origin_x(v: ViewState, c: wire.Size, z: f64) -> i32 {
@@ -211,28 +232,28 @@ priv fn view_release_layer(mut layer: Layer) needs { Client, std.Unsafe } {
 pub fn view_clear(mut v: ViewState) needs { View, Client, std.Unsafe } {
     view_release_layer(mut v.overview)
     view_release_layer(mut v.detail)
-    v.selection = wire.Region {}
-    v.fit = true
+    v.selection = .None
+    v.zoom = .Fit
     v.pan_x = 0.0
     v.pan_y = 0.0
-    v.asked_region = wire.Region {}
-    v.asked_w = 0
-    v.asked_h = 0
+    v.pending = LayerRequests {}
+    v.width = 0
+    v.height = 0
     let _ = View.invalidate_rect(v.hwnd, 0u64, 0i32)
     ()
 }
 
-pub fn view_paint(v: ViewState, path: str) needs { View } {
+pub fn view_paint(v: ViewState, phase: DocumentPhase) needs { View } {
     let ps = ViewPaintStruct {}
     let dc = View.begin_paint(v.hwnd, mut ps)
     if v.overview.pixels.data != 0 {
         // Front to back, each clipping what follows: every pixel is painted once, so nothing flickers.
         view_draw_selection(v, dc)
-        if !v.fit { view_draw_layer(v, dc, v.detail) }
+        if !(v.zoom is .Fit) { view_draw_layer(v, dc, v.detail) }
         view_draw_layer(v, dc, v.overview)
         view_fill_background(v.hwnd, dc)
     } else {
-        view_paint_message(v, dc, path)
+        view_paint_message(v, dc, phase)
     }
     let _ = View.end_paint(v.hwnd, ps)
     ()
@@ -275,12 +296,11 @@ priv fn view_draw_layer(v: ViewState, dc: u64, layer: Layer) needs { View } {
 
 // A white outline inside a black one shows up on any picture.
 priv fn view_draw_selection(v: ViewState, dc: u64) needs { View } {
-    if v.selection.w == 0 { return }
+    let .Some(s) = v.selection else { return }
     let c = view_client(v.hwnd)
     let z = view_current_zoom(v, c)
     let ox = view_origin_x(v, c, z)
     let oy = view_origin_y(v, c, z)
-    let s = v.selection
     let r = ViewRect {
         left: ox + std.f64.round(s.x.to_f64() * z).to_i32(),
         top: oy + std.f64.round(s.y.to_f64() * z).to_i32(),
@@ -317,9 +337,13 @@ priv fn view_describe(status: u32) -> str {
     }
 }
 
-priv fn view_paint_message(v: ViewState, dc: u64, path: str) needs { View } {
+priv fn view_paint_message(v: ViewState, dc: u64, phase: DocumentPhase) needs { View } {
     view_fill_background(v.hwnd, dc)
-    if path.len > 0 && v.status == VIEW_STATUS_OK { return }  // still loading
+    let text = match phase {
+        .Empty => "Drop an image here, or press Ctrl+O",
+        .Failed(status) => view_describe(status),
+        _ => return,
+    }
     let c = ViewRect {}
     View.get_client_rect(v.hwnd, mut c)
     let metrics = ViewNonClientMetrics { cb_size: std.mem.size_of<ViewNonClientMetrics>().to_u32() }
@@ -330,7 +354,6 @@ priv fn view_paint_message(v: ViewState, dc: u64, path: str) needs { View } {
     let old = View.select_object(dc, font)
     View.set_bk_mode(dc, VIEW_TRANSPARENT)
     View.set_text_color(dc, VIEW_TEXT)
-    let text = if path.len == 0 { "Drop an image here, or press Ctrl+O" } else { view_describe(v.status) }
     let wide = wire.wide(text)
     let _ = View.draw_text_w(dc, wide.view_of(), -1i32, c,
                              VIEW_DT_CENTER | VIEW_DT_VCENTER | VIEW_DT_SINGLELINE)
@@ -353,10 +376,10 @@ pub fn view_select(mut v: ViewState, a: i32, b: i32, x: i32, y: i32) needs { Vie
     let x2 = view_pixel(std.num.max(a, x), ox, v.width, z)
     let y1 = view_pixel(std.num.min(b, y), oy, v.height, z)
     let y2 = view_pixel(std.num.max(b, y), oy, v.height, z)
-    let reg = if x1 < x2 && y1 < y2 {
-        wire.Region { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+    let reg: Option<wire.Region> = if x1 < x2 && y1 < y2 {
+        .Some(wire.Region { x: x1, y: y1, w: x2 - x1, h: y2 - y1 })
     } else {
-        wire.Region {}
+        .None
     }
     if reg == v.selection { return }
     v.selection = reg
@@ -364,22 +387,25 @@ pub fn view_select(mut v: ViewState, a: i32, b: i32, x: i32, y: i32) needs { Vie
     ()
 }
 
-pub fn view_zoom(mut v: ViewState, mut l: Loader, factor: f64, x: i32, y: i32)
+@derive(Copy)
+enum ZoomAction { Fit, Actual, Scale { factor: f64 } }
+
+pub fn view_zoom(mut v: ViewState, mut l: Loader, action: ZoomAction, x: i32, y: i32)
         needs { View, LoaderApi, Client, std.Unsafe } {
     if v.width == 0 { return }
     let c = view_client(v.hwnd)
     let before = view_current_zoom(v, c)
     let smallest = view_fit_zoom_size(v, c)
-    let target = if factor == 0.0 { 0.0 } else if factor < 0.0 { 1.0 } else { before * factor }
+    let target = match action { .Fit => smallest, .Actual => 1.0, .Scale(factor) => before * factor }
     let z = std.num.clamp(target, smallest, VIEW_MAX_ZOOM)
-    v.fit = z <= smallest
+    v.zoom = if z <= smallest { .Fit } else if z == 1.0 { .Actual }
+             else if z >= VIEW_PIXELATED_ZOOM { .Pixelated(z) } else { .Scaled(z) }
     let cx = x.to_f64() - c.w.to_f64() / 2.0
     let cy = y.to_f64() - c.h.to_f64() / 2.0
     if before > 0.0 {
         v.pan_x = cx - (cx - v.pan_x) * z / before
         v.pan_y = cy - (cy - v.pan_y) * z / before
     }
-    v.zoom = z
     view_changed(mut v, mut l)
 }
 
@@ -388,30 +414,28 @@ pub fn view_changed(mut v: ViewState, mut l: Loader) needs { View, LoaderApi, Cl
     View.invalidate_rect(v.hwnd, 0u64, 0i32)
     let c = view_client(v.hwnd)
     if v.width == 0 || c.w == 0 || c.h == 0 { return }
-    if !v.fit && v.zoom < view_fit_zoom_size(v, c) { v.fit = true }
+    if !(v.zoom is .Fit) && view_current_zoom(v, c) < view_fit_zoom_size(v, c) { v.zoom = .Fit }
     let z = view_current_zoom(v, c)
     let limit_x = std.num.max(0.0, (v.width.to_f64() * z - c.w.to_f64()) / 2.0)
     let limit_y = std.num.max(0.0, (v.height.to_f64() * z - c.h.to_f64()) / 2.0)
     v.pan_x = std.num.clamp(v.pan_x, -limit_x, limit_x)
     v.pan_y = std.num.clamp(v.pan_y, -limit_y, limit_y)
 
-    if v.fit {
+    if v.zoom is .Fit {
         view_release_layer(mut v.detail)
+        v.pending.detail = .None
         let size = wire.fit(v.width, v.height, c)
-        let all = wire.Region { x: 0, y: 0, w: v.width, h: v.height }
-        if (size.w != v.overview.pixels.width || size.h != v.overview.pixels.height)
-                && view_ask(mut v, all, size) {
+        if !layer_has_size(v.overview, size) && v.pending.overview != .Some(size) {
+            v.pending.overview = .Some(size)
             loader_overview(mut l, c)
         }
         return
     }
-    let pixelated = z >= VIEW_PIXELATED_ZOOM
+    let pixelated = v.zoom is .Pixelated(_)
     if pixelated && v.overview.pixels.width == v.width && v.overview.pixels.height == v.height {
         // Already every pixel.
         view_release_layer(mut v.detail)
-        v.asked_region = wire.Region {}
-        v.asked_w = 0
-        v.asked_h = 0
+        v.pending.detail = .None
         return
     }
     let ox = view_origin_x(v, c, z)
@@ -426,7 +450,7 @@ pub fn view_changed(mut v: ViewState, mut l: Loader) needs { View, LoaderApi, Cl
         w: std.num.max(1u32, view_round_u32(std.f64.round(reg.w.to_f64() * scale))),
         h: std.num.max(1u32, view_round_u32(std.f64.round(reg.h.to_f64() * scale))),
     }
-    if view_ask(mut v, reg, size) {
+    if request_detail(mut v, PixelRequest { part: reg, size }) {
         loader_detail(mut l, reg, size)
     }
 }
@@ -436,11 +460,28 @@ priv fn view_edge(at: i32, limit: u32, z: f64) -> u32 {
     std.num.clamp(t, 0.0, limit.to_f64()).to_u32()
 }
 
-// Returns true when this request differs from the last one made.
-priv fn view_ask(mut v: ViewState, reg: wire.Region, size: wire.Size) -> bool {
-    if reg == v.asked_region && size.w == v.asked_w && size.h == v.asked_h { return false }
-    v.asked_region = reg
-    v.asked_w = size.w
-    v.asked_h = size.h
+priv fn layer_has_size(layer: Layer, size: wire.Size) -> bool {
+    layer.pixels.data != 0 && layer.pixels.width == size.w && layer.pixels.height == size.h
+}
+
+priv fn request_detail(mut v: ViewState, request: PixelRequest) -> bool {
+    if v.detail.r#region == request.part && layer_has_size(v.detail, request.size) {
+        v.pending.detail = .None
+        return false
+    }
+    if v.pending.detail == .Some(request) { return false }
+    v.pending.detail = .Some(request)
     true
+}
+
+// A failure retires its own request too. A late completion must not retire
+// a newer one, or install a detail the user has already panned away from.
+fn finish_requests(mut v: ViewState, result: LoaderResult) -> bool {
+    if result.requested_overview == v.pending.overview { v.pending.overview = .None }
+    if result.requested_detail is .Some(d) {
+        let request = PixelRequest { part: d.part, size: d.size }
+        if v.pending.detail != .Some(request) { return false }
+        v.pending.detail = .None
+    }
+    !(v.zoom is .Fit)
 }

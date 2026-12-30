@@ -185,6 +185,235 @@ priv fn decode_symbol(data: [u8], mut bits: Bits, end: u64, table: view Dhuff) -
     fail .Malformed
 }
 
+// ---- JPEG syntax state ----
+
+@derive(Copy, Eq)
+priv enum JpegSyntax {
+    AwaitingFrame,
+    Framed { progressive: bool, scans: u32 },
+    Finished,
+}
+
+priv fn JpegSyntax.accept_sof(syntax: JpegSyntax, code: u8) -> JpegSyntax fails { TurnError } {
+    match syntax {
+        .AwaitingFrame => {
+            if code == 0xc2u8 { return .Framed { progressive: true, scans: 0u32 } }
+            if code == 0xc0u8 || code == 0xc1u8 { return .Framed { progressive: false, scans: 0u32 } }
+            fail .Unsupported
+        },
+        .Framed { .. } => { fail .Malformed },
+        .Finished => { fail .Malformed },
+    }
+}
+
+priv fn JpegSyntax.accept_scan(syntax: JpegSyntax) -> JpegSyntax fails { TurnError } {
+    match syntax {
+        .Framed { progressive, scans } => {
+            if scans >= 256u32 { fail .Malformed }
+            return .Framed { progressive, scans: scans + 1u32 }
+        },
+        .AwaitingFrame => { fail .Malformed },
+        .Finished => { fail .Malformed },
+    }
+}
+
+priv fn JpegSyntax.finish(syntax: JpegSyntax) -> JpegSyntax fails { TurnError } {
+    match syntax {
+        .Framed { scans, .. } => {
+            if scans > 0u32 { return .Finished }
+            fail .Malformed
+        },
+        .AwaitingFrame => { fail .Malformed },
+        .Finished => { fail .Malformed },
+    }
+}
+
+priv fn JpegSyntax.frame_progressive(syntax: JpegSyntax) -> bool fails { TurnError } {
+    match syntax {
+        .Framed { progressive, .. } => progressive,
+        .AwaitingFrame => { fail .Malformed },
+        .Finished => { fail .Malformed },
+    }
+}
+
+priv fn JpegSyntax.is_finished(syntax: JpegSyntax) -> bool {
+    match syntax {
+        .Finished => true,
+        .AwaitingFrame | .Framed { .. } => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Coverage {
+    Empty,
+    Partial { seen: u32 },
+    Complete,
+}
+
+priv fn Coverage.mark_first(cover: Coverage, mask: u32, full: u32) -> Coverage fails { TurnError } {
+    match cover {
+        .Empty => {
+            if mask == full { return .Complete }
+            return .Partial { seen: mask }
+        },
+        .Partial { seen } => {
+            if (seen & mask) != 0u32 { fail .Malformed }
+            let merged = seen | mask
+            if merged == full { return .Complete }
+            return .Partial { seen: merged }
+        },
+        .Complete => { fail .Malformed },
+    }
+}
+
+priv fn Coverage.require_seen(cover: Coverage, mask: u32) -> Coverage fails { TurnError } {
+    match cover {
+        .Empty => { fail .Malformed },
+        .Partial { seen } => {
+            if (seen & mask) != mask { fail .Malformed }
+            return .Partial { seen }
+        },
+        .Complete => .Complete,
+    }
+}
+
+priv fn Coverage.is_complete(cover: Coverage) -> bool {
+    match cover {
+        .Complete => true,
+        .Empty | .Partial { .. } => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RestartPlan {
+    Disabled,
+    Every { blocks: u32 },
+}
+
+priv fn RestartPlan.from_interval(interval: u32) -> RestartPlan {
+    if interval == 0u32 { .Disabled } else { .Every { blocks: interval } }
+}
+
+priv fn RestartPlan.segment_blocks(plan: RestartPlan, remaining: u64) -> u64 {
+    match plan {
+        .Disabled => remaining,
+        .Every { blocks } => {
+            let limit = blocks.to_u64()
+            if remaining < limit { remaining } else { limit }
+        },
+    }
+}
+
+priv fn RestartPlan.expected_segments(plan: RestartPlan, total: u64) -> u64 {
+    match plan {
+        .Disabled => 1u64,
+        .Every { blocks } => (total + blocks.to_u64() - 1u64) / blocks.to_u64(),
+    }
+}
+
+@derive(Copy)
+priv struct RestartRun {
+    next: u32,
+    restarts: u32,
+}
+
+priv fn RestartRun.accept(run: RestartRun, plan: RestartPlan, code: u8) -> RestartRun fails { TurnError } {
+    match plan {
+        .Disabled => { fail .Malformed },
+        .Every { .. } => {
+            if run.restarts >= 1_000_000u32 { fail .Malformed }
+            if code.to_u32() != 0xd0u32 + run.next { fail .Malformed }
+            RestartRun { next: (run.next + 1u32) & 7u32, restarts: run.restarts + 1u32 }
+        },
+    }
+}
+
+priv fn RestartRun.segments(run: RestartRun) -> u32 {
+    run.restarts + 1u32
+}
+
+@derive(Copy, Eq)
+priv enum EntropyMode {
+    Baseline,
+    DcFirst { al: u32 },
+    DcRefine { al: u32 },
+    AcFirst { ss: u32, se: u32, al: u32 },
+    AcRefine { ss: u32, se: u32, al: u32 },
+}
+
+priv fn EntropyMode.is_baseline(mode: EntropyMode) -> bool {
+    match mode {
+        .Baseline => true,
+        .DcFirst { .. } | .DcRefine { .. } | .AcFirst { .. } | .AcRefine { .. } => false,
+    }
+}
+
+priv fn EntropyMode.first_pass(mode: EntropyMode) -> bool {
+    match mode {
+        .Baseline | .DcFirst { .. } => true,
+        .DcRefine { .. } | .AcFirst { .. } | .AcRefine { .. } => false,
+    }
+}
+
+priv fn EntropyMode.uses_dc(mode: EntropyMode) -> bool {
+    match mode {
+        .Baseline | .DcFirst { .. } => true,
+        .DcRefine { .. } | .AcFirst { .. } | .AcRefine { .. } => false,
+    }
+}
+
+priv fn EntropyMode.uses_ac(mode: EntropyMode) -> bool {
+    match mode {
+        .Baseline | .AcFirst { .. } | .AcRefine { .. } => true,
+        .DcFirst { .. } | .DcRefine { .. } => false,
+    }
+}
+
+priv fn entropy_mode(progressive: bool, ns: u32, ss: u32, se: u32, ah: u32, al: u32)
+    -> EntropyMode fails { TurnError } {
+    if ss > se || se > 63u32 || ah > 13u32 || al > 13u32 { fail .Malformed }
+    if !progressive {
+        if ss != 0u32 || se != 63u32 || ah != 0u32 || al != 0u32 { fail .Malformed }
+        return .Baseline
+    }
+    if (ah != 0u32 && al + 1u32 != ah) || (ss == 0u32 && se != 0u32) || (ss > 0u32 && ns != 1u32) {
+        fail .Malformed
+    }
+    if ss == 0u32 {
+        if ah == 0u32 { return .DcFirst { al } }
+        return .DcRefine { al }
+    }
+    if ah == 0u32 { return .AcFirst { ss, se, al } }
+    return .AcRefine { ss, se, al }
+}
+
+@derive(Copy, Eq)
+priv enum EobRun {
+    Idle,
+    Running { left: u32 },
+}
+
+priv fn EobRun.active(run: EobRun) -> bool {
+    match run {
+        .Idle => false,
+        .Running { .. } => true,
+    }
+}
+
+priv fn EobRun.begin(run_bits: u32, extra: u32) -> EobRun {
+    EobRun.Running { left: (1u32 << run_bits) + extra }
+}
+
+priv fn EobRun.consume(run: EobRun) -> EobRun {
+    match run {
+        .Idle => .Idle,
+        .Running { left } => {
+            if left <= 1u32 { return .Idle }
+            return .Running { left: left - 1u32 }
+        },
+    }
+}
+
 // ---- model ----
 
 priv struct Quant {
@@ -217,10 +446,7 @@ priv struct ScanComp {
 
 priv struct Scan {
     comps: Vec<ScanComp>,
-    ss: u32,
-    se: u32,
-    ah: u32,
-    al: u32,
+    mode: EntropyMode,
     interleaved: bool,
     total: u64,
 }
@@ -230,17 +456,15 @@ priv struct Decoder {
     h: u32,
     max_h: u32,
     max_v: u32,
-    progressive: bool,
+    syntax: JpegSyntax,
+    coverage: Coverage,
     ncomp: u32,
     comps: Vec<Comp>,
     quants: [Quant; 4],
     dc: [Dhuff; 4],
     ac: [Dhuff; 4],
-    restart_interval: u32,
-    scanned: u32,
+    restarts: RestartPlan,
     meta: Vec<Span>,
-    scans: u32,
-    saw_sof: bool,
 }
 
 priv fn quant_empty() -> Quant {
@@ -253,17 +477,15 @@ priv fn new_decoder() -> Decoder {
         h: 0,
         max_h: 1,
         max_v: 1,
-        progressive: false,
+        syntax: JpegSyntax.AwaitingFrame,
+        coverage: Coverage.Empty,
         ncomp: 0,
         comps: [],
         quants: [quant_empty(), quant_empty(), quant_empty(), quant_empty()],
         dc: [huff_empty(), huff_empty(), huff_empty(), huff_empty()],
         ac: [huff_empty(), huff_empty(), huff_empty(), huff_empty()],
-        restart_interval: 0,
-        scanned: 0,
+        restarts: RestartPlan.Disabled,
         meta: [],
-        scans: 0,
-        saw_sof: false,
     }
 }
 
@@ -329,8 +551,9 @@ priv fn parse_dht(mut d: Decoder, data: [u8], start: u64, end: u64) fails { Turn
 
 // ---- scan splitting ----
 
-priv fn split_scan(data: [u8], start: u64, restart_interval: u32) -> (Vec<Span>, u64) fails { TurnError } {
+priv fn split_scan(data: [u8], start: u64, plan: RestartPlan) -> (Vec<Span>, RestartRun, u64) fails { TurnError } {
     let spans: Vec<Span> = []
+    let run = RestartRun { next: 0u32, restarts: 0u32 }
     let seg_start = start
     let at = start
     while at < data.len() {
@@ -345,15 +568,15 @@ priv fn split_scan(data: [u8], start: u64, restart_interval: u32) -> (Vec<Span>,
             continue
         }
         if code >= 0xd0 && code <= 0xd7 {
-            if restart_interval == 0 || spans.len() >= 1_000_000u64 { fail .Malformed }
-            if code != (0xd0 + (spans.len() & 7)).to_u8() { fail .Malformed }
+            let next_run = run.accept(plan, code)?
+            run = next_run
             spans.push(Span { start: seg_start, end: marker_at })
             at = q + 1u64
             seg_start = at
             continue
         }
         spans.push(Span { start: seg_start, end: marker_at })
-        return (move spans, marker_at)
+        return (move spans, run, marker_at)
     }
     fail .Malformed
 }
@@ -372,7 +595,7 @@ priv fn aligned_for(d: Decoder, orientation: u32) -> bool {
 
 @overflow(wrap)
 priv fn parse_sof(mut d: Decoder, data: [u8], code: u8, start: u64, end: u64, orientation: u32) fails { TurnError } {
-    if d.saw_sof { fail .Malformed }
+    let syntax = d.syntax.accept_sof(code)?
     if end - start < 6u64 { fail .Malformed }
     if data[start] != 8 { fail .Unsupported }
     let h = be16(data, start + 1u64)
@@ -382,12 +605,10 @@ priv fn parse_sof(mut d: Decoder, data: [u8], code: u8, start: u64, end: u64, or
     if end - start != 6u64 + count.to_u64() * 3u64 { fail .Malformed }
     if w == 0 || h == 0 { fail .Malformed }
     if w.to_u64() * h.to_u64() > MAX_PIXELS { fail .TooLarge }
-    if code != 0xc0 && code != 0xc1 && code != 0xc2 { fail .Unsupported }
-    d.saw_sof = true
+    d.syntax = syntax
     d.w = w
     d.h = h
     d.ncomp = count
-    d.progressive = code == 0xc2
     let max_h: u32 = 1
     let max_v: u32 = 1
     for i in 0..count.to_u64() {
@@ -435,7 +656,7 @@ priv fn parse_sof(mut d: Decoder, data: [u8], code: u8, start: u64, end: u64, or
 }
 
 priv fn parse_sos(mut d: Decoder, data: [u8], start: u64, end: u64) -> u64 fails { TurnError } {
-    if !d.saw_sof { fail .Malformed }
+    let progressive = d.syntax.frame_progressive()?
     if end - start < 4u64 { fail .Malformed }
     let ns = data[start].to_u32()
     if ns == 0 || ns > 4 || end - start != 4u64 + 2u64 * ns.to_u64() { fail .Malformed }
@@ -444,22 +665,25 @@ priv fn parse_sos(mut d: Decoder, data: [u8], start: u64, end: u64) -> u64 fails
         let at = start + 1u64 + i * 2u64
         let id = data[at]
         let tabs = data[at + 1u64]
-        let found: i32 = -1
+        let found: Option<u32> = .None
         for j in 0..d.ncomp.to_u64() {
             if d.comps[j].id == id {
-                found = j.to_i32()
+                found = .Some(j.to_u32())
                 break
             }
         }
-        if found < 0 { fail .Malformed }
-        for k in 0..comps.len() {
-            if comps[k].index == found.to_u32() { fail .Malformed }
+        if found is .Some(index) {
+            for k in 0..comps.len() {
+                if comps[k].index == index { fail .Malformed }
+            }
+            comps.push(ScanComp {
+                index,
+                dc: (tabs >> 4).to_u32(),
+                ac: (tabs & 15).to_u32(),
+            })
+        } else {
+            fail .Malformed
         }
-        comps.push(ScanComp {
-            index: found.to_u32(),
-            dc: (tabs >> 4).to_u32(),
-            ac: (tabs & 15).to_u32(),
-        })
     }
     let tail = start + 1u64 + ns.to_u64() * 2u64
     let ss = data[tail].to_u32()
@@ -467,25 +691,21 @@ priv fn parse_sos(mut d: Decoder, data: [u8], start: u64, end: u64) -> u64 fails
     let approx = data[tail + 2u64].to_u32()
     let ah = approx >> 4
     let al = approx & 15
-    if ss > se || se > 63 || ah > 13 || al > 13 { fail .Malformed }
-    if d.progressive {
-        if (ah != 0 && al + 1u32 != ah) || (ss == 0 && se != 0) || (ss > 0 && ns != 1) { fail .Malformed }
-    } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
-        fail .Malformed
-    }
+    let mode = entropy_mode(progressive, ns, ss, se, ah, al)?
     let mask: u32 = 0
     for sc in comps { mask |= 1u32 << sc.index }
-    if ss == 0 && ah == 0 {
-        if (d.scanned & mask) != 0 { fail .Malformed }
-        d.scanned |= mask
-    } else if (d.scanned & mask) != mask {
-        fail .Malformed
+    let full = (1u32 << d.ncomp) - 1u32
+    let cover = if mode.first_pass() {
+        d.coverage.mark_first(mask, full)?
+    } else {
+        d.coverage.require_seen(mask)?
     }
+    d.coverage = cover
     for sc in comps {
-        if (!d.progressive || (ss == 0 && ah == 0)) && sc.dc > 3 { fail .Malformed }
-        if (!d.progressive || ss > 0) && sc.ac > 3 { fail .Malformed }
+        if mode.uses_dc() && sc.dc > 3 { fail .Malformed }
+        if mode.uses_ac() && sc.ac > 3 { fail .Malformed }
     }
-    if !d.progressive {
+    if mode.is_baseline() {
         if !d.dc[0].built {
             build_huff(mut d.dc[0], image.jpeg.DEFAULT_DC_LUMA_COUNTS,
                 image.jpeg.DEFAULT_DC_SYMBOLS[0..12].to_vec())?
@@ -505,13 +725,8 @@ priv fn parse_sos(mut d: Decoder, data: [u8], start: u64, end: u64) -> u64 fails
     }
     for sc in comps {
         let ci = sc.index.to_u64()
-        if !d.progressive {
-            if !d.dc[sc.dc.to_u64()].built || !d.ac[sc.ac.to_u64()].built { fail .Malformed }
-        } else if ss == 0 && ah == 0 {
-            if !d.dc[sc.dc.to_u64()].built { fail .Malformed }
-        } else if ss > 0 {
-            if !d.ac[sc.ac.to_u64()].built { fail .Malformed }
-        }
+        if mode.uses_dc() && !d.dc[sc.dc.to_u64()].built { fail .Malformed }
+        if mode.uses_ac() && !d.ac[sc.ac.to_u64()].built { fail .Malformed }
         if d.comps[ci].blocks_x == 0 || d.comps[ci].blocks_y == 0 { fail .Malformed }
     }
     let interleaved = ns > 1
@@ -524,14 +739,12 @@ priv fn parse_sos(mut d: Decoder, data: [u8], start: u64, end: u64) -> u64 fails
         ceil_div(d.w * hh, d.max_h * 8u32).to_u64()
             * ceil_div(d.h * vv, d.max_v * 8u32).to_u64()
     }
-    d.scans += 1
-    if d.scans > 256 { fail .Malformed }
-    let scan = Scan { comps, ss, se, ah, al, interleaved, total }
-    let (segs, next) = split_scan(data, end, d.restart_interval)?
-    let want: u64 = if d.restart_interval == 0 { 1u64 } else {
-        (total + d.restart_interval.to_u64() - 1u64) / d.restart_interval.to_u64()
-    }
-    if segs.len() != want { fail .Malformed }
+    let next_syntax = d.syntax.accept_scan()?
+    d.syntax = next_syntax
+    let scan = Scan { comps, mode, interleaved, total }
+    let (segs, run, next) = split_scan(data, end, d.restarts)?
+    let want = d.restarts.expected_segments(total)
+    if run.segments().to_u64() != want { fail .Malformed }
     decode_scan(mut d, data, scan, segs)?
     next
 }
@@ -616,11 +829,10 @@ priv fn dc_refine(data: [u8], mut bits: Bits, end: u64, al: u32,
 
 @overflow(wrap)
 priv fn ac_first(data: [u8], mut bits: Bits, end: u64, table: view Dhuff, ss: u32, se: u32, al: u32,
-                 mut eobrun: u32, mut coeffs: Vec<i16>, base: u64) -> (u32, Bits) fails { TurnError } {
+                 mut eob: EobRun, mut coeffs: Vec<i16>, base: u64) -> (EobRun, Bits) fails { TurnError } {
     if se > 63u32 { fail .Malformed }
-    if eobrun > 0u32 {
-        eobrun -= 1u32
-        return (eobrun, bits)
+    if eob.active() {
+        return (eob.consume(), bits)
     }
     let k: u32 = ss
     while k <= se {
@@ -650,11 +862,11 @@ priv fn ac_first(data: [u8], mut bits: Bits, end: u64, table: view Dhuff, ss: u3
         } else {
             0u32
         }
-        eobrun = (1u32 << run) + extra
-        eobrun -= 1u32
+        eob = EobRun.begin(run, extra)
+        eob = eob.consume()
         break
     }
-    (eobrun, bits)
+    (eob, bits)
 }
 
 @inline
@@ -676,12 +888,12 @@ priv fn correct_bit(data: [u8], mut bits: Bits, end: u64, mut coeffs: Vec<i16>, 
 
 @overflow(wrap)
 priv fn ac_refine(data: [u8], mut bits: Bits, end: u64, table: view Dhuff, ss: u32, se: u32, al: u32,
-                  mut eobrun: u32, mut coeffs: Vec<i16>, base: u64) -> (u32, Bits) fails { TurnError } {
+                  mut eob: EobRun, mut coeffs: Vec<i16>, base: u64) -> (EobRun, Bits) fails { TurnError } {
     if se > 63u32 { fail .Malformed }
     let p1 = 1i32 << al.to_i32()
     let m1 = -p1
     let k: u32 = ss
-    if eobrun == 0u32 {
+    if !eob.active() {
         while k <= se {
             let (sym, b1) = decode_symbol(data, mut bits, end, table)?
             bits = b1
@@ -701,7 +913,7 @@ priv fn ac_refine(data: [u8], mut bits: Bits, end: u64, table: view Dhuff, ss: u
                 } else {
                     0u32
                 }
-                eobrun = (1u32 << run) + extra
+                eob = EobRun.begin(run, extra)
                 break
             }
             if new_value != 0i32 {
@@ -731,32 +943,29 @@ priv fn ac_refine(data: [u8], mut bits: Bits, end: u64, table: view Dhuff, ss: u
             k += 1u32
         }
     }
-    if eobrun > 0u32 {
+    if eob.active() {
         while k <= se {
             bits = correct_bit(data, mut bits, end, mut coeffs, base + ZIGZAG[k.to_u64()].to_u64(), p1, m1)?
             k += 1u32
         }
-        eobrun -= 1u32
+        eob = eob.consume()
     }
-    (eobrun, bits)
+    (eob, bits)
 }
 
 priv fn decode_scan(mut d: Decoder, data: [u8], scan: Scan, segs: Vec<Span>) fails { TurnError } {
     let comps = std.mem.take(mut d.comps)
     let total = scan.total
+    let mode = scan.mode
     let done: u64 = 0
     let block = [0i16; 64]
     for seg in segs {
         if seg.end > data.len() || seg.start > seg.end { fail .Malformed }
         let remaining = total - done
-        let count = if d.restart_interval == 0u32 || remaining < d.restart_interval.to_u64() {
-            remaining
-        } else {
-            d.restart_interval.to_u64()
-        }
+        let count = d.restarts.segment_blocks(remaining)
         let bits = Bits { at: seg.start, buf: 0u64, cnt: 0u64 }
         let preds = [0i32; 4]
-        let eobrun: u32 = 0u32
+        let eob = EobRun.Idle
         for u in 0..count {
             let unit = done + u
             if scan.interleaved {
@@ -773,32 +982,36 @@ priv fn decode_scan(mut d: Decoder, data: [u8], scan: Scan, segs: Vec<Span>) fai
                             let bx = mx * hh + ih
                             let by = my * vv + iv
                             let base = ((by.to_u64() * bx0.to_u64() + bx.to_u64()) * 64u64)
-                            if !d.progressive {
-                                let (np, nb) = decode_base_block(data, mut bits, seg.end,
-                                    d.dc[sc.dc.to_u64()], d.ac[sc.ac.to_u64()], preds[ci], mut block)?
-                                bits = nb
-                                preds[ci] = np
-                                put_block(mut comps[ci].coeffs, base, block)
-                            } else if scan.ss == 0 {
-                                if scan.ah == 0u32 {
-                                    let (np, nb) = dc_first(data, mut bits, seg.end, d.dc[sc.dc.to_u64()],
-                                        scan.al, preds[ci], mut comps[ci].coeffs, base)?
+                            match mode {
+                                .Baseline => {
+                                    let (np, nb) = decode_base_block(data, mut bits, seg.end,
+                                        d.dc[sc.dc.to_u64()], d.ac[sc.ac.to_u64()], preds[ci], mut block)?
                                     bits = nb
                                     preds[ci] = np
-                                } else {
-                                    bits = dc_refine(data, mut bits, seg.end, scan.al,
+                                    put_block(mut comps[ci].coeffs, base, block)
+                                },
+                                .DcFirst { al } => {
+                                    let (np, nb) = dc_first(data, mut bits, seg.end, d.dc[sc.dc.to_u64()],
+                                        al, preds[ci], mut comps[ci].coeffs, base)?
+                                    bits = nb
+                                    preds[ci] = np
+                                },
+                                .DcRefine { al } => {
+                                    bits = dc_refine(data, mut bits, seg.end, al,
                                         mut comps[ci].coeffs, base)?
-                                }
-                            } else if scan.ah == 0u32 {
-                                let (ne, nb) = ac_first(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
-                                    scan.ss, scan.se, scan.al, mut eobrun, mut comps[ci].coeffs, base)?
-                                bits = nb
-                                eobrun = ne
-                            } else {
-                                let (ne, nb) = ac_refine(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
-                                    scan.ss, scan.se, scan.al, mut eobrun, mut comps[ci].coeffs, base)?
-                                bits = nb
-                                eobrun = ne
+                                },
+                                .AcFirst { ss, se, al } => {
+                                    let (ne, nb) = ac_first(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
+                                        ss, se, al, mut eob, mut comps[ci].coeffs, base)?
+                                    bits = nb
+                                    eob = ne
+                                },
+                                .AcRefine { ss, se, al } => {
+                                    let (ne, nb) = ac_refine(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
+                                        ss, se, al, mut eob, mut comps[ci].coeffs, base)?
+                                    bits = nb
+                                    eob = ne
+                                },
                             }
                         }
                     }
@@ -811,31 +1024,35 @@ priv fn decode_scan(mut d: Decoder, data: [u8], scan: Scan, segs: Vec<Span>) fai
                 let bx = (unit % ax).to_u32()
                 let by = (unit / ax).to_u32()
                 let base = ((by.to_u64() * stride + bx.to_u64()) * 64u64)
-                if !d.progressive {
-                    let (np, nb) = decode_base_block(data, mut bits, seg.end,
-                        d.dc[sc.dc.to_u64()], d.ac[sc.ac.to_u64()], preds[ci], mut block)?
-                    bits = nb
-                    preds[ci] = np
-                    put_block(mut comps[ci].coeffs, base, block)
-                } else if scan.ss == 0 {
-                    if scan.ah == 0u32 {
-                        let (np, nb) = dc_first(data, mut bits, seg.end, d.dc[sc.dc.to_u64()],
-                            scan.al, preds[ci], mut comps[ci].coeffs, base)?
+                match mode {
+                    .Baseline => {
+                        let (np, nb) = decode_base_block(data, mut bits, seg.end,
+                            d.dc[sc.dc.to_u64()], d.ac[sc.ac.to_u64()], preds[ci], mut block)?
                         bits = nb
                         preds[ci] = np
-                    } else {
-                        bits = dc_refine(data, mut bits, seg.end, scan.al, mut comps[ci].coeffs, base)?
-                    }
-                } else if scan.ah == 0u32 {
-                    let (ne, nb) = ac_first(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
-                        scan.ss, scan.se, scan.al, mut eobrun, mut comps[ci].coeffs, base)?
-                    bits = nb
-                    eobrun = ne
-                } else {
-                    let (ne, nb) = ac_refine(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
-                        scan.ss, scan.se, scan.al, mut eobrun, mut comps[ci].coeffs, base)?
-                    bits = nb
-                    eobrun = ne
+                        put_block(mut comps[ci].coeffs, base, block)
+                    },
+                    .DcFirst { al } => {
+                        let (np, nb) = dc_first(data, mut bits, seg.end, d.dc[sc.dc.to_u64()],
+                            al, preds[ci], mut comps[ci].coeffs, base)?
+                        bits = nb
+                        preds[ci] = np
+                    },
+                    .DcRefine { al } => {
+                        bits = dc_refine(data, mut bits, seg.end, al, mut comps[ci].coeffs, base)?
+                    },
+                    .AcFirst { ss, se, al } => {
+                        let (ne, nb) = ac_first(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
+                            ss, se, al, mut eob, mut comps[ci].coeffs, base)?
+                        bits = nb
+                        eob = ne
+                    },
+                    .AcRefine { ss, se, al } => {
+                        let (ne, nb) = ac_refine(data, mut bits, seg.end, d.ac[sc.ac.to_u64()],
+                            ss, se, al, mut eob, mut comps[ci].coeffs, base)?
+                        bits = nb
+                        eob = ne
+                    },
                 }
             }
         }
@@ -1394,7 +1611,6 @@ priv fn parse_jpeg(bytes: [u8], orientation: u32) -> Decoder fails { TurnError }
     if orientation < 2u32 || orientation > 8u32 { fail .Unsupported }
     let d = new_decoder()
     let at: u64 = 2u64
-    let saw_eoi = false
     while at < bytes.len() {
         if bytes[at] != 0xffu8 { fail .Malformed }
         let marker_start = at
@@ -1404,7 +1620,8 @@ priv fn parse_jpeg(bytes: [u8], orientation: u32) -> Decoder fails { TurnError }
         at += 1u64
         if code == 0u8 { fail .Malformed }
         if code == 0xd9u8 {
-            saw_eoi = true
+            let next_syntax = d.syntax.finish()?
+            d.syntax = next_syntax
             break
         }
         if code == 0xd8u8 { continue }
@@ -1420,7 +1637,7 @@ priv fn parse_jpeg(bytes: [u8], orientation: u32) -> Decoder fails { TurnError }
             parse_dqt(mut d, bytes, payload, end)?
         } else if code == 0xddu8 {
             if end - payload != 2u64 { fail .Malformed }
-            d.restart_interval = be16(bytes, payload)
+            d.restarts = RestartPlan.from_interval(be16(bytes, payload))
         } else if code == 0xdau8 {
             at = parse_sos(mut d, bytes, payload, end)?
             continue
@@ -1437,8 +1654,8 @@ priv fn parse_jpeg(bytes: [u8], orientation: u32) -> Decoder fails { TurnError }
         }
         at = end
     }
-    if !saw_eoi || !d.saw_sof || d.scans == 0u32 { fail .Malformed }
-    if d.scanned != ((1u32 << d.ncomp) - 1u32) { fail .Malformed }
+    if !d.syntax.is_finished() { fail .Malformed }
+    if !d.coverage.is_complete() { fail .Malformed }
     for i in 0..d.ncomp.to_u64() {
         if !d.quants[d.comps[i].tq.to_u64()].present { fail .Malformed }
     }

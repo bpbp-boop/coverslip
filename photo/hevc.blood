@@ -110,7 +110,6 @@ fn hevc_payload(nal: [u8]) -> Vec<u8> {
 struct Weights { by: Vec<u8>, flat: Vec<u8> }
 
 struct Frame {
-    ready: bool = false
     chroma: u64 = 0, w: u64 = 0, h: u64 = 0
     crop: [u64; 4] = [0, 0, 0, 0]
     luma_depth: u64 = 8, chroma_depth: u64 = 8
@@ -131,8 +130,9 @@ struct Frame {
 }
 
 struct Rules {
-    ready: bool = false
     dependent: bool = false, shown: bool = false, extra: u64 = 0, hide: bool = false
+    /// The frame parameter set these rules name.
+    frame: u64 = 0
     qp: i64 = 26, skip: bool = false, delta: bool = false, delta_depth: u64 = 0
     cb: i64 = 0, cr: i64 = 0, slice_chroma: bool = false, bypass: bool = false
     tiles: bool = false, rows_apart: bool = false
@@ -287,12 +287,11 @@ fn hevc_frame(nal: [u8]) -> Frame fails { Error } {
             f.every = b.u(32); f.ticks = b.u(32)
             if b.flag() { b.ue() }
             // Buffer sizes for film. Stills don't have them, and nothing after them matters here.
-            if b.flag() { f.ready = true; return f }
+            if b.flag() { return f }
         }
         if b.flag() { b.u(3); for _ in 0..5u64 { b.ue() } }
     }
     if b.flag() { if b.u(1) == 1 { b.u(7); if b.u(9) != 0 { fail hevc_unusual("a rare kind of compression") } } }
-    f.ready = true
     f
 }
 
@@ -338,20 +337,49 @@ fn hevc_rules(nal: [u8]) -> Rules fails { Error } {
         if r.skip { if b.ue() > 0 { fail hevc_unusual("a rare kind of compression") } }
         if b.u(2) != 0 { fail hevc_unusual("a rare kind of compression") }
     } }
-    r.ready = true
     r
 }
 
 // --- Packed bits, for the picture itself (9.3) ---
 
+/// One CABAC context: how sure we are times 2, plus the likely bit.
+@derive(Copy, Eq)
+struct Context { p: u8 = 0 }
+
+/// After the likely bit: firmer, until the top of the state.
+@inline(always)
+fn Context.after_mps(c: Context) -> Context {
+    if c.p < 124 { Context { p: c.p + 2 } } else { c }
+}
+
+/// After the unlikely bit: less sure, or the likely value flips at the bottom.
+@inline(always)
+fn Context.after_lps(c: Context, state: u64) -> Context {
+    if state == 0 { Context { p: c.p ^ 1 } } else { Context { p: (HEVC_DOWN[state] << 1) | (c.p & 1) } }
+}
+
+/// All 256 contexts of a picture at a boundary that a later row or slice may resume from.
+@derive(Copy)
+struct Contexts { odds: [Context; 256] = [Context {}; 256] }
+
+/// Whether the byte reader is still inside the picture.
+@derive(Copy, Eq)
+enum Feed { Live, Spent }
+
+/// Contexts captured after the second block of a tile row and at the end of a slice.
+struct SavedContexts {
+    row: Option<Contexts> = .None
+    end: Option<Contexts> = .None
+}
+
 struct Bins {
     d: Vec<u8> = []
     /// 9 bits in use and `have` more behind them.
     v: u64 = 0, range: u64 = 510, have: u64 = 0, at: u64 = 0
-    /// Per kind of bit: how sure we are times 2, plus the likely value.
-    odds: [u8; 256] = [0u8; 256]
-    /// Where decoding ran past the end.
-    dry: bool = false
+    /// Per kind of bit, from surest to least and its likely value.
+    odds: [Context; 256] = [Context {}; 256]
+    /// Set once decoding has run past the end.
+    feed: Feed = Feed.Live
 }
 
 fn Bins.start(mut b: Bins, at: u64) {
@@ -370,7 +398,7 @@ fn Bins.fill(mut b: Bins) {
         b.v = (b.v << 32) | (b.d[p].to_u64() << 24) | (b.d[p + 1].to_u64() << 16) | (b.d[p + 2].to_u64() << 8) | b.d[p + 3].to_u64()
     } else {
         for k in 0..4u64 { b.v = (b.v << 8) | (if p + k < b.d.len() { b.d[p + k].to_u64() } else { 0 }) }
-        if p > b.d.len() + 8 { b.dry = true }
+        if p > b.d.len() + 8 { b.feed = Feed.Spent }
     }
     b.at = p + 4
     b.have += 32
@@ -382,7 +410,7 @@ fn Bins.bit(mut b: Bins, kind: u64) -> u64 {
     if b.have < 8 { b.fill() }
     let k = kind & 255
     let o = b.odds[k]
-    let state = (o >> 1).to_u64() & 63
+    let state = (o.p >> 1).to_u64() & 63
     let less = HEVC_LPS[state * 4 + ((b.range >> 6) & 3)].to_u64()
     let range = b.range - less
     let line = range << b.have
@@ -391,13 +419,13 @@ fn Bins.bit(mut b: Bins, kind: u64) -> u64 {
     let renorm = range < 256
     let mps_range = if renorm { range << 1 } else { range }
     let mps_have = b.have - (if renorm { 1u64 } else { 0u64 })
-    let lps_odds = if state == 0 { o ^ 1 } else { (HEVC_DOWN[state] << 1) | (o & 1) }
-    let mps_odds = if o < 124 { o + 2 } else { o }
+    let lps_odds = o.after_lps(state)
+    let mps_odds = o.after_mps()
     b.v = if mps { b.v } else { b.v - line }
     b.range = if mps { mps_range } else { less << up }
     b.have = if mps { mps_have } else { b.have - up }
     b.odds[k] = if mps { mps_odds } else { lps_odds }
-    (o & 1).to_u64() ^ (if mps { 0u64 } else { 1u64 })
+    (o.p & 1).to_u64() ^ (if mps { 0u64 } else { 1u64 })
 }
 
 /// `n` bits that are as likely 0 as 1, at most 32.
@@ -464,6 +492,55 @@ struct Step {
 /// All reconstruction steps of one coding tree block, with their coefficients in one buffer.
 struct CtbWork { steps: Vec<Step> = [], coeffs: Vec<i32> = [] }
 
+/// Where entropy parsing and reconstruction run.
+@derive(Copy, Eq)
+enum PipeMode { Inline, Pipelined }
+
+/// What the parser has accumulated for the reconstruction worker.
+struct ReconBatch {
+    steps: Vec<Step> = []
+    coeffs: Vec<i32> = []
+    used: u64 = 0
+    pending: u64 = 0
+}
+
+/// Adds a block's work; true when a batch is due to be sent.
+fn ReconBatch.due(mut b: ReconBatch) -> bool {
+    if b.steps.len() == 0 { return false }
+    b.pending += 1
+    b.pending >= 2
+}
+
+/// Takes the batch and leaves fresh buffers in its place.
+fn ReconBatch.take(mut b: ReconBatch) -> CtbWork {
+    b.coeffs.truncate(b.used)
+    let steps = std.mem.replace(mut b.steps, Vec.with_capacity<Step>(1024))
+    let coeffs = std.mem.replace(mut b.coeffs, Vec.filled(16384, 0i32))
+    b.used = 0
+    b.pending = 0
+    CtbWork { steps: move steps, coeffs: move coeffs }
+}
+
+/// Where the current slice walk stands in tile order.
+@derive(Copy, Eq)
+struct Walk {
+    ts: u64 = 0
+    follows: bool = false
+    opening: bool = true
+    done: bool = true
+}
+
+/// How a coding tree block starts relative to the one before it.
+@derive(Copy, Eq)
+enum Cut { Inside, Tile, Row }
+
+fn Cut.opens(c: Cut) -> bool {
+    match c {
+        .Inside => false
+        _ => true
+    }
+}
+
 /// What the reconstruction thread keeps: the picture, its own progress marks and its scratch space.
 struct ReconState {
     w: u64 = 0, h: u64 = 0, chroma: u64 = 0, wide: u64 = 0, high: u64 = 0
@@ -489,8 +566,8 @@ struct Hevc {
     /// In blocks: how many across and down, the order they are stored in, their tile and slice.
     cols: u64 = 0, rows: u64 = 0
     order: Vec<u64> = [], tile: Vec<u32> = [], of_slice: Vec<u16> = []
-    /// The column where each column's tile starts, and what was learnt at the end of a slice and early in a row.
-    starts: Vec<u64> = [], end_odds: [u8; 256] = [0u8; 256], row_odds: [u8; 256] = [0u8; 256], has_end: bool = false, has_row: bool = false
+    /// The column where each column's tile starts, and the contexts saved for a later row or slice.
+    starts: Vec<u64> = [], saved: SavedContexts = SavedContexts {}
     /// 17 numbers a block: for each plane the kind, class or band, and four offsets.
     sao: Vec<i16> = []
     key: u32 = 0
@@ -504,11 +581,11 @@ struct Hevc {
     walk4: Vec<u8> = [], walk2: Vec<u8> = [], walk8: Vec<u8> = []
     /// The weight of every coefficient, by size and channel.
     factor: Vec<Vec<u8>> = []
-    /// Pipelined decode: parsed reconstruction steps and coefficients of the current block.
-    pipe: bool = false
-    steps: Vec<Step> = [], coeffs: Vec<i32> = [], co_at: u64 = 0
-    /// Current block in the slice loop.
-    q_ts: u64 = 0, q_follows: bool = false, q_opening: bool = true, q_done: bool = true
+    /// Inline or worker reconstruction, and the batch waiting for the worker.
+    mode: PipeMode = PipeMode.Inline
+    batch: ReconBatch = ReconBatch {}
+    /// Where the current slice walk stands.
+    walk: Walk = Walk {}
 }
 
 /// Diagonal, across and down through a square, as x + 16 y.
@@ -532,58 +609,96 @@ fn hevc_frame_id(nal: [u8]) -> u64 {
 }
 fn hevc_rules_id(nal: [u8]) -> (u64, u64) { let p = Plain { d: hevc_payload(nal) }; (p.ue(), p.ue()) }
 
+/// The NAL scan collects parameter sets first; the first slice opens the picture.
+@derive(Copy, Eq)
+enum Stage { SettingUp, Decoding }
+
+/// The frame and rules parameter sets received so far. A slot holds settings only after
+/// its NAL has been read, which is what makes it usable by slices.
+struct ParamSets {
+    frames: Vec<Option<Frame>> = []
+    rules: Vec<Option<Rules>> = []
+}
+
+fn param_sets() -> ParamSets {
+    let p = ParamSets {}
+    for _ in 0..16u64 { p.frames.push(.None) }
+    for _ in 0..64u64 { p.rules.push(.None) }
+    p
+}
+
+/// Records a frame (33) or rules (34) NAL in its slot.
+fn ParamSets.absorb(mut p: ParamSets, nal: [u8]) fails { Error } {
+    let kind = (nal[0] >> 1) & 63
+    if kind == 33 {
+        let id = hevc_frame_id(nal)
+        if id < p.frames.len() { p.frames[id] = .Some(hevc_frame(nal)?) }
+    } else if kind == 34 {
+        let (id, frame) = hevc_rules_id(nal)
+        if id < p.rules.len() && frame < p.frames.len() {
+            let r = hevc_rules(nal)?
+            r.frame = frame
+            p.rules[id] = .Some(move r)
+        }
+    }
+}
+
+/// The settings a slice's first header names, once both sets have arrived.
+priv fn ParamSets.activate(p: ParamSets, nal: [u8], kind: u64) -> Option<(Frame, Rules)> {
+    let b = Plain { d: hevc_payload(nal[0..std.num.min<u64>(nal.len(), 32)]) }
+    if !b.flag() { return .None }
+    if kind >= 16 { b.u(1) }
+    let id = b.ue()
+    if id >= p.rules.len() { return .None }
+    let slot = p.rules[id].clone()
+    let .Some(r) = slot else { return .None }
+    if r.frame >= p.frames.len() { return .None }
+    let fslot = p.frames[r.frame].clone()
+    let .Some(f) = fslot else { return .None }
+    .Some((f, r))
+}
+
 /// Decodes one picture. `nals` holds the start and end of each piece in `d`: settings first, then slices.
 fn read_hevc(d: [u8], nals: Vec<(u64, u64)>) -> Planes fails { Error } {
-    let frames: Vec<Frame> = []
-    let rules: Vec<Rules> = []
-    for _ in 0..16u64 { frames.push(Frame {}) }
-    for _ in 0..64u64 { rules.push(Rules {}) }
+    let sets = param_sets()
     let h = Hevc {}
-    let begun = false
+    let stage = Stage.SettingUp
     for n in nals {
         if n.1 < n.0 + 3 || n.1 > d.len() { continue }
         let nal = d[n.0..n.1]
         let kind = (nal[0] >> 1) & 63
         // Other layers hold depth and the like.
         if (nal[0] & 1) == 1 || (nal[1] >> 3) != 0 { continue }
-        if kind == 33 { let id = hevc_frame_id(nal); if id < 16 { frames[id] = hevc_frame(nal)? } }
-        if kind == 34 {
-            let (id, of) = hevc_rules_id(nal)
-            if id < 64 && of < 16 { rules[id] = hevc_rules(nal)?; rules[id].extra += of * 16 }
-        }
+        if kind == 33 || kind == 34 { sets.absorb(nal)? }
         if kind < 22 {
-            if !begun {
-                let p = Plain { d: hevc_payload(nal[0..std.num.min<u64>(nal.len(), 32)]) }
-                if !p.flag() { fail hevc_damaged() }
-                if kind >= 16 { p.u(1) }
-                let id = p.ue()
-                if id > 63 || !rules[id].ready { fail hevc_damaged() }
-                let r = rules[id].clone()
-                let f = frames[r.extra / 16].clone()
-                r.extra = r.extra % 16
-                if !f.ready { fail hevc_damaged() }
-                h = Hevc.open(move f, move r, true)?
-                begun = true
+            if stage == Stage.SettingUp {
+                let .Some((f, r)) = sets.activate(nal, kind.to_u64()) else { fail hevc_damaged() }
+                h = Hevc.open(move f, move r, PipeMode.Inline)?
+                stage = Stage.Decoding
             }
             h.slice(nal, kind.to_u64())?
         }
     }
-    if !begun { fail hevc_damaged() }
+    if stage != Stage.Decoding { fail hevc_damaged() }
     h.finish()
+}
+
+/// Prepares the limits of the batch sent to the reconstruction thread.
+fn Hevc.begin_pipe(mut h: Hevc) {
+    h.batch.steps = Vec.with_capacity<Step>(1024)
+    h.batch.coeffs = Vec.filled(16384, 0i32)
+    h.batch.used = 0
+    h.batch.pending = 0
 }
 
 /// Sends the accumulated blocks to the reconstruction thread.
 fn flush_pipe(mut h: Hevc, tx: std.sync.Sink<CtbWork>) -> () needs { std.tasks.Tasks } fails { Error } {
-    h.coeffs.truncate(h.co_at)
-    let steps = std.mem.replace(mut h.steps, Vec.with_capacity<Step>(1024))
-    let coeffs = std.mem.replace(mut h.coeffs, Vec.filled(16384, 0i32))
-    h.co_at = 0
-    match tx.send(CtbWork { steps: move steps, coeffs: move coeffs }) { .Ok(()) => (), .Err(_) => fail hevc_damaged() }
+    let work = h.batch.take()
+    match tx.send(move work) { .Ok(()) => (), .Err(_) => fail hevc_damaged() }
 }
 
 /// Parses all slices of a still picture and hands their blocks to the reconstruction thread.
 fn parse_pipe_slices(mut h: Hevc, d: [u8], nals: Vec<(u64, u64)>, tx: std.sync.Sink<CtbWork>) needs { std.tasks.Tasks } fails { Error } {
-    let pending: u64 = 0
     for n in nals {
         if n.1 < n.0 + 3 || n.1 > d.len() { continue }
         let nal = d[n.0..n.1]
@@ -591,55 +706,37 @@ fn parse_pipe_slices(mut h: Hevc, d: [u8], nals: Vec<(u64, u64)>, tx: std.sync.S
         if (nal[0] & 1) == 1 || (nal[1] >> 3) != 0 { continue }
         if kind < 22 {
             h.begin_slice(nal, kind.to_u64())?
-            while !h.q_done {
+            while !h.walk.done {
                 h.step_ctb()?
-                if h.steps.len() > 0 {
-                    pending += 1
-                    if pending >= 2 { flush_pipe(mut h, tx)?; pending = 0 }
-                }
+                if h.batch.due() { flush_pipe(mut h, tx)? }
             }
         }
     }
-    if h.steps.len() > 0 { flush_pipe(mut h, tx)? }
+    if h.batch.steps.len() > 0 { flush_pipe(mut h, tx)? }
 }
 
 /// Decodes one picture with entropy parsing and reconstruction overlapped for large single pictures.
 fn read_hevc_pipe(d: [u8], nals: Vec<(u64, u64)>) -> Planes needs { std.tasks.Tasks } fails { Error } {
     if std.tasks.Tasks.width() <= 1 { return read_hevc(d, nals)? }
     let nals_copy = nals.clone()
-    let frames: Vec<Frame> = []
-    let rules: Vec<Rules> = []
-    for _ in 0..16u64 { frames.push(Frame {}) }
-    for _ in 0..64u64 { rules.push(Rules {}) }
+    let sets = param_sets()
     let h = Hevc {}
-    let begun = false
+    let stage = Stage.SettingUp
     for n in nals {
         if n.1 < n.0 + 3 || n.1 > d.len() { continue }
         let nal = d[n.0..n.1]
         let kind = (nal[0] >> 1) & 63
         if (nal[0] & 1) == 1 || (nal[1] >> 3) != 0 { continue }
-        if kind == 33 { let id = hevc_frame_id(nal); if id < 16 { frames[id] = hevc_frame(nal)? } }
-        if kind == 34 { let (id, of) = hevc_rules_id(nal); if id < 64 && of < 16 { rules[id] = hevc_rules(nal)?; rules[id].extra += of * 16 } }
-        if kind < 22 && !begun {
-            let p = Plain { d: hevc_payload(nal[0..std.num.min<u64>(nal.len(), 32)]) }
-            if !p.flag() { fail hevc_damaged() }
-            if kind >= 16 { p.u(1) }
-            let id = p.ue()
-            if id > 63 || !rules[id].ready { fail hevc_damaged() }
-            let r = rules[id].clone()
-            let f = frames[r.extra / 16].clone()
-            r.extra = r.extra % 16
-            if !f.ready { fail hevc_damaged() }
+        if kind == 33 || kind == 34 { sets.absorb(nal)? }
+        if kind < 22 && stage == Stage.SettingUp {
+            let .Some((f, r)) = sets.activate(nal, kind.to_u64()) else { fail hevc_damaged() }
             if f.pcm || f.w * f.h < 200000 { return read_hevc(d, nals_copy)? }
-            h = Hevc.open(move f, move r, false)?
-            begun = true
+            h = Hevc.open(move f, move r, PipeMode.Pipelined)?
+            stage = Stage.Decoding
         }
     }
-    if !begun { fail hevc_damaged() }
-    h.pipe = true
-    h.steps = Vec.with_capacity<Step>(1024)
-    h.coeffs = Vec.filled(16384, 0i32)
-    h.co_at = 0
+    if stage != Stage.Decoding { fail hevc_damaged() }
+    h.begin_pipe()
     let (w, hh, chroma) = (h.f.w, h.f.h, h.f.chroma)
     let (wide, high) = (h.wide, h.high)
     let (ld, cd, strong) = (h.f.luma_depth, h.f.chroma_depth, h.f.strong)
@@ -663,10 +760,10 @@ fn read_hevc_pipe(d: [u8], nals: Vec<(u64, u64)>) -> Planes needs { std.tasks.Ta
     hevc_trimmed(h.f, std.mem.replace(mut h.luma, []), std.mem.replace(mut h.cb, []), std.mem.replace(mut h.cr, []))
 }
 
-fn Hevc.open(move f: Frame, move r: Rules, planes: bool) -> Hevc fails { Error } {
-    let h = Hevc { f: move f, r: move r }
+fn Hevc.open(move f: Frame, move r: Rules, mode: PipeMode) -> Hevc fails { Error } {
+    let h = Hevc { f: move f, r: move r, mode }
     let (w, t, c) = (h.f.w, h.f.h, h.f.chroma)
-    if planes {
+    if mode == PipeMode.Inline {
         let grey = (1u64 << (h.f.chroma_depth - 1)).to_u16()
         h.luma = Vec.filled(w * t, (1u64 << (h.f.luma_depth - 1)).to_u16())
         if c > 0 {
@@ -736,6 +833,9 @@ priv fn hevc_cuts(sizes: Vec<u64>, total: u64, even: bool) -> Vec<u64> fails { E
 
 fn hevc_log(n: u64) -> u64 { let k: u64 = 0; while (1u64 << k) < n { k += 1 }; k }
 
+@inline(always)
+fn Hevc.piped(h: Hevc) -> bool { h.mode == PipeMode.Pipelined }
+
 fn Hevc.odds(mut h: Hevc) {
     let qp = std.num.clamp<i64>(h.s.qp, 0, 51)
     for i in 0..135u64 {
@@ -743,7 +843,7 @@ fn Hevc.odds(mut h: Hevc) {
         let slope = (v >> 4).to_i64() * 5 - 45
         let base = ((v & 15).to_i64() << 3) - 16
         let p = std.num.clamp<i64>(((slope * qp) >> 4) + base, 1, 126)
-        h.b.odds[i] = (if p > 63 { (p - 64) * 2 + 1 } else { (63 - p) * 2 }).to_u8()
+        h.b.odds[i] = Context { p: (if p > 63 { (p - 64) * 2 + 1 } else { (63 - p) * 2 }).to_u8() }
     }
 }
 
@@ -799,61 +899,71 @@ priv fn Hevc.begin_slice(mut h: Hevc, nal: [u8], kind: u64) fails { Error } {
     let from = p.at / 8
     if from >= p.d.len() { fail hevc_damaged() }
     h.b.d = move p.d
-    h.b.dry = false
+    h.b.feed = Feed.Live
     h.b.start(from)
     let ts: u64 = 0
     while h.order[ts] != addr { ts += 1 }
-    h.q_ts = ts
-    h.q_follows = follows
-    h.q_opening = true
-    h.q_done = false
+    h.walk = Walk { ts, follows, opening: true, done: false }
 }
 
 /// One coding tree block of the current slice.
 priv fn Hevc.step_ctb(mut h: Hevc) fails { Error } {
     let total = h.cols * h.rows
-    let ts = h.q_ts
+    let ts = h.walk.ts
     let rs = h.order[ts]
     let (cx, cy) = (rs % h.cols, rs / h.cols)
+    // A tile starts on a fresh byte and contexts; a row may carry the one above.
     let tile_start = ts == 0 || h.tile[h.order[ts - 1]] != h.tile[rs]
-    let row_start = h.r.rows_apart && cx == h.starts[cx]
+    let cut = if tile_start { Cut.Tile } else if h.r.rows_apart && cx == h.starts[cx] { Cut.Row } else { Cut.Inside }
     h.key = h.slices.len().to_u32() * 4096 + h.tile[rs]
     h.of_slice[rs] = (h.slices.len() - 1).to_u16()
-    if h.q_opening || tile_start || row_start {
-        if !h.q_opening {
+    if h.walk.opening || cut.opens() {
+        if !h.walk.opening {
             // Every tile, and here every row, starts on a fresh byte.
             if !h.b.over() { fail hevc_damaged() }
             let at = h.b.next_byte()
             h.b.start(at)
         }
-        let quarter = 1u64 << (h.f.ctb - 2)
-        if tile_start { h.odds() }
-        else if row_start {
-            // A row goes on with what the row above knew after two blocks.
-            let (x, y) = ((cx + 1) * quarter, cy * quarter)
-            if y > 0 && x < h.wide && h.done[(y - 1) * h.wide + x] == h.key && h.has_row { h.b.odds = h.row_odds } else { h.odds() }
+        match cut {
+            .Tile => h.odds()
+            .Row => {
+                // A row goes on with what the row above knew after two blocks.
+                let quarter = 1u64 << (h.f.ctb - 2)
+                let (x, y) = ((cx + 1) * quarter, cy * quarter)
+                let carry: Option<Contexts> = if y > 0 && x < h.wide && h.done[(y - 1) * h.wide + x] == h.key { h.saved.row.clone() } else { .None }
+                match carry {
+                    .Some(c) => { h.b.odds = c.odds }
+                    .None => h.odds()
+                }
+            }
+            .Inside => {
+                // A dependent slice may carry on from the contexts of the slice before it.
+                let carry: Option<Contexts> = if h.walk.follows { h.saved.end.clone() } else { .None }
+                match carry {
+                    .Some(c) => { h.b.odds = c.odds }
+                    .None => h.odds()
+                }
+            }
         }
-        else if h.q_follows && h.has_end { h.b.odds = h.end_odds }
-        else { h.odds() }
-        if tile_start || row_start || !h.q_follows { h.qp_last = h.s.qp }
-        h.q_opening = false
+        if cut.opens() || !h.walk.follows { h.qp_last = h.s.qp }
+        h.walk.opening = false
     }
     if h.s.sao_luma || h.s.sao_chroma { h.read_sao(rs, cx, cy) }
     h.quad(cx << h.f.ctb, cy << h.f.ctb, h.f.ctb, 0)
-    if h.r.rows_apart && cx == h.starts[cx] + 1 { h.row_odds = h.b.odds; h.has_row = true }
-    h.q_ts = ts + 1
-    if h.b.over() || h.q_ts >= total {
-        h.end_odds = h.b.odds; h.has_end = true
-        h.q_done = true
+    if h.r.rows_apart && cx == h.starts[cx] + 1 { h.saved.row = .Some(Contexts { odds: h.b.odds }) }
+    h.walk.ts = ts + 1
+    if h.b.over() || h.walk.ts >= total {
+        h.saved.end = .Some(Contexts { odds: h.b.odds })
+        h.walk.done = true
         return
     }
-    if h.b.dry { fail hevc_damaged() }
+    if h.b.feed == Feed.Spent { fail hevc_damaged() }
 }
 
 /// One slice: a run of blocks that can be decoded without the others.
 fn Hevc.slice(mut h: Hevc, nal: [u8], kind: u64) fails { Error } {
     h.begin_slice(nal, kind)?
-    while !h.q_done { h.step_ctb()? }
+    while !h.walk.done { h.step_ctb()? }
 }
 
 @inline
@@ -1033,7 +1143,7 @@ fn Hevc.mark(mut h: Hevc, x: u64, y: u64, size: u64) {
         if y > 0 && y % 8 == 0 { for i in gx..gx + g { if h.crosses(h.done[(gy - 1) * h.wide + i]) { h.edge[gy * h.wide + i] |= 18 } } }
     }
     for j in gy..gy + g { for i in gx..gx + g { h.done[j * h.wide + i] = h.key } }
-    if h.pipe { h.steps.push(Step { x, y, key: h.key, log: hevc_log(size).to_u8(), c: 3 }) }
+    if h.piped() { h.batch.steps.push(Step { x, y, key: h.key, log: hevc_log(size).to_u8(), c: 3 }) }
 }
 
 /// Whether smoothing may cross into a square with this key.
@@ -1099,7 +1209,7 @@ priv fn Hevc.read_quality(mut h: Hevc) {
 
 /// Predicts one square of one plane from its neighbours and adds what the file corrects.
 priv fn Hevc.square(mut h: Hevc, c: u64, x: u64, y: u64, log: u64, way: u64, full: bool) {
-    if h.pipe { h.square_parse(c, x, y, log, way, full); return }
+    if h.piped() { h.square_parse(c, x, y, log, way, full); return }
     let (sx, sy): (u64, u64) = (if c > 0 && h.f.chroma < 3 { 1 } else { 0 }, if c > 0 && h.f.chroma == 1 { 1 } else { 0 })
     let t = Square {
         x, y, n: 1u64 << log, log, stride: h.f.w >> sx, high: h.f.h >> sy, ux: 2 - sx, uy: 2 - sy, wide: h.wide, key: h.key
@@ -1129,17 +1239,17 @@ priv fn Hevc.square_parse(mut h: Hevc, c: u64, x: u64, y: u64, log: u64, way: u6
     let n = 1u64 << log
     if full {
         let nn = (1u64 << log) * (1u64 << log)
-        at = h.co_at
+        at = h.batch.used
         let need = at + nn
-        if need > h.coeffs.len() {
-            let have = h.coeffs.len()
-            for _ in have..need { h.coeffs.push(0i32) }
+        if need > h.batch.coeffs.len() {
+            let have = h.batch.coeffs.len()
+            for _ in have..need { h.batch.coeffs.push(0i32) }
         }
-        let co = std.mem.replace(mut h.coeffs, [])
+        let co = std.mem.replace(mut h.batch.coeffs, [])
         let info = h.coeffs(c, log, way, mut co[at..at + nn])
         mx = info.0; my = info.1; raw = info.2; plain = info.3
-        h.coeffs = move co
-        h.co_at = need
+        h.batch.coeffs = move co
+        h.batch.used = need
         let light = c == 0
         let depth = if light { h.f.luma_depth } else { h.f.chroma_depth }
         let weighted = h.f.weighted && !(plain && n > 4)
@@ -1151,7 +1261,7 @@ priv fn Hevc.square_parse(mut h: Hevc, c: u64, x: u64, y: u64, log: u64, way: u6
         shiftq = sh.to_u64()
     }
     let flags = (if full { 1u8 } else { 0u8 }) | (if raw { 4u8 } else { 0u8 }) | (if plain { 8u8 } else { 0u8 }) | (if deq { 16u8 } else { 0u8 })
-    h.steps.push(Step { x, y, at, key: h.key, step: qstep.to_u32(), half: halfq.to_u32(), log: log.to_u8(), c: c.to_u8(), way: way.to_u8(), mx: mx.to_u8(), my: my.to_u8(), flags, shift: shiftq.to_u8() })
+    h.batch.steps.push(Step { x, y, at, key: h.key, step: qstep.to_u32(), half: halfq.to_u32(), log: log.to_u8(), c: c.to_u8(), way: way.to_u8(), mx: mx.to_u8(), my: my.to_u8(), flags, shift: shiftq.to_u8() })
 }
 
 /// Where a square is, and how it is predicted. `ux` and `uy` bring its pixels to 4 by 4 squares of light.
@@ -1509,7 +1619,7 @@ priv fn Hevc.coeffs(mut h: Hevc, c: u64, log: u64, way: u64, mut out: [i32]) -> 
                     if y > my { my = y }
                     if !h.raw {
                         v = if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }
-                        if !(h.pipe && !weighted) {
+                        if !(h.piped() && !weighted) {
                             let m: i64 = if weighted { h.factor[(log - 2) * 6 + c][y * n + x].to_i64() } else { 16 }
                             v = (v * m * step + half) >> shift
                             v = if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }
@@ -1724,7 +1834,7 @@ priv fn Hevc.seams(mut h: Hevc, pass: u8) {
             let (keep_p, keep_q) = ((h.edge[at - back] & 4) != 0, (h.edge[at] & 4) != 0)
             let beta = HEVC_BETA[std.num.clamp<i64>(qp + s.beta, 0, 51).to_u64()].to_i32() << (h.f.luma_depth - 8).to_i32()
             let tc = HEVC_TC[std.num.clamp<i64>(qp + 2 * (strength - 1) + s.tc, 0, 53).to_u64()].to_i32() << (h.f.luma_depth - 8).to_i32()
-            if !(h.pipe && pass == 1) {
+            if !(h.piped() && pass == 1) {
                 hevc_seam(mut h.luma, (gy * h.f.w + gx) * 4, if upright { 1 } else { h.f.w }, if upright { h.f.w } else { 1 }, beta, tc, keep_p, keep_q, (1i32 << h.f.luma_depth.to_i32()) - 1i32)
             }
             if h.f.chroma == 0 || strength < 2 { continue }

@@ -1,10 +1,16 @@
 namespace coverslip_codec
 
+@derive(Copy, Eq)
+priv enum GifStage {
+    First { delay_ms: u32 },
+    Reading,
+    Ended,
+}
+
 /// The first frame is decoded at open so `pic_gif_loops` has the loop count before the first `next`.
 struct GifState {
     reader: image.GifReader,
-    first_delay_ms: u32,
-    first_pending: bool,
+    stage: GifStage,
 }
 
 fn gif_caps() -> image.Caps {
@@ -17,8 +23,7 @@ pub fn pic_gif_open(bytes: [u8]) -> u64 {
         .Ok(reader) => match try image.gif_next(bytes, mut reader) {
             .Ok(.Some(frame)) => match std.hot.try_box_new(move GifState {
                 reader,
-                first_delay_ms: frame.delay_ms,
-                first_pending: true,
+                stage: GifStage.First { delay_ms: frame.delay_ms },
             }) {
                 .Ok(handle) => handle,
                 .Err(_) => 0,
@@ -49,22 +54,29 @@ fn gif_next_frame(bytes: [u8], mut state: GifState, mut delay_ms: u32, mut out: 
     if out.len() != width * height * 4 {
         return MALFORMED
     }
-    if state.first_pending {
-        state.first_pending = false
-        delay_ms = state.first_delay_ms
-        premultiply_bgra(state.reader.frame().pixels, mut out)
-        return OK
-    }
-    match try image.gif_next(bytes, mut state.reader) {
-        .Ok(.Some(frame)) => {
-            delay_ms = frame.delay_ms
+    let stage = state.stage
+    match stage {
+        .First { delay_ms: first } => {
+            state.stage = GifStage.Reading
+            delay_ms = first
             premultiply_bgra(state.reader.frame().pixels, mut out)
             OK
         },
-        .Ok(.None) => 5,
-        .Err(.Malformed) => MALFORMED,
-        .Err(.Unsupported) => UNSUPPORTED,
-        .Err(.PixelLimit { .. }) => TOO_LARGE,
+        .Reading => match try image.gif_next(bytes, mut state.reader) {
+            .Ok(.Some(frame)) => {
+                delay_ms = frame.delay_ms
+                premultiply_bgra(state.reader.frame().pixels, mut out)
+                OK
+            },
+            .Ok(.None) => {
+                state.stage = GifStage.Ended
+                5
+            },
+            .Err(.Malformed) => MALFORMED,
+            .Err(.Unsupported) => UNSUPPORTED,
+            .Err(.PixelLimit { .. }) => TOO_LARGE,
+        },
+        .Ended => 5,
     }
 }
 

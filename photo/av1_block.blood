@@ -8,17 +8,17 @@ fn Av1.block(mut a: Av1, row: u64, col: u64, wl: u64, hl: u64) fails { Error } {
     let (sx, sy) = (a.r.sx, a.r.sy)
     let (bw, bh) = (1u64 << wl, 1u64 << hl)
     if !a.r.mono && sx > sy && hl > wl { fail av1_damaged() }
-    let p = Tuft { row, col, size: AV_SIZE[wl * 6 + hl].to_u64(), bw, bh, up: row > a.r0, left: col > a.c0 }
+    let p = Tuft { row, col, size: AV_SIZE[wl * 6 + hl].to_u64(), bw, bh, near: Neighbours { up: row > a.r0, left: col > a.c0 } }
     p.uv = !a.r.mono && !(bh == 1 && sy == 1 && row % 2 == 0) && !(bw == 1 && sx == 1 && col % 2 == 0)
-    p.up_uv = if sy == 1 && bh == 1 { row > a.r0 + 1 } else { p.up }
-    p.left_uv = if sx == 1 && bw == 1 { col > a.c0 + 1 } else { p.left }
+    p.near.up_uv = if sy == 1 && bh == 1 { row > a.r0 + 1 } else { p.near.up }
+    p.near.left_uv = if sx == 1 && bw == 1 { col > a.c0 + 1 } else { p.near.left }
     a.p = p
     if a.f.early { a.read_segment() }
     a.read_skip()
     if !a.f.early { a.read_segment() }
     a.read_cdef()
     a.read_deltas(wl, hl)
-    a.fresh = false
+    a.delta = DeltaGate.Done
     a.p.copy = a.f.copy && a.b.yes(AV_COPY)
     if a.p.copy { a.find_source()? } else { a.read_modes(wl, hl) }
     a.read_map()
@@ -66,27 +66,93 @@ fn Av1.block(mut a: Av1, row: u64, col: u64, wl: u64, hl: u64) fails { Error } {
     a.fill(wl, hl)?
 }
 
+/// Whether the block's skip flag is forced by its segment or read from the stream.
+@derive(Copy, Eq)
+enum SkipCoding { Forced, Coded }
+
+/// Which neighbours of a block were skipped.
+@derive(Copy, Eq)
+struct SkipCtx { up: bool = false, left: bool = false }
+
+/// Which segment ids surround a block, absent where a neighbour is missing.
+@derive(Copy, Eq)
+struct SegmentCtx { up: Option<u64>, left: Option<u64>, both: Option<u64> }
+
+@inline(always) @overflow(wrap)
+priv fn Av1.skip_coding(a: Av1) -> SkipCoding {
+    if a.f.early && a.f.segments && a.f.on[a.p.seg * 8 + 6] { SkipCoding.Forced } else { SkipCoding.Coded }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Av1.skip_ctx(a: Av1) -> SkipCtx {
+    let at = a.p.row * a.f.cols + a.p.col
+    SkipCtx {
+        up: a.p.near.up && a.cells[at - a.f.cols].skip,
+        left: a.p.near.left && a.cells[at - 1].skip,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn SkipCtx.index(c: SkipCtx) -> u64 { (if c.up { 1 } else { 0 }) + (if c.left { 1 } else { 0 }) }
+
+@inline(always) @overflow(wrap)
+priv fn SegmentCtx.of(a: Av1) -> SegmentCtx {
+    let at = a.p.row * a.f.cols + a.p.col
+    let up: Option<u64> = if a.p.near.up { .Some(a.cells[at - a.f.cols].seg.to_u64()) } else { .None }
+    let left: Option<u64> = if a.p.near.left { .Some(a.cells[at - 1].seg.to_u64()) } else { .None }
+    let both: Option<u64> = if a.p.near.up && a.p.near.left { .Some(a.cells[at - a.f.cols - 1].seg.to_u64()) } else { .None }
+    SegmentCtx { up, left, both }
+}
+
+@inline(always) @overflow(wrap)
+priv fn SegmentCtx.predicted(c: SegmentCtx) -> u64 {
+    match c.up {
+        .Some(u) => match c.left {
+            .Some(l) => {
+                let same = match c.both {
+                    .Some(both) => both == u,
+                    .None => false,
+                }
+                if same { u } else { l }
+            },
+            .None => u,
+        },
+        .None => match c.left { .Some(l) => l, .None => 0 },
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn SegmentCtx.context(c: SegmentCtx) -> u64 {
+    let both = match c.both {
+        .Some(b) => b,
+        .None => return 0,
+    }
+    let up = match c.up { .Some(u) => u, .None => 0 }
+    let left = match c.left { .Some(l) => l, .None => 0 }
+    if both == up && both == left { 2 } else if both == up || both == left || up == left { 1 } else { 0 }
+}
+
 @inline(always)
 @overflow(wrap)
 fn Av1.read_skip(mut a: Av1) {
-    if a.f.early && a.f.segments && a.f.on[a.p.seg * 8 + 6] { a.p.skip = true; return }
-    let at = a.p.row * a.f.cols + a.p.col
-    let ctx: u64 = (if a.p.up && a.cells[at - a.f.cols].skip { 1 } else { 0 }) + (if a.p.left && a.cells[at - 1].skip { 1 } else { 0 })
-    a.p.skip = a.b.yes(AV_SKIP + ctx * 2)
+    match a.skip_coding() {
+        SkipCoding.Forced => { a.p.skip = true },
+        SkipCoding.Coded => {
+            let c = a.skip_ctx()
+            a.p.skip = a.b.yes(AV_SKIP + c.index() * 2)
+        },
+    }
 }
 
 @inline(always)
 @overflow(wrap)
 fn Av1.read_segment(mut a: Av1) {
     if a.f.segments {
-        let at = a.p.row * a.f.cols + a.p.col
-        let up: i64 = if a.p.up { a.cells[at - a.f.cols].seg.to_i64() } else { -1 }
-        let left: i64 = if a.p.left { a.cells[at - 1].seg.to_i64() } else { -1 }
-        let both: i64 = if a.p.up && a.p.left { a.cells[at - a.f.cols - 1].seg.to_i64() } else { -1 }
-        let want = (if up < 0 { std.num.max<i64>(left, 0) } else if left < 0 { up } else if both == up { up } else { left }).to_u64()
+        let c = SegmentCtx.of(a)
+        let want = c.predicted()
         if a.p.skip { a.p.seg = want }
         else {
-            let ctx: u64 = if both < 0 { 0 } else if both == up && both == left { 2 } else if both == up || both == left || up == left { 1 } else { 0 }
+            let ctx = c.context()
             let v = dice8(mut a.b, AV_SEGMENT + ctx * 8)
             let most = a.f.last_segment + 1
             let got = if want == 0 { v }
@@ -130,7 +196,7 @@ priv fn Dice.step(mut b: Dice, at: u64) -> i64 {
 @overflow(wrap)
 priv fn Av1.read_deltas(mut a: Av1, wl: u64, hl: u64) {
     let all: u64 = if a.r.big { 5 } else { 4 }
-    if !a.fresh || wl == all && hl == all && a.p.skip { return }
+    if a.delta == DeltaGate.Done || wl == all && hl == all && a.p.skip { return }
     let v = a.b.step(AV_DELTA_Q)
     if v != 0 { a.q = std.num.min<i64>(std.num.max<i64>(a.q + v * (1i64 << a.f.delta_q_step), 1), 255) }
     if !a.f.delta_lf { return }
@@ -144,8 +210,8 @@ priv fn Av1.read_deltas(mut a: Av1, wl: u64, hl: u64) {
 @overflow(wrap)
 fn Av1.read_modes(mut a: Av1, wl: u64, hl: u64) {
     let at = a.p.row * a.f.cols + a.p.col
-    let up = if a.p.up { AV_NEAR_MODE[a.cells[at - a.f.cols].mode].to_u64() } else { 0 }
-    let left = if a.p.left { AV_NEAR_MODE[a.cells[at - 1].mode].to_u64() } else { 0 }
+    let up = if a.p.near.up { AV_NEAR_MODE[a.cells[at - a.f.cols].mode].to_u64() } else { 0 }
+    let left = if a.p.near.left { AV_NEAR_MODE[a.cells[at - 1].mode].to_u64() } else { 0 }
     a.p.mode = dice13(mut a.b, AV_KEY_MODE + (up * 5 + left) * 13)
     let some = wl + hl >= 2
     if some && a.p.mode >= 1 && a.p.mode <= 8 { a.p.angle = dice7(mut a.b, AV_ANGLE + (a.p.mode - 1) * 7).to_i64() - 3 }
@@ -170,8 +236,8 @@ priv fn Av1.known_colours(a: Av1, colour: u64) -> Vec<u16> {
     let at = a.p.row * a.f.cols + a.p.col
     let out: Vec<u16> = []
     let (n, m): (u64, u64) = (0, 0)
-    if a.p.up && a.p.row % 16 != 0 { let c = a.cells[at - a.f.cols]; n = (if colour == 0 { c.pal } else { c.pal_uv }).to_u64() }
-    if a.p.left { let c = a.cells[at - 1]; m = (if colour == 0 { c.pal } else { c.pal_uv }).to_u64() }
+    if a.p.near.up && a.p.row % 16 != 0 { let c = a.cells[at - a.f.cols]; n = (if colour == 0 { c.pal } else { c.pal_uv }).to_u64() }
+    if a.p.near.left { let c = a.cells[at - 1]; m = (if colour == 0 { c.pal } else { c.pal_uv }).to_u64() }
     let (i, j): (u64, u64) = (0, 0)
     while i < n || j < m {
         let up = if i < n { a.pal_above[a.p.col * 16 + colour * 8 + i].to_u64() } else { 65536 }
@@ -188,7 +254,7 @@ priv fn Av1.read_palettes(mut a: Av1, kind: u64) {
     let at = a.p.row * a.f.cols + a.p.col
     a.pal = [0u16; 24]
     if a.p.mode == 0 {
-        let ctx: u64 = (if a.p.up && a.cells[at - a.f.cols].pal > 0 { 1 } else { 0 }) + (if a.p.left && a.cells[at - 1].pal > 0 { 1 } else { 0 })
+        let ctx: u64 = (if a.p.near.up && a.cells[at - a.f.cols].pal > 0 { 1 } else { 0 }) + (if a.p.near.left && a.cells[at - 1].pal > 0 { 1 } else { 0 })
         if a.b.yes(AV_PAL_ON + (kind * 3 + ctx) * 2) { a.p.pal = dice7(mut a.b, AV_PAL_SIZE + kind * 7) + 2; a.read_colours(0, a.p.pal) }
     }
     if a.p.uv && a.p.uv_mode == 0 && a.b.yes(AV_PAL_ON_UV + (if a.p.pal > 0 { 2 } else { 0u64 })) {
@@ -292,14 +358,14 @@ priv fn av1_map(mut b: Dice, mut map: Vec<u8>, n: u64, odds: u64, w: u64, h: u64
 priv fn Av1.near_tx(a: Av1, row: u64, col: u64, up: bool) -> u64 {
     if up {
         if row == a.p.row {
-            if !a.p.up { return 64 }
+            if !a.p.near.up { return 64 }
             let c = a.cells[(row - 1) * a.f.cols + col]
             if c.skip && c.copy { return 4u64 << AV_W[c.size] }
         }
         return 1u64 << AV_TW[a.txs[(row - 1) * a.f.cols + col]]
     }
     if col == a.p.col {
-        if !a.p.left { return 64 }
+        if !a.p.near.left { return 64 }
         let c = a.cells[row * a.f.cols + col - 1]
         if c.skip && c.copy { return 4u64 << AV_H[c.size] }
     }
@@ -329,8 +395,8 @@ priv fn Av1.read_tx(mut a: Av1, wl: u64, hl: u64) {
     if !a.p.exact && a.p.size > 0 && a.f.pick_tx && (!a.p.skip || !a.p.copy) {
         let (w, h) = (1u64 << AV_TW[most], 1u64 << AV_TH[most])
         let (up, left): (u64, u64) = (0, 0)
-        if a.p.up { let c = a.cells[(row - 1) * a.f.cols + col]; up = if c.copy { 4u64 << AV_W[c.size] } else { a.near_tx(row, col, true) } }
-        if a.p.left { let c = a.cells[row * a.f.cols + col - 1]; left = if c.copy { 4u64 << AV_H[c.size] } else { a.near_tx(row, col, false) } }
+        if a.p.near.up { let c = a.cells[(row - 1) * a.f.cols + col]; up = if c.copy { 4u64 << AV_W[c.size] } else { a.near_tx(row, col, true) } }
+        if a.p.near.left { let c = a.cells[row * a.f.cols + col - 1]; left = if c.copy { 4u64 << AV_H[c.size] } else { a.near_tx(row, col, false) } }
         let ctx: u64 = (if up >= w { 1 } else { 0 }) + (if left >= h { 1 } else { 0 })
         let depth = AV_DEPTH[a.p.size]
         let n = if depth == 4 { dice3(mut a.b, AV_TX64 + ctx * 3) } else if depth == 3 { dice3(mut a.b, AV_TX32 + ctx * 3) } else if depth == 2 { dice3(mut a.b, AV_TX16 + ctx * 3) } else { dice2(mut a.b, AV_TX8 + ctx * 2) }
@@ -427,10 +493,10 @@ priv fn Av1.find_source(mut a: Av1) fails { Error } {
     let found: Vec<(i64, i64, u64)> = []
     a.votes(1, true, mut found)
     a.votes(1, false, mut found)
-    if std.num.max<u64>(p.bw, p.bh) <= 16 && p.up && p.col + p.bw < a.c1 && a.cells[(p.row - 1) * a.f.cols + p.col + p.bw].size < 255 { let _ = a.vote(p.row - 1, p.col + p.bw, 4, mut found) }
+    if std.num.max<u64>(p.bw, p.bh) <= 16 && p.near.up && p.col + p.bw < a.c1 && a.cells[(p.row - 1) * a.f.cols + p.col + p.bw].size < 255 { let _ = a.vote(p.row - 1, p.col + p.bw, 4, mut found) }
     let near = found.len()
     for i in 0..near { found[i].2 += 640 }
-    if p.up && p.left { let _ = a.vote(p.row - 1, p.col - 1, 4, mut found) }
+    if p.near.up && p.near.left { let _ = a.vote(p.row - 1, p.col - 1, 4, mut found) }
     a.votes(3, true, mut found)
     a.votes(3, false, mut found)
     if p.bh > 1 { a.votes(5, true, mut found) }
@@ -569,10 +635,10 @@ priv fn Av1.wave_block(mut a: Av1, c: u64, tx: u64, x: u64, y: u64) fails { Erro
             op.pal_from = pfrom.to_u32()
             op.map_from = mfrom.to_u32()
         } else {
-            let left = x > 0 || (if c == 0 { a.p.left } else { a.p.left_uv })
-            let up = y > 0 || (if c == 0 { a.p.up } else { a.p.up_uv })
-            let up_right = (a.done[row] & (1u64 << (col + w4 + 1))) != 0
-            let down_left = (a.done[row + h4 + 1] & (1u64 << col)) != 0
+            let left = x > 0 || (if c == 0 { a.p.near.left } else { a.p.near.left_uv })
+            let up = y > 0 || (if c == 0 { a.p.near.up } else { a.p.near.up_uv })
+            let up_right = a.done.has(row, col + w4 + 1)
+            let down_left = a.done.has(row + h4 + 1, col)
             let uv_mode = a.p.uv_mode
             let mode = if c == 0 { a.p.mode } else if uv_mode == 13 { 0 } else { uv_mode }
             let filter = if c == 0 { a.p.filter } else { 5 }
@@ -594,8 +660,7 @@ priv fn Av1.wave_block(mut a: Av1, c: u64, tx: u64, x: u64, y: u64) fails { Erro
     }
     if !a.p.skip { a.read_wave(c, tx, x4, y4, mut op)? }
     a.ops.push(op)
-    let ready = ((1u64 << w4) - 1) << (col + 1)
-    for j in 0..h4 { a.done[row + j + 1] |= ready }
+    a.done.cover(row, h4, col, w4)
     // mark_tx already records the luma transform sizes. Both chroma planes
     // share one map, and only the loop filter needs it.
     if c != 1 || a.seam_uv.len() == 0 { return }
@@ -620,15 +685,15 @@ priv fn Av1.near_smooth(a: Av1, c: u64) -> bool {
     let (row, col) = (a.p.row, a.p.col)
     if c == 0 {
         let at = row * a.f.cols + col
-        return a.p.up && av1_is_smooth(a.cells[at - a.f.cols].mode) || a.p.left && av1_is_smooth(a.cells[at - 1].mode)
+        return a.p.near.up && av1_is_smooth(a.cells[at - a.f.cols].mode) || a.p.near.left && av1_is_smooth(a.cells[at - 1].mode)
     }
     let (sx, sy) = (a.r.sx, a.r.sy)
-    if a.p.up_uv {
+    if a.p.near.up_uv {
         let y = row - 1 - (if sy == 1 && row % 2 == 1 { 1 } else { 0 })
         let x = col + (if sx == 1 && col % 2 == 0 { 1 } else { 0 })
         if av1_is_smooth(a.cells[y * a.f.cols + x].uv) { return true }
     }
-    if !a.p.left_uv { return false }
+    if !a.p.near.left_uv { return false }
     let x = col - 1 - (if sx == 1 && col % 2 == 1 { 1 } else { 0 })
     let y = row + (if sy == 1 && row % 2 == 0 { 1 } else { 0 })
     av1_is_smooth(a.cells[y * a.f.cols + x].uv)
@@ -737,7 +802,7 @@ priv fn Av1.read_wave(mut a: Av1, c: u64, tx: u64, x4: u64, y4: u64, mut op: Op)
         op.q = q.to_u8()
         op.coef_from = a.coeffs.len().to_u32()
         let w = Band { tx, kind, size, colour, ctx }
-        let got = av1_strengths(mut a.b, mut a.coded, mut a.coeffs, a.scans[tx], mut w)?
+        let got = av1_strengths(mut a.b, mut a.coeff_near, mut a.coeffs, a.scans[tx], mut w)?
         sum = got.0
         dc = got.1
         op.flags = op.flags | 128
@@ -777,6 +842,23 @@ priv fn Av1.read_wave(mut a: Av1, c: u64, tx: u64, x4: u64, y4: u64, mut op: Op)
     }
 }
 
+/// Which transform basis predicts coefficient magnitudes.
+@derive(Copy, Eq)
+enum CoeffClass { Dct, Adst, Flip }
+
+@inline(always) @overflow(wrap)
+priv fn CoeffClass.of(kind: u64) -> CoeffClass {
+    if kind < 10 { CoeffClass.Dct } else if kind % 2 == 1 { CoeffClass.Adst } else { CoeffClass.Flip }
+}
+
+@inline(always) @overflow(wrap)
+priv fn CoeffClass.index(c: CoeffClass) -> u64 {
+    match c { CoeffClass.Dct => 0, CoeffClass.Adst => 1, CoeffClass.Flip => 2 }
+}
+
+/// Scratch context for coefficient magnitudes: packed neighbour levels by scan position.
+struct CoeffNear { cells: Vec<u8> = [] }
+
 /// The waves of one block.
 @derive(Copy)
 struct Band { tx: u64, kind: u64, size: u64, colour: u64, ctx: u64, count: u64 = 0 }
@@ -790,30 +872,31 @@ struct Swell {
 
 /// Reads how strong each wave is, from fine to coarse. Returns their sum, and the sign of the first.
 @overflow(wrap)
-priv fn av1_strengths(mut b: Dice, mut near: Vec<u8>, mut coeffs: Vec<u32>, scan: [u32], mut w: Band) -> (u64, u8) fails { Error } {
+priv fn av1_strengths(mut b: Dice, mut near: CoeffNear, mut coeffs: Vec<u32>, scan: [u32], mut w: Band) -> (u64, u8) fails { Error } {
     let (tw, th) = (std.num.min<u64>(AV_TW[w.tx].to_u64(), 5), std.num.min<u64>(AV_TH[w.tx].to_u64(), 5))
     let (wide, high) = (std.num.min<u64>(1u64 << tw, 32), std.num.min<u64>(1u64 << th, 32))
-    let nv = near.slice_mut(0, 1332)
-    let class: u64 = if w.kind < 10 { 0 } else if w.kind % 2 == 1 { 1 } else { 2 }
-    let sv = scan[class * wide * high..(class + 1) * wide * high]
+    let nv = near.cells.slice_mut(0, 1332)
+    let class = CoeffClass.of(w.kind)
+    let ci = class.index()
+    let sv = scan[ci * wide * high..(ci + 1) * wide * high]
     let col = std.num.min<u64>(w.colour, 1)
     let sz = std.num.min<u64>(w.size, 4)
     let base = sz * 2 + col
     // How many there are.
     let k = tw + th - 4
     let n = k + 5
-    let at = [AV_EOB16, AV_EOB32, AV_EOB64, AV_EOB128, AV_EOB256, AV_EOB512, AV_EOB1024][k] + (if k < 5 { col * 2 + (if class == 0 { 0 } else { 1 }) } else { col }) * n
+    let at = [AV_EOB16, AV_EOB32, AV_EOB64, AV_EOB128, AV_EOB256, AV_EOB512, AV_EOB1024][k] + (if k < 5 { col * 2 + (if class == CoeffClass.Dct { 0 } else { 1 }) } else { col }) * n
     let bytes = b.d.view_of()[0..b.end]
     let learn = b.learn
-    let arc = Arc { v: b.v, have: b.have, range: b.range, at: b.at }
+    let arc = Arc.of(b)
     let og = b.odds.slice_mut(at, at + n)
-    let group = av1_arc_pick(mut arc, mut og, bytes, n, learn) + 1
+    let group = arc.choose(mut og, bytes, n, learn) + 1
     let count = if group < 2 { group } else { (1u64 << (group - 2)) + 1 }
     let od = b.odds.slice_mut(AV_EOB_EXTRA, AV_EOB_EXTRA + 2832)
     let g = std.num.min<u64>(group, 11)
     if group >= 3 {
-        if av1_arc2_at(mut arc, mut od, (base * 9 + g - 3) * 2, bytes, learn) == 1 { count += 1u64 << (group - 3) }
-        for i in 1..group - 2 { if av1_arc_bit(mut arc, bytes) == 1 { count += 1u64 << (group - 3 - i) } }
+        if arc.choose2(mut od, (base * 9 + g - 3) * 2, bytes, learn) == 1 { count += 1u64 << (group - 3) }
+        for i in 1..group - 2 { if arc.bit(bytes) == 1 { count += 1u64 << (group - 3 - i) } }
     }
     let wh = wide * high
     if count > wh { fail av1_damaged() }
@@ -822,7 +905,7 @@ priv fn av1_strengths(mut b: Dice, mut near: Vec<u8>, mut coeffs: Vec<u32>, scan
     let more = 1992 + (std.num.min<u64>(sz, 3) * 2 + col) * 84
     let i = count - 1
     let c0: u64 = if i == 0 { 0 } else if i <= wh / 8 { 1 } else if i <= wh / 4 { 2 } else { 3 }
-    let last = av1_arc3_at(mut arc, mut od, 192 + base * 12 + c0 * 3, bytes, learn) + 1
+    let last = arc.choose3(mut od, 192 + base * 12 + c0 * 3, bytes, learn) + 1
     if last > 2 {
         let off = more + std.num.min<u64>(sv[i].to_u64() >> 27, 14) * 4
         last = av1_level_more(mut arc, mut od, off, bytes, learn, last)
@@ -831,14 +914,18 @@ priv fn av1_strengths(mut b: Dice, mut near: Vec<u8>, mut coeffs: Vec<u32>, scan
     else {
         for k in 0..36 * (high + 4) { nv[k] = 0 }
         nv[((sv[i] >> 10) & 2047).to_u64()] = last.to_u8() | (std.num.min<u8>(3, last.to_u8()) << 4)
-        let (a1, a2, a3): (u64, u64, u64) = if class == 0 { (37, 2, 72) } else if class == 1 { (2, 3, 4) } else { (72, 108, 144) }
+        let (a1, a2, a3): (u64, u64, u64) = match class {
+            CoeffClass.Dct => (37, 2, 72),
+            CoeffClass.Adst => (2, 3, 4),
+            CoeffClass.Flip => (72, 108, 144),
+        }
         while i > 0 {
             i -= 1
             let code = sv[i].to_u64()
             let o = std.num.min<u64>((code >> 10) & 2047, 1147)
             let mag = (nv[o + 1] >> 4).to_u64() + (nv[o + 36] >> 4).to_u64() + (nv[o + a1] >> 4).to_u64() + (nv[o + a2] >> 4).to_u64() + (nv[o + a3] >> 4).to_u64()
-            let ctx = if i == 0 && class == 0 { 0u64 } else { std.num.min<u64>((mag + 1) >> 1, 4) + ((code >> 21) & 63) }
-            let level = av1_arc4_at(mut arc, mut od, 312 + base * 168 + std.num.min<u64>(ctx, 41) * 4, bytes, learn)
+            let ctx = if i == 0 && class == CoeffClass.Dct { 0u64 } else { std.num.min<u64>((mag + 1) >> 1, 4) + ((code >> 21) & 63) }
+            let level = arc.choose4(mut od, 312 + base * 168 + std.num.min<u64>(ctx, 41) * 4, bytes, learn)
             if level > 2 {
                 let sum = (nv[o + 1] & 15).to_u64() + (nv[o + 36] & 15).to_u64() + (nv[o + a1] & 15).to_u64()
                 let mg = std.num.min<u64>((sum + 1) >> 1, 6) + (code >> 27)
@@ -853,13 +940,13 @@ priv fn av1_strengths(mut b: Dice, mut near: Vec<u8>, mut coeffs: Vec<u32>, scan
     let dc_at = 180 + (col * 3 + std.num.min<u64>(w.ctx, 2)) * 2
     let l0 = (nv[0] & 15u8).to_u64()
     if l0 != 0 {
-        let minus = av1_arc2_at(mut arc, mut od, dc_at, bytes, learn) == 1
+        let minus = arc.choose2(mut od, dc_at, bytes, learn) == 1
         dc = if minus { 1 } else { 2 }
         let lv = l0
         if lv > 14 {
             let n: u64 = 1
-            while av1_arc_bit(mut arc, bytes) == 0 { n += 1; if n > 20 { fail av1_damaged() } }
-            lv = ((1u64 << (n - 1)) | av1_arc_even(mut arc, bytes, n - 1)) + 14
+            while arc.bit(bytes) == 0 { n += 1; if n > 20 { fail av1_damaged() } }
+            lv = ((1u64 << (n - 1)) | arc.even(bytes, n - 1)) + 14
         }
         lv &= 0xFFFFF
         sum += lv
@@ -869,28 +956,25 @@ priv fn av1_strengths(mut b: Dice, mut near: Vec<u8>, mut coeffs: Vec<u32>, scan
         let code = sv[i].to_u64()
         let lv = (nv[(code >> 10) & 2047] & 15u8).to_u64()
         if lv == 0 { continue }
-        let minus = av1_arc_bit(mut arc, bytes)
+        let minus = arc.bit(bytes)
         if lv > 14 {
             let n: u64 = 1
-            while av1_arc_bit(mut arc, bytes) == 0 { n += 1; if n > 20 { fail av1_damaged() } }
-            lv = ((1u64 << (n - 1)) | av1_arc_even(mut arc, bytes, n - 1)) + 14
+            while arc.bit(bytes) == 0 { n += 1; if n > 20 { fail av1_damaged() } }
+            lv = ((1u64 << (n - 1)) | arc.even(bytes, n - 1)) + 14
             lv &= 0xfffff
         }
         sum += lv
         coeffs.push(((lv << 11) | (minus << 10) | (code & 1023)).to_u32())
     }
-    b.v = arc.v
-    b.have = arc.have
-    b.range = arc.range
-    b.at = arc.at
+    b.store(arc)
     (std.num.min<u64>(sum, 63), dc)
 }
 
 @inline(always) @overflow(wrap)
-priv fn av1_level_more(mut arc: Arc, mut od: [u16], off: u64, bytes: [u8], learn: bool, lv: u64) -> u64 {
+priv fn av1_level_more(mut arc: Arc, mut od: [u16], off: u64, bytes: [u8], learn: DiceLearning, lv: u64) -> u64 {
     let level = lv
     for _ in 0..4u64 {
-        let v = av1_arc4_at(mut arc, mut od, off, bytes, learn)
+        let v = arc.choose4(mut od, off, bytes, learn)
         level += v
         if v < 3 { break }
     }

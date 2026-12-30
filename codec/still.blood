@@ -1,5 +1,13 @@
 namespace coverslip_codec
 
+@derive(Copy, Eq)
+priv enum DcPhotoProbe {
+    NotPhoto,
+    TooLarge,
+    Failed(u32),
+    Opened,
+}
+
 // Blood returns owned straight RGBA. Convert once, directly into the bitmap that will be
 // resampled for all subsequent views; no extra full-frame BGRA staging allocation.
 priv fn dc_image_error(err: image.Error) -> u32 {
@@ -13,7 +21,7 @@ priv fn dc_image_error(err: image.Error) -> u32 {
 priv fn dc_decode_jpeg(s: DcSource, eighths: u32, mut out: u64, wic: u64) -> u32 needs { DecodeApi, std.Unsafe } {
     let caps = image.Caps { max_pixels: DC_MAX_CACHED_PIXELS }
     let options = image.JpegOptions { scale: eighths }
-    let img = image.jpeg_decode_with(s.bytes, caps, options) catch { err => return dc_image_error(err) }
+    let img = image.jpeg_decode_with(dc_input_bytes(s), caps, options) catch { err => return dc_image_error(err) }
     let w = (s.raw_w.to_u64() * eighths.to_u64() + 7) / 8
     let h = (s.raw_h.to_u64() * eighths.to_u64() + 7) / 8
     if img.w.to_u64() != w || img.h.to_u64() != h { return DC_STATUS_MALFORMED }
@@ -23,28 +31,30 @@ priv fn dc_decode_jpeg(s: DcSource, eighths: u32, mut out: u64, wic: u64) -> u32
 priv fn dc_fill_blood(s: DcSource, mut out: u64, wic: u64) -> u32 needs { DecodeApi, std.tasks.Tasks, std.Unsafe } {
     if s.format == DC_FORMAT_JXL {
         let rgba: Vec<u8> = []
-        let status = dc_codec_status(pic_jxl_decode(s.bytes, dc_pixels(s) * 4, mut rgba))
+        let status = dc_codec_status(pic_jxl_decode(dc_input_bytes(s), dc_pixels(s) * 4, mut rgba))
         if status != DC_STATUS_OK { return status }
         return dc_upload(wic, s.raw_w, s.raw_h, rgba, mut out)
     }
-    let img = image.decode(s.bytes, image.Caps { max_pixels: DC_MAX_CACHED_PIXELS }) catch { err => return dc_image_error(err) }
+    let img = image.decode(dc_input_bytes(s), image.Caps { max_pixels: DC_MAX_CACHED_PIXELS }) catch { err => return dc_image_error(err) }
     if img.w != s.raw_w || img.h != s.raw_h { return DC_STATUS_MALFORMED }
     dc_upload(wic, img.w, img.h, img.pixels, mut out)
 }
 
 // Keep the original axes for scaling. Render and save both apply the pending turn
 // together with the user's edits, without a second EXIF or colour conversion.
-priv fn dc_open_photo(mut s: DcSource, wic: u64) -> Option<u32> needs { DecodeApi, std.tasks.Tasks, std.Unsafe } {
-    let .Some(photo) = transfuse.open_photo(s.bytes) else { return .None }
+priv fn dc_open_photo(mut s: DcSource, wic: u64) -> DcPhotoProbe needs { DecodeApi, std.tasks.Tasks, std.Unsafe } {
+    let .Some(photo) = transfuse.open_photo(dc_input_bytes(s)) else { return DcPhotoProbe.NotPhoto }
     let transfuse.Photo { raster: pic, orientation } = photo
-    if pic.w.to_u64() * pic.h.to_u64() > DC_MAX_CACHED_PIXELS { return .Some(DC_STATUS_TOO_LARGE) }
-    let result = dc_upload(wic, pic.w, pic.h, pic.pixels, mut s.view)
-    if result == DC_STATUS_OK {
-        s.raw_w = pic.w
-        s.raw_h = pic.h
-        s.orientation = orientation
-        s.edit = wire.unedited(dc_width(s), dc_height(s))
-        s.bytes = []
-    }
-    .Some(result)
+    if pic.w.to_u64() * pic.h.to_u64() > DC_MAX_CACHED_PIXELS { return DcPhotoProbe.TooLarge }
+    let bitmap = 0u64
+    let result = dc_upload(wic, pic.w, pic.h, pic.pixels, mut bitmap)
+    if result != DC_STATUS_OK { return DcPhotoProbe.Failed(result) }
+    dc_view_own(mut s.view, bitmap, 8u32)
+    s.raw_w = pic.w
+    s.raw_h = pic.h
+    s.orientation = orientation
+    s.edit = wire.unedited(dc_width(s), dc_height(s))
+    s.state = DcSourceState.Photo
+    dc_input_clear(mut s)
+    DcPhotoProbe.Opened
 }

@@ -1,118 +1,233 @@
 namespace coverslip
 
+enum DocumentSource {
+    None,
+    File { path: str },
+    Clipboard { path: str },
+}
+
+@derive(Copy)
+enum EditChange {
+    Append { edit: wire.Edit },
+    Seek { index: u64 },
+}
+
+@derive(Copy)
+enum DocumentPhase {
+    Empty,
+    Opening,
+    Ready,
+    Editing { change: EditChange },
+    Restoring,
+    Failed { status: u32 },
+}
+
+struct EditHistory {
+    entries: Vec<wire.Edit> = []
+    cursor: u64 = 0
+}
+
+fn current_edit(h: EditHistory) -> wire.Edit { h.entries[h.cursor] }
+
+priv fn proposed_edit(h: EditHistory, change: EditChange) -> wire.Edit {
+    match change {
+        .Append(edit) => edit,
+        .Seek(index) => h.entries[index],
+    }
+}
+
+// Only a successful render may move the cursor or destroy the redo branch.
+priv fn commit_edit(mut h: EditHistory, change: EditChange) {
+    match change {
+        .Append(edit) => {
+            h.entries.truncate(h.cursor + 1)
+            h.entries.push(edit)
+            h.cursor += 1
+        },
+        .Seek(index) => { h.cursor = index },
+    }
+}
+
+enum ViewerAction {
+    Invoke { id: u32 },
+    Drop { path: str },
+    Close,
+}
+
 struct Viewer {
     v: ViewState = ViewState {}
     loader: Loader = Loader {}
-    path: str = ""
-    temporary: bool = false
+    source: DocumentSource = .None
+    phase: DocumentPhase = .Empty
     generation: u64 = 0
-    history: Vec<wire.Edit> = []
-    current: u64 = 0
-    drag: WindowPoint = WindowPoint {}
-    selecting: bool = false
-    slideshow: bool = false
-    fullscreen: bool = false
+    history: EditHistory = EditHistory {}
+    deferred: std.VecDeque<ViewerAction> = std.VecDeque.new<ViewerAction>()
+    gesture: Gesture = .Idle
+    slides: Slideshow = .Off
+    frame: FrameClock = .Stopped
+    mode: WindowMode = .Windowed
     menu: u64 = 0
-    cloaked: bool = false
-    placement: Placement = Placement {}
+    life: WindowLife = .Creating
 }
 
-priv fn forget_temporary(mut s: Viewer) needs { MainApi } {
-    if s.temporary { let _ = MainApi.delete_file(wire.wide(s.path)) }
-    s.temporary = false
+fn source_path(s: Viewer) -> view str {
+    match s.source {
+        .None => "",
+        .File(path) => path,
+        .Clipboard(path) => path,
+    }
 }
 
-priv fn open_file(mut s: Viewer, path: str, temporary: bool) needs { MainApi, Client, LoaderApi, View, std.Unsafe } {
-    if path != s.path { forget_temporary(mut s) }
-    s.temporary = temporary || s.temporary
-    s.path = path.clone()
-    let _ = MainApi.cancel(s.v.hwnd, FRAME_TIMER)
+priv fn release_source(mut s: Viewer) needs { MainApi } {
+    if s.source is .Clipboard(path) { let _ = MainApi.delete_file(wire.wide(path)) }
+    s.source = .None
+}
+
+priv fn reset_document(mut s: Viewer) needs { MainApi } {
+    stop_frames(mut s)
+    end_gesture(mut s)
+    s.v.selection = .None
+    s.v.pending = LayerRequests {}
+    s.history.entries.clear()
+    s.history.cursor = 0
+}
+
+priv fn open_file(mut s: Viewer, move path: str, temporary: bool) needs { MainApi, Client, LoaderApi, View, std.Unsafe } {
+    if path != source_path(s) { release_source(mut s) }
+    reset_document(mut s)
+    s.phase = .Opening
     s.generation = loader_load(mut s.loader, path, view_size(s.v.hwnd))
-    // Don't allow an edit intended for the next file to be applied to the previous one.
-    s.history.clear()
-    s.current = 0
+    s.source = if temporary || s.source is .Clipboard(_) { .Clipboard(move path) } else { .File(move path) }
+    if s.source is .Clipboard(_) { stop_slides(mut s) }
+    else if s.slides != .Off { wait_for_slide(mut s) }
 }
 
-priv fn open_or_clear(mut s: Viewer, path: str) needs { MainApi, Client, LoaderApi, View, std.Unsafe } {
-    if path != "" { open_file(mut s, path, false); return }
-    forget_temporary(mut s)
-    s.path = ""
-    s.history.clear()
-    s.generation = 0
+priv fn open_or_clear(mut s: Viewer, move path: str) needs { MainApi, Client, LoaderApi, View, std.Unsafe } {
+    if path != "" { open_file(mut s, move path, false); return }
+    stop_slides(mut s)
+    release_source(mut s)
+    reset_document(mut s)
+    s.phase = .Empty
     view_clear(mut s.v)
-    s.v.width = 0
-    s.v.height = 0
-    s.v.status = 0
-    let _ = MainApi.cancel(s.v.hwnd, FRAME_TIMER)
     let _ = MainApi.title(s.v.hwnd, wire.wide("Coverslip"))
 }
 
 priv fn dirty(s: Viewer) -> bool {
-    s.history.len() > 0 && (s.temporary || s.history[s.current] != s.history[0])
+    !s.history.entries.is_empty() && (s.source is .Clipboard(_) || current_edit(s.history) != s.history.entries[0])
 }
 
-priv fn display_name(s: Viewer) -> str { if s.temporary { "Clipboard" } else { name_of(s.path) } }
+priv fn display_name(s: Viewer) -> str {
+    match s.source {
+        .Clipboard(_) => "Clipboard",
+        .File(path) => name_of(path),
+        .None => "",
+    }
+}
 
 priv fn update_title(s: Viewer) needs { MainApi } {
     let text = if dirty(s) { "*" } else { "" }
     text.push(display_name(s))
     if s.v.width != 0 { text.push(" - ${s.v.width} x ${s.v.height}") }
-    let r = s.v.selection
-    if r.w != 0 { text.push(" - selected ${r.w} x ${r.h}") }
+    if s.v.selection is .Some(r) { text.push(" - selected ${r.w} x ${r.h}") }
     text.push(" - Coverslip")
     let _ = MainApi.title(s.v.hwnd, wire.wide(text))
+}
+
+priv fn finish_edit(mut s: Viewer, success: bool) -> bool {
+    match s.phase {
+        .Editing(change) => {
+            if !success {
+                s.phase = .Restoring
+                return false
+            }
+            commit_edit(mut s.history, change)
+        },
+        .Restoring => {},
+        _ => return false,
+    }
+    s.phase = .Ready
+    true
 }
 
 priv fn accept_image(mut s: Viewer, result: LoaderResult) needs { MainApi, View, Client, LoaderApi, std.Unsafe } {
     let overview = result.overview
     let detail = result.detail
-    if result.generation != s.generation || (result.status != 0 && !result.opened && s.v.overview.pixels.data != 0) {
+    if result.generation != s.generation || s.phase is .Empty {
         pixels_free(mut overview)
         pixels_free(mut detail)
         return
     }
-    if result.opened || result.edited || result.status != 0 {
+    let install_detail = finish_requests(mut s.v, result)
+    let opened = result.kind == .Open
+    let edited = result.kind == .Edit
+    if edited && !finish_edit(mut s, result.status == 0) {
+        // Re-synchronize the worker with the pixels still on screen. Never
+        // recursively retry a failed restoration.
+        if s.phase is .Restoring {
+            let confirmed = current_edit(s.history)
+            s.generation = loader_edit(mut s.loader, confirmed, view_size(s.v.hwnd))
+            let _ = MainApi.beep(48)
+        }
+        pixels_free(mut overview)
+        pixels_free(mut detail)
+        return
+    }
+    if !opened && result.status != 0 {
+        if result.kind == .Frame { stop_frames(mut s) }
+        pixels_free(mut overview)
+        pixels_free(mut detail)
+        return
+    }
+    if opened {
+        reset_document(mut s)
+        if result.status == 0 {
+            s.history.entries.push(wire.unedited(result.width, result.height))
+            s.phase = .Ready
+        } else {
+            s.phase = .Failed(result.status)
+        }
+    }
+    if opened || edited {
         view_clear(mut s.v)
-        s.v.status = result.status
-        s.v.width = if result.status == 0 { result.width } else { 0 }
-        s.v.height = if result.status == 0 { result.height } else { 0 }
-        if result.opened {
-            s.history.clear()
-            s.current = 0
-            if result.status == 0 { s.history.push(wire.unedited(result.width, result.height)) }
+        if result.status == 0 {
+            s.v.width = result.width
+            s.v.height = result.height
         }
     }
     if overview.data != 0 {
         pixels_free(mut s.v.overview.pixels)
         s.v.overview = Layer { pixels: overview, r#region: wire.Region { w: s.v.width, h: s.v.height } }
     }
-    if detail.data != 0 && !s.v.fit {
+    if detail.data != 0 && install_detail && !opened && !edited {
         pixels_free(mut s.v.detail.pixels)
         s.v.detail = Layer { pixels: detail, r#region: result.r#region }
     } else { pixels_free(mut detail) }
-    if result.delay_ms > 0 { let _ = MainApi.timer(s.v.hwnd, FRAME_TIMER, result.delay_ms, 0) }
-    view_changed(mut s.v, mut s.loader)
-    if result.opened {
-        view_paint(s.v, s.path)
-        reveal(mut s)
-        if s.slideshow { let _ = MainApi.timer(s.v.hwnd, SLIDE_TIMER, 5000, 0) }
+    if result.kind != .Work {
+        schedule_frame(mut s, result.delay_ms)
+        view_changed(mut s.v, mut s.loader)
     }
-    if result.opened || result.edited { update_title(s) }
+    if opened {
+        view_paint(s.v, s.phase)
+        reveal(mut s)
+        if s.slides != .Off { arm_slides(mut s) }
+    }
+    if opened || edited { update_title(s) }
 }
 
-priv fn show_edit(mut s: Viewer, index: u64) needs { MainApi, View, LoaderApi, Client, std.Unsafe } {
-    s.current = index
-    let _ = MainApi.cancel(s.v.hwnd, FRAME_TIMER)
-    s.v.selection = wire.Region {}
-    s.generation = loader_edit(mut s.loader, s.history[index], view_size(s.v.hwnd))
+priv fn show_edit(mut s: Viewer, change: EditChange) needs { MainApi, View, LoaderApi } {
+    let e = proposed_edit(s.history, change)
+    stop_frames(mut s)
+    end_gesture(mut s)
+    s.phase = .Editing(change)
+    s.v.pending = LayerRequests {}
+    s.generation = loader_edit(mut s.loader, e, view_size(s.v.hwnd))
 }
 
-priv fn apply_edit(mut s: Viewer, e: wire.Edit) needs { MainApi, View, LoaderApi, Client, std.Unsafe } {
-    if e == s.history[s.current] { return }
-    if !wire.valid_edit(e, s.history[0].width, s.history[0].height) { let _ = MainApi.beep(48); return }
-    s.history.truncate(s.current + 1)
-    s.history.push(e)
-    show_edit(mut s, s.current + 1)
+priv fn apply_edit(mut s: Viewer, e: wire.Edit) needs { MainApi, View, LoaderApi } {
+    if e == current_edit(s.history) { return }
+    let original = s.history.entries[0]
+    if !wire.valid_edit(e, original.width, original.height) { let _ = MainApi.beep(48); return }
+    show_edit(mut s, .Append(e))
 }
 
 priv fn quality() -> u32 needs { MainApi } {
@@ -123,12 +238,12 @@ priv fn quality() -> u32 needs { MainApi } {
 }
 
 priv fn save_image(mut s: Viewer, ask: bool) -> bool needs { MainApi, View, Files, Dialogs, LoaderApi, Client, std.Unsafe } {
-    let e = s.history[s.current]
-    let original = s.history[0]
-    let format = save_format(s.path)
+    let e = current_edit(s.history)
+    let original = s.history.entries[0]
+    let format = save_format(source_path(s))
     // A WebP or TIFF can contain more frames than the one being saved.
-    let choice = if ask || s.temporary || format == 0 || format == 3 || format == 4 {
-        let path = if s.temporary { "" } else { s.path.clone() }
+    let choice = if ask || s.source is .Clipboard(_) || format == 0 || format == 3 || format == 4 {
+        let path = if s.source is .Clipboard(_) { "" } else { source_path(s).to_owned() }
         let picked = ask_save(s.v.hwnd, path, quality())
         if picked.path == "" { return false }
         if picked.format == 1 {
@@ -138,7 +253,7 @@ priv fn save_image(mut s: Viewer, ask: bool) -> bool needs { MainApi, View, File
         picked
     } else {
         let only_turned = e == wire.turned(original, original.width, original.height, e.orientation)
-        SaveChoice { path: s.path.clone(), format, quality: if only_turned { 100 } else { quality() } }
+        SaveChoice { path: source_path(s).to_owned(), format, quality: if only_turned { 100 } else { quality() } }
     }
     let cursor = MainApi.set_cursor(MainApi.cursor(0, 32514))
     let output = new_output(choice.path)
@@ -150,22 +265,22 @@ priv fn save_image(mut s: Viewer, ask: bool) -> bool needs { MainApi, View, File
         let _ = MainApi.message(s.v.hwnd, wire.wide("Couldn't save ${choice.path}"), wire.wide("Coverslip"), 16)
         return false
     }
-    open_file(mut s, choice.path, false)
+    open_file(mut s, move choice.path, false)
     true
 }
 
 priv fn may_leave(mut s: Viewer) -> bool needs { MainApi, View, Files, Dialogs, LoaderApi, Client, std.Unsafe } {
     if !dirty(s) { return true }
     match ask_unsaved(s.v.hwnd, display_name(s)) {
-        1 => save_image(mut s, false),
-        2 => true,
-        _ => false,
+        .Save => save_image(mut s, false),
+        .Discard => true,
+        .Cancel => false,
     }
 }
 
 priv fn copy_selection(mut s: Viewer) needs { MainApi, Clipboard, Client, LoaderApi, std.Unsafe } {
-    let e = s.history[s.current]
-    let part = if s.v.selection.w > 0 { s.v.selection } else { wire.Region { w: e.width, h: e.height } }
+    let e = current_edit(s.history)
+    let part = s.v.selection ?? wire.Region { w: e.width, h: e.height }
     let cursor = MainApi.set_cursor(MainApi.cursor(0, 32514))
     let p = Pixels {}
     let png = loader_copy(mut s.loader, part, mut p)
@@ -209,59 +324,71 @@ priv fn enabled(s: Viewer, id: u32) -> bool needs { Clipboard, std.Unsafe } {
     if id == 0 { return false }
     if id == OPEN || id == FULL || id == EXIT || id == BATCH || id == DEFAULT_APPS { return true }
     if id == PASTE { return can_paste() }
-    if id == RELOAD { return s.path != "" }
-    if id == PREVIOUS || id == NEXT || id == DELETE || id == THUMBNAILS || id == SLIDES { return s.path != "" && !s.temporary }
-    if s.history.len() == 0 { return false }
-    if id == UNDO { return s.current > 0 }
-    if id == REDO { return s.current + 1 < s.history.len() }
-    if id == CROP || id == DESELECT { return s.v.selection.w != 0 }
+    if id == RELOAD { return !(s.source is .None) }
+    if id == SLIDES && s.slides != .Off { return true }
+    if id == DELETE { return s.source is .File(_) && s.phase is .Ready | .Failed(_) }
+    if id == PREVIOUS || id == NEXT || id == THUMBNAILS || id == SLIDES { return s.source is .File(_) }
+    if !(s.phase is .Ready) { return false }
+    if id == UNDO { return s.history.cursor > 0 }
+    if id == REDO { return s.history.cursor + 1 < s.history.entries.len() }
+    if id == CROP || id == DESELECT { return s.v.selection.is_some() }
     if id == SAVE { return dirty(s) }
     true
 }
 
 priv fn command(mut s: Viewer, id: u32) needs { MainApi, Files, Dialogs, Clipboard, Batch, Thumbs, View, LoaderApi, Client, std.Unsafe } {
+    if id == 0 { return }
+    if edit_pending(s) && id != SLIDES && id != FULL && id != EXIT {
+        s.deferred.push_back(.Invoke(id))
+        return
+    }
     if !enabled(s, id) { return }
     let hwnd = s.v.hwnd
     if id == OPEN {
         let path = pick_image(hwnd)
-        if path != "" && may_leave(mut s) { open_file(mut s, path, false) }
+        if path != "" && may_leave(mut s) { open_file(mut s, move path, false) }
     } else if id == SAVE || id == SAVE_AS { let _ = save_image(mut s, id == SAVE_AS) }
     else if id == COPY { copy_selection(mut s) }
     else if id == PASTE {
         if !may_leave(mut s) { return }
         let temporary = false
         let path = paste_image(hwnd, mut temporary)
-        if path != "" { open_file(mut s, path, temporary) } else { let _ = MainApi.beep(48) }
-    } else if id == UNDO { show_edit(mut s, s.current - 1) }
-    else if id == REDO { show_edit(mut s, s.current + 1) }
-    else if id == CROP { apply_edit(mut s, wire.cropped(s.history[s.current], s.v.selection)) }
-    else if id == RESIZE {
-        let e = s.history[s.current]
+        if path != "" { open_file(mut s, move path, temporary) } else { let _ = MainApi.beep(48) }
+    } else if id == UNDO { show_edit(mut s, .Seek(s.history.cursor - 1)) }
+    else if id == REDO { show_edit(mut s, .Seek(s.history.cursor + 1)) }
+    else if id == CROP {
+        if s.v.selection is .Some(r) { apply_edit(mut s, wire.cropped(current_edit(s.history), r)) }
+    } else if id == RESIZE {
+        let e = current_edit(s.history)
         let size = ask_size(hwnd, wire.Size { w: e.width, h: e.height })
         if size.w > 0 { apply_edit(mut s, wire.resized(e, size.w, size.h)) }
     } else if id == SELECT_ALL || id == DESELECT {
-        s.v.selection = if id == SELECT_ALL { wire.Region { w: s.v.width, h: s.v.height } } else { wire.Region {} }
+        s.v.selection = if id == SELECT_ALL { .Some(wire.Region { w: s.v.width, h: s.v.height }) } else { .None }
         let _ = MainApi.invalidate(hwnd, 0, 0)
         update_title(s)
     } else if id >= LEFT && id <= FLIP_V {
         let codes = [8u32, 6, 2, 4]
-        let original = s.history[0]
-        let e = wire.turned(s.history[s.current], original.width, original.height, codes[(id - LEFT).to_u64()])
+        let original = s.history.entries[0]
+        let e = wire.turned(current_edit(s.history), original.width, original.height, codes[(id - LEFT).to_u64()])
         apply_edit(mut s, e)
     } else if id == PREVIOUS || id == NEXT {
-        let next = neighbour(s.path, if id == PREVIOUS { -1i32 } else { 1i32 })
-        if next != "" && may_leave(mut s) { open_file(mut s, next, false) }
-        else if s.slideshow { toggle_slides(mut s) }
+        let next = neighbour(source_path(s), if id == PREVIOUS { -1i32 } else { 1i32 })
+        if next != "" && may_leave(mut s) { open_file(mut s, move next, false) }
+        else { stop_slides(mut s) }
     } else if id == ACTUAL || id == FIT || id == ZOOM_IN || id == ZOOM_OUT {
         let c = view_size(hwnd)
-        let factor: f64 = if id == ACTUAL { -1.0 } else if id == FIT { 0.0 } else if id == ZOOM_IN { 1.25 } else { 0.8 }
-        view_zoom(mut s.v, mut s.loader, factor, (c.w / 2).to_i32(), (c.h / 2).to_i32())
+        let action: ZoomAction = if id == ACTUAL { .Actual } else if id == FIT { .Fit }
+                                 else if id == ZOOM_IN { .Scale(1.25) } else { .Scale(0.8) }
+        view_zoom(mut s.v, mut s.loader, action, (c.w / 2).to_i32(), (c.h / 2).to_i32())
     } else if id == FULL { toggle_fullscreen(mut s) }
     else if id == DELETE {
-        let next = neighbour(s.path, 1)
-        if recycle(hwnd, s.path) { open_or_clear(mut s, next) }
+        // Saving opens the output, which can be a different file. Never
+        // redirect the original delete command to that newly saved image.
+        if !may_leave(mut s) || s.phase is .Opening { return }
+        let next = neighbour(source_path(s), 1)
+        if recycle(hwnd, source_path(s)) { open_or_clear(mut s, move next) }
     } else if id == RELOAD {
-        if may_leave(mut s) { let path = s.path.clone(); open_file(mut s, path, false) }
+        if may_leave(mut s) { let path = source_path(s).to_owned(); open_file(mut s, move path, false) }
     } else if id == DEFAULT_APPS {
         if !open_default_apps(hwnd) {
             let _ = MainApi.message(hwnd, wire.wide("Couldn't open default file associations. In Windows Settings, go to Apps > Default apps and search for Coverslip."),
@@ -269,12 +396,13 @@ priv fn command(mut s: Viewer, id: u32) needs { MainApi, Files, Dialogs, Clipboa
         }
     } else if id == EXIT { let _ = MainApi.post(hwnd, 16, 0, 0) }
     else if id == THUMBNAILS {
-        if s.slideshow { toggle_slides(mut s) }
-        let path = show_thumbnails(hwnd, s.path)
-        if path != "" && path != s.path && may_leave(mut s) { open_file(mut s, path, false) }
+        stop_slides(mut s)
+        let path = show_thumbnails(hwnd, source_path(s))
+        if path != "" && path != source_path(s) && may_leave(mut s) { open_file(mut s, move path, false) }
     } else if id == BATCH {
         if !may_leave(mut s) { return }
-        let path = if s.temporary { "" } else { s.path.clone() }
-        if show_batch(hwnd, path) && path != "" && !exists(path) { open_or_clear(mut s, neighbour(path, 1)) }
+        if s.source is .File(path) {
+            if show_batch(hwnd, path) && !exists(path) { open_or_clear(mut s, neighbour(path, 1)) }
+        } else { let _ = show_batch(hwnd, "") }
     } else if id == SLIDES { toggle_slides(mut s) }
 }

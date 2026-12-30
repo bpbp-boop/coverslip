@@ -309,6 +309,48 @@ priv struct BatchOuter {
     h: i32,
 }
 
+@derive(Copy, Eq)
+priv enum BatchFolderMode { Automatic, Custom }
+
+@derive(Copy, Eq)
+priv enum BatchInputMode { User, Programmatic }
+
+@derive(Copy, Eq)
+priv enum BatchListView { Preview, Results }
+
+priv enum BatchPreviewCell {
+    Pending,
+    Ready { text: str },
+}
+
+priv enum BatchValidation {
+    Valid,
+    Invalid { message: str },
+}
+
+priv struct BatchInputValues {
+    first_number: Option<u32> = .None,
+    quality: Option<u32> = .None,
+    pixels: Option<u32> = .None,
+    percent: Option<u32> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum BatchRunPhase { Idle, Running, Cancelling, Closing }
+
+priv struct BatchRun {
+    phase: BatchRunPhase = BatchRunPhase.Idle,
+    mode: BatchMode = BatchMode.Convert,
+    folder: str = "",
+    shared: u64 = 0u64,
+    thread: u64 = 0u64,
+    progress_count: u64 = 0u64,
+    progress_max: u64 = 0u64,
+}
+
+@derive(Copy, Eq)
+priv enum BatchResultKind { Converted, Skipped, Failed }
+
 priv struct BatchUi {
     owner: u64,
     hwnd: u64,
@@ -316,30 +358,18 @@ priv struct BatchUi {
     dpi: u32,
     files: Vec<str>,
     options: BatchOptions,
-    preview: Vec<str>,
-    preview_ready: Vec<bool>,
+    inputs: BatchInputValues,
+    preview: Vec<BatchPreviewCell>,
     results: Vec<BatchResult>,
-    show_results: bool,
-    folder_custom: bool,
-    updating: bool,
-    running: bool,
-    closing: bool,
-    cancel_requested: bool,
+    list_view: BatchListView,
+    folder_mode: BatchFolderMode,
+    input_mode: BatchInputMode,
+    validation: BatchValidation,
+    run: BatchRun,
     wrote: bool,
-    first_number_valid: bool,
-    quality_valid: bool,
-    pixels_valid: bool,
-    percent_valid: bool,
-    reason: str,
     last_folder: str,
-    run_folder: str,
-    run_rename: bool,
     pixels_default: u32,
     percent_default: u32,
-    shared_handle: u64,
-    thread_handle: u64,
-    progress_count: u64,
-    progress_max: u64,
 }
 
 priv fn batch_dlu_x(pixels: i32) -> u16 {
@@ -615,8 +645,8 @@ priv fn batch_image_patterns() -> str {
 }
 
 priv fn batch_quality_applies(ctx: BatchUi) -> bool {
-    if ctx.options.rename_only { return false }
-    if !ctx.options.keep_format { return ctx.options.format == BATCH_FORMAT_JPEG }
+    if ctx.options.mode == BatchMode.RenameOnly { return false }
+    if ctx.options.format != BatchFormat.Original { return ctx.options.format == BatchFormat.Jpeg }
     for file in ctx.files {
         let extension = batch_extension_lower(file)
         if extension != ".png" && extension != ".webp" && extension != ".tif" && extension != ".tiff" &&
@@ -625,6 +655,64 @@ priv fn batch_quality_applies(ctx: BatchUi) -> bool {
         }
     }
     false
+}
+
+priv fn batch_format_from_index(index: u32) -> BatchFormat {
+    if index == 1u32 { BatchFormat.Jpeg }
+    else if index == 2u32 { BatchFormat.Png }
+    else if index == 3u32 { BatchFormat.Webp }
+    else if index == 4u32 { BatchFormat.Tiff }
+    else if index == 5u32 { BatchFormat.Bmp }
+    else { BatchFormat.Original }
+}
+
+priv fn batch_format_index(format: BatchFormat) -> u32 {
+    match format {
+        BatchFormat.Jpeg => 1u32,
+        BatchFormat.Png => 2u32,
+        BatchFormat.Webp => 3u32,
+        BatchFormat.Tiff => 4u32,
+        BatchFormat.Bmp => 5u32,
+        BatchFormat.Original => 0u32,
+    }
+}
+
+priv fn batch_validation_valid(validation: BatchValidation) -> bool {
+    match validation {
+        BatchValidation.Valid => true,
+        _ => false,
+    }
+}
+
+priv fn batch_validation_message(validation: BatchValidation) -> str {
+    match validation {
+        BatchValidation.Valid => "",
+        BatchValidation.Invalid { message } => message.clone(),
+    }
+}
+
+priv fn batch_run_phase_cancel(phase: BatchRunPhase, close: bool) -> BatchRunPhase {
+    if phase == BatchRunPhase.Idle { return BatchRunPhase.Idle }
+    if close { return BatchRunPhase.Closing }
+    if phase == BatchRunPhase.Running { return BatchRunPhase.Cancelling }
+    phase
+}
+
+priv fn batch_result_kind(result: BatchResult) -> BatchResultKind {
+    if result.error.is_empty() && !result.skipped && !result.to.is_empty() {
+        BatchResultKind.Converted
+    } else if result.skipped {
+        BatchResultKind.Skipped
+    } else {
+        BatchResultKind.Failed
+    }
+}
+
+priv fn batch_folder_display(ctx: BatchUi) -> str {
+    match ctx.folder_mode {
+        BatchFolderMode.Automatic => batch_default_folder(ctx.files),
+        BatchFolderMode.Custom => ctx.options.folder.clone(),
+    }
 }
 
 priv fn batch_set_status(ctx: BatchUi, text: str) needs { Batch } {
@@ -639,7 +727,7 @@ priv fn batch_show_quality(ctx: BatchUi, visible: bool) needs { Batch } {
 
 priv fn batch_apply_idle(ctx: BatchUi) needs { Batch } {
     let hwnd = ctx.hwnd
-    let convert = !ctx.options.rename_only
+    let convert = ctx.options.mode == BatchMode.Convert
     let quality_visible = batch_quality_applies(ctx)
     let longest = convert && ctx.options.size == BatchSize.LongestSide
     let percent = convert && ctx.options.size == BatchSize.Percent
@@ -669,7 +757,7 @@ priv fn batch_apply_idle(ctx: BatchUi) needs { Batch } {
     let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_FIRST_NUMBER.to_i64()), 1i32)
     let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_CLASH.to_i64()), 1i32)
     let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_START.to_i64()),
-                                if ctx.reason.is_empty() { 1i32 } else { 0i32 })
+                                if batch_validation_valid(ctx.validation) { 1i32 } else { 0i32 })
     let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_CANCEL.to_i64()), 1i32)
 }
 
@@ -718,38 +806,29 @@ priv fn batch_bool_i32(value: bool) -> i32 {
 
 priv fn batch_read_options(mut ctx: BatchUi) needs { Batch } {
     let hwnd = ctx.hwnd
-    ctx.options.rename_only = Batch.is_dlg_button_checked(hwnd, BATCH_ID_MODE_RENAME.to_i64()) == BATCH_BST_CHECKED
+    let rename = Batch.is_dlg_button_checked(hwnd, BATCH_ID_MODE_RENAME.to_i64()) == BATCH_BST_CHECKED
+    ctx.options.mode = if rename { BatchMode.RenameOnly } else { BatchMode.Convert }
     ctx.options.folder = batch_trim(batch_read_text(hwnd, BATCH_ID_FOLDER))
     ctx.options.pattern = batch_read_text(hwnd, BATCH_ID_PATTERN)
     let number = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_FIRST_NUMBER))
-    ctx.first_number_valid = false
+    let first_number: Option<u32> = .None
     if number is .Some(value) {
-        if value >= 1u64 && value <= 0xFFFFFFFFu64 {
-            ctx.first_number_valid = true
-            ctx.options.first_number = value.to_u32()
-        }
+        if value >= 1u64 && value <= 0xFFFFFFFFu64 { first_number = .Some(value.to_u32()) }
     }
-    if !ctx.first_number_valid { ctx.options.first_number = 0u32 }
+    ctx.inputs.first_number = first_number
+    ctx.options.first_number = first_number ?? 0u32
 
     let format_sel = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_FORMAT.to_i64(), BATCH_CB_GETCURSEL, 0u64, 0i64)
     let format_index = if format_sel >= 0i64 && format_sel <= 5i64 { format_sel.to_u32() } else { 0u32 }
-    if format_index == 0u32 {
-        ctx.options.keep_format = true
-        ctx.options.format = BATCH_FORMAT_JPEG
-    } else {
-        ctx.options.keep_format = false
-        ctx.options.format = format_index
-    }
+    ctx.options.format = batch_format_from_index(format_index)
 
     let quality = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_QUALITY))
-    ctx.quality_valid = false
+    let quality_value: Option<u32> = .None
     if quality is .Some(value) {
-        if value >= 1u64 && value <= 100u64 {
-            ctx.quality_valid = true
-            ctx.options.quality = value.to_u32()
-        }
+        if value >= 1u64 && value <= 100u64 { quality_value = .Some(value.to_u32()) }
     }
-    if !ctx.quality_valid { ctx.options.quality = BATCH_DEFAULT_QUALITY }
+    ctx.inputs.quality = quality_value
+    ctx.options.quality = quality_value ?? BATCH_DEFAULT_QUALITY
 
     if Batch.is_dlg_button_checked(hwnd, BATCH_ID_SIZE_LONGEST.to_i64()) == BATCH_BST_CHECKED {
         ctx.options.size = BatchSize.LongestSide
@@ -760,19 +839,21 @@ priv fn batch_read_options(mut ctx: BatchUi) needs { Batch } {
     }
 
     let pixels = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_PIXELS))
-    ctx.pixels_valid = false
+    let pixels_value: Option<u32> = .None
     if pixels is .Some(value) {
-        if value >= 1u64 && value <= BATCH_MAX_PIXELS.to_u64() { ctx.pixels_valid = true }
+        if value >= 1u64 && value <= BATCH_MAX_PIXELS.to_u64() { pixels_value = .Some(value.to_u32()) }
     }
+    ctx.inputs.pixels = pixels_value
     let percent = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_PERCENT))
-    ctx.percent_valid = false
+    let percent_value: Option<u32> = .None
     if percent is .Some(value) {
-        if value >= 1u64 && value <= BATCH_MAX_PERCENT.to_u64() { ctx.percent_valid = true }
+        if value >= 1u64 && value <= BATCH_MAX_PERCENT.to_u64() { percent_value = .Some(value.to_u32()) }
     }
+    ctx.inputs.percent = percent_value
     if ctx.options.size == BatchSize.LongestSide {
-        ctx.options.amount = if ctx.pixels_valid { (pixels ?? 0u64).to_u32() } else { 0u32 }
+        ctx.options.amount = pixels_value ?? 0u32
     } else if ctx.options.size == BatchSize.Percent {
-        ctx.options.amount = if ctx.percent_valid { (percent ?? 0u64).to_u32() } else { 0u32 }
+        ctx.options.amount = percent_value ?? 0u32
     } else {
         ctx.options.amount = 0u32
     }
@@ -786,46 +867,56 @@ priv fn batch_read_options(mut ctx: BatchUi) needs { Batch } {
     }
 }
 
-priv fn batch_validate_options(ctx: BatchUi) -> str needs { Batch } {
+priv fn batch_validate_options(ctx: BatchUi) -> BatchValidation needs { Batch } {
     let options = ctx.options
-    if ctx.files.is_empty() { return "Add some files first." }
-    if !ctx.first_number_valid { return "Enter a first number of 1 or more." }
-    if batch_name(ctx.files[0], options, 0u32).is_empty() { return "The pattern doesn't make a valid name." }
-    if options.rename_only { return "" }
-    if options.folder.is_empty() { return "Choose an output folder." }
-    if batch_folder_is_source(options.folder, ctx.files) { return "The output folder can't be the source folder." }
-    if options.size == BatchSize.LongestSide && !ctx.pixels_valid {
-        return "Enter a longest side from 1 to 65535 pixels."
+    if ctx.files.is_empty() { return BatchValidation.Invalid { message: "Add some files first." } }
+    if ctx.inputs.first_number.is_none() {
+        return BatchValidation.Invalid { message: "Enter a first number of 1 or more." }
     }
-    if options.size == BatchSize.Percent && !ctx.percent_valid {
-        return "Enter a percentage from 1 to 10000."
+    if batch_name(ctx.files[0], options, 0u32).is_empty() {
+        return BatchValidation.Invalid { message: "The pattern doesn't make a valid name." }
     }
-    if batch_quality_applies(ctx) && !ctx.quality_valid {
-        return "Enter a JPEG quality from 1 to 100."
+    if options.mode == BatchMode.RenameOnly { return BatchValidation.Valid }
+    if options.folder.is_empty() { return BatchValidation.Invalid { message: "Choose an output folder." } }
+    if batch_folder_is_source(options.folder, ctx.files) {
+        return BatchValidation.Invalid { message: "The output folder can't be the source folder." }
     }
-    ""
+    if options.size == BatchSize.LongestSide && ctx.inputs.pixels.is_none() {
+        return BatchValidation.Invalid { message: "Enter a longest side from 1 to 65535 pixels." }
+    }
+    if options.size == BatchSize.Percent && ctx.inputs.percent.is_none() {
+        return BatchValidation.Invalid { message: "Enter a percentage from 1 to 10000." }
+    }
+    if batch_quality_applies(ctx) && ctx.inputs.quality.is_none() {
+        return BatchValidation.Invalid { message: "Enter a JPEG quality from 1 to 100." }
+    }
+    BatchValidation.Valid
 }
 
-priv fn batch_reset_preview(mut ctx: BatchUi) {
-    ctx.preview.clear()
-    ctx.preview_ready.clear()
+priv fn batch_preview_pending(count: u64) -> Vec<BatchPreviewCell> {
+    let cells: Vec<BatchPreviewCell> = Vec.with_capacity<BatchPreviewCell>(count)
     let i = 0u64
-    while i < ctx.files.len() {
-        ctx.preview.push("")
-        ctx.preview_ready.push(false)
+    while i < count {
+        cells.push(BatchPreviewCell.Pending)
         i += 1u64
     }
+    cells
+}
+
+priv fn batch_show_preview(mut ctx: BatchUi) {
+    let count = ctx.files.len()
+    ctx.list_view = BatchListView.Preview
+    ctx.results.clear()
+    ctx.preview = batch_preview_pending(count)
 }
 
 priv fn batch_refresh(mut ctx: BatchUi) needs { Batch } {
-    if ctx.updating || ctx.running { return }
-    ctx.show_results = false
-    ctx.results.clear()
+    if ctx.input_mode == BatchInputMode.Programmatic || ctx.run.phase != BatchRunPhase.Idle { return }
+    batch_show_preview(mut ctx)
     batch_read_options(mut ctx)
-    batch_reset_preview(mut ctx)
-    ctx.reason = batch_validate_options(ctx)
+    ctx.validation = batch_validate_options(ctx)
     batch_apply_idle(ctx)
-    batch_set_status(ctx, ctx.reason)
+    batch_set_status(ctx, batch_validation_message(ctx.validation))
     let _ = Batch.invalidate_rect(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()), 0u64, 0i32)
 }
 
@@ -859,7 +950,7 @@ priv fn batch_reg_read_string(key: u64, name: str) -> Option<str> needs { Batch 
 priv fn batch_load_options(mut ctx: BatchUi) needs { Batch } {
     ctx.options = BatchOptions {}
     ctx.options.quality = BATCH_DEFAULT_QUALITY
-    ctx.folder_custom = false
+    ctx.folder_mode = BatchFolderMode.Automatic
     let pixels = BATCH_DEFAULT_PIXELS
     let percent = BATCH_DEFAULT_PERCENT
     let key_wide = wire.wide(BATCH_REG_KEY)
@@ -871,21 +962,15 @@ priv fn batch_load_options(mut ctx: BatchUi) needs { Batch } {
         return
     }
     if batch_reg_read_dword(key, "renameOnly") is .Some(value) {
-        if value <= 1u32 { ctx.options.rename_only = value == 1u32 }
+        if value <= 1u32 {
+            ctx.options.mode = if value == 1u32 { BatchMode.RenameOnly } else { BatchMode.Convert }
+        }
     }
     if batch_reg_read_dword(key, "firstNumber") is .Some(value) {
         if value >= 1u32 { ctx.options.first_number = value }
     }
     if batch_reg_read_dword(key, "format") is .Some(value) {
-        if value <= 5u32 {
-            if value == 0u32 {
-                ctx.options.keep_format = true
-                ctx.options.format = BATCH_FORMAT_JPEG
-            } else {
-                ctx.options.keep_format = false
-                ctx.options.format = value
-            }
-        }
+        if value <= 5u32 { ctx.options.format = batch_format_from_index(value) }
     }
     if batch_reg_read_dword(key, "quality") is .Some(value) {
         if value >= 1u32 && value <= 100u32 { ctx.options.quality = value }
@@ -918,7 +1003,7 @@ priv fn batch_load_options(mut ctx: BatchUi) needs { Batch } {
             match batch_reg_read_string(key, "folder") {
                 .Some(value) => {
                     if !value.is_empty() && batch_name_units(value) <= 32767u64 && batch_valid_folder_chars(value) {
-                        ctx.folder_custom = true
+                        ctx.folder_mode = BatchFolderMode.Custom
                         ctx.options.folder = batch_trim(value)
                     }
                 },
@@ -957,8 +1042,8 @@ priv fn batch_save_options(ctx: BatchUi) needs { Batch } {
         return
     }
     let options = ctx.options
-    batch_reg_put_dword(key, "renameOnly", if options.rename_only { 1u32 } else { 0u32 })
-    batch_reg_put_dword(key, "format", if options.keep_format { 0u32 } else { options.format })
+    batch_reg_put_dword(key, "renameOnly", if options.mode == BatchMode.RenameOnly { 1u32 } else { 0u32 })
+    batch_reg_put_dword(key, "format", batch_format_index(options.format))
     batch_reg_put_dword(key, "size", batch_size_index(options.size))
     batch_reg_put_dword(key, "enlarge", if options.enlarge { 1u32 } else { 0u32 })
     batch_reg_put_dword(key, "clash", batch_clash_index(options.clash))
@@ -990,7 +1075,7 @@ priv fn batch_save_options(ctx: BatchUi) needs { Batch } {
     batch_reg_put_dword(key, "percent", percent_value)
 
     let folder = batch_trim(batch_read_text(ctx.hwnd, BATCH_ID_FOLDER))
-    if ctx.folder_custom && !folder.is_empty() && batch_valid_folder_chars(folder) {
+    if ctx.folder_mode == BatchFolderMode.Custom && !folder.is_empty() && batch_valid_folder_chars(folder) {
         batch_reg_put_dword(key, "customFolder", 1u32)
         batch_reg_put_string(key, "folder", folder)
     } else {
@@ -1010,16 +1095,23 @@ priv fn batch_result_text(result: BatchResult) -> str {
 priv fn batch_disp_text(mut ctx: BatchUi, index: u64, subitem: i32) -> str needs { Batch } {
     if subitem == 0i32 { return ctx.files[index].clone() }
     if subitem != 1i32 { return "" }
-    if ctx.show_results && index < ctx.results.len() {
-        return batch_result_text(ctx.results[index])
+    if ctx.list_view == BatchListView.Results {
+        if index < ctx.results.len() { return batch_result_text(ctx.results[index]) }
+        return ""
     }
-    if ctx.preview_ready.len() != ctx.files.len() { batch_reset_preview(mut ctx) }
-    if !ctx.preview_ready[index] {
-        let name = batch_name(ctx.files[index], ctx.options, index.to_u32())
-        ctx.preview[index] = name
-        ctx.preview_ready[index] = true
+    if ctx.preview.len() != ctx.files.len() {
+        let count = ctx.files.len()
+        ctx.preview = batch_preview_pending(count)
     }
-    ctx.preview[index].clone()
+    let cell = ctx.preview[index].clone()
+    match move cell {
+        BatchPreviewCell.Ready { text } => text,
+        BatchPreviewCell.Pending => {
+            let name = batch_name(ctx.files[index], ctx.options, index.to_u32())
+            ctx.preview[index] = BatchPreviewCell.Ready { text: name.clone() }
+            name
+        },
+    }
 }
 
 priv fn batch_add_column(list: u64, index: i32, title: str, width: i32) needs { Batch } {
@@ -1135,7 +1227,7 @@ priv fn batch_center_dialog(hwnd: u64, owner: u64, outer: BatchOuter) needs { Ba
 }
 
 priv fn batch_fill_controls(hwnd: u64, ctx: BatchUi) needs { Batch } {
-    let folder = if ctx.folder_custom { ctx.options.folder.clone() } else { batch_default_folder(ctx.files) }
+    let folder = batch_folder_display(ctx)
     batch_set_text(hwnd, BATCH_ID_FOLDER, folder)
     batch_set_text(hwnd, BATCH_ID_PATTERN, ctx.options.pattern)
     batch_set_text(hwnd, BATCH_ID_FIRST_NUMBER, batch_num_text(ctx.options.first_number.to_u64()))
@@ -1143,16 +1235,14 @@ priv fn batch_fill_controls(hwnd: u64, ctx: BatchUi) needs { Batch } {
     batch_set_text(hwnd, BATCH_ID_PIXELS, batch_num_text(ctx.pixels_default.to_u64()))
     batch_set_text(hwnd, BATCH_ID_PERCENT, batch_num_text(ctx.percent_default.to_u64()))
 
-    let format_index = if ctx.options.keep_format { 0u32 } else { ctx.options.format }
-    let clamped_format = if format_index <= 5u32 { format_index } else { 0u32 }
     let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_FORMAT.to_i64(), BATCH_CB_SETCURSEL,
-                                          clamped_format.to_u64(), 0i64)
+                                          batch_format_index(ctx.options.format).to_u64(), 0i64)
     let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_CLASH.to_i64(), BATCH_CB_SETCURSEL,
                                           batch_clash_index(ctx.options.clash).to_u64(), 0i64)
     let _ = Batch.check_dlg_button(hwnd, BATCH_ID_MODE_CONVERT.to_i64(),
-                                   if ctx.options.rename_only { BATCH_BST_UNCHECKED } else { BATCH_BST_CHECKED })
+                                   if ctx.options.mode == BatchMode.Convert { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
     let _ = Batch.check_dlg_button(hwnd, BATCH_ID_MODE_RENAME.to_i64(),
-                                   if ctx.options.rename_only { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
+                                   if ctx.options.mode == BatchMode.RenameOnly { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
     let _ = Batch.check_dlg_button(hwnd, BATCH_ID_SIZE_KEEP.to_i64(),
                                    if ctx.options.size == BatchSize.Keep { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
     let _ = Batch.check_dlg_button(hwnd, BATCH_ID_SIZE_LONGEST.to_i64(),
@@ -1164,22 +1254,20 @@ priv fn batch_fill_controls(hwnd: u64, ctx: BatchUi) needs { Batch } {
 }
 
 priv fn batch_files_changed(mut ctx: BatchUi) needs { Batch } {
-    ctx.show_results = false
-    ctx.results.clear()
-    batch_reset_preview(mut ctx)
+    batch_show_preview(mut ctx)
     let _ = Batch.send_message_w(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()),
                                  BATCH_LVM_SETITEMCOUNT, ctx.files.len(), BATCH_LVSICF_NOSCROLL.to_i64())
-    if !ctx.folder_custom {
+    if ctx.folder_mode == BatchFolderMode.Automatic {
         let folder = batch_default_folder(ctx.files)
-        ctx.updating = true
+        ctx.input_mode = BatchInputMode.Programmatic
         batch_set_text(ctx.hwnd, BATCH_ID_FOLDER, folder)
-        ctx.updating = false
+        ctx.input_mode = BatchInputMode.User
     }
     batch_refresh(mut ctx)
 }
 
 priv fn batch_add_paths(mut ctx: BatchUi, paths: Vec<str>) needs { Batch } {
-    if ctx.running || paths.is_empty() { return }
+    if ctx.run.phase != BatchRunPhase.Idle || paths.is_empty() { return }
     let seen: Set<str> = Set.new<str>()
     for file in ctx.files {
         seen.insert(batch_fold_key(file))
@@ -1229,7 +1317,7 @@ priv fn batch_read_wide_ptr(ptr: u64) -> str needs { std.Unsafe } {
 }
 
 priv fn batch_add_via_picker(mut ctx: BatchUi) needs { Batch, std.Unsafe } {
-    if ctx.running { return }
+    if ctx.run.phase != BatchRunPhase.Idle { return }
     let init = Batch.co_initialize_ex(0u64, BATCH_COM_APARTMENTTHREADED)
     if init < 0i32 { return }
     defer Batch.co_uninitialize()
@@ -1300,7 +1388,7 @@ priv fn batch_add_via_picker(mut ctx: BatchUi) needs { Batch, std.Unsafe } {
 }
 
 priv fn batch_browse_folder(mut ctx: BatchUi) needs { Batch, std.Unsafe } {
-    if ctx.running { return }
+    if ctx.run.phase != BatchRunPhase.Idle { return }
     let init = Batch.co_initialize_ex(0u64, BATCH_COM_APARTMENTTHREADED)
     if init < 0i32 { return }
     defer Batch.co_uninitialize()
@@ -1341,15 +1429,15 @@ priv fn batch_browse_folder(mut ctx: BatchUi) needs { Batch, std.Unsafe } {
     }
     let path = batch_read_wide_ptr(name_ptr)
     Batch.co_task_mem_free(name_ptr)
-    ctx.updating = true
+    ctx.input_mode = BatchInputMode.Programmatic
     batch_set_text(ctx.hwnd, BATCH_ID_FOLDER, path)
-    ctx.updating = false
-    ctx.folder_custom = true
+    ctx.input_mode = BatchInputMode.User
+    ctx.folder_mode = BatchFolderMode.Custom
     batch_refresh(mut ctx)
 }
 
 priv fn batch_remove_selected(mut ctx: BatchUi) needs { Batch } {
-    if ctx.running { return }
+    if ctx.run.phase != BatchRunPhase.Idle { return }
     let list = Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64())
     let selected: Vec<u64> = []
     let index = -1i64
@@ -1372,14 +1460,14 @@ priv fn batch_remove_selected(mut ctx: BatchUi) needs { Batch } {
 }
 
 priv fn batch_clear_files(mut ctx: BatchUi) needs { Batch } {
-    if ctx.running { return }
+    if ctx.run.phase != BatchRunPhase.Idle { return }
     ctx.files.clear()
     batch_files_changed(mut ctx)
 }
 
 priv fn batch_drop_files(mut ctx: BatchUi, drop: u64) needs { Batch, Files } {
     let paths: Vec<str> = []
-    if !ctx.running {
+    if ctx.run.phase == BatchRunPhase.Idle {
         let count = Batch.drag_query_file_w(drop, 0xFFFFFFFFu32, .None, 0u32)
         let i = 0u32
         while i < count {
@@ -1411,17 +1499,17 @@ priv fn batch_drop_files(mut ctx: BatchUi, drop: u64) needs { Batch, Files } {
 }
 
 priv fn batch_request_cancel(mut ctx: BatchUi, close: bool) needs { Batch } {
-    if !ctx.running { return }
-    batch_cancel(ctx.shared_handle)
+    let phase = ctx.run.phase
+    if phase == BatchRunPhase.Idle { return }
+    let next_phase = batch_run_phase_cancel(phase, close)
+    batch_cancel(ctx.run.shared)
+    ctx.run.phase = next_phase
     if close {
-        ctx.closing = true
-        ctx.cancel_requested = true
         let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64()), BATCH_SW_SHOW)
         let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_START.to_i64()), 0i32)
         let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_CANCEL.to_i64()), 0i32)
         batch_set_status(ctx, "Cancelling...")
-    } else if !ctx.cancel_requested {
-        ctx.cancel_requested = true
+    } else if phase == BatchRunPhase.Running && next_phase == BatchRunPhase.Cancelling {
         batch_set_text(ctx.hwnd, BATCH_ID_START, "Cancelling...")
         let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_START.to_i64()), 0i32)
         batch_set_status(ctx, "Cancelling...")
@@ -1429,8 +1517,7 @@ priv fn batch_request_cancel(mut ctx: BatchUi, close: bool) needs { Batch } {
 }
 
 priv fn batch_abort_start(mut ctx: BatchUi) needs { Batch } {
-    ctx.running = false
-    ctx.cancel_requested = false
+    ctx.run = BatchRun {}
     batch_set_text(ctx.hwnd, BATCH_ID_START, "&Start")
     let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64()), BATCH_SW_HIDE)
     batch_apply_idle(ctx)
@@ -1438,7 +1525,7 @@ priv fn batch_abort_start(mut ctx: BatchUi) needs { Batch } {
 }
 
 priv fn batch_start_run(mut ctx: BatchUi) needs { Batch } {
-    if ctx.running || !ctx.reason.is_empty() { return }
+    if ctx.run.phase != BatchRunPhase.Idle || !batch_validation_valid(ctx.validation) { return }
     if ctx.options.clash == BatchClash.Replace {
         let text = wire.wide("Files that already have the results' names will be replaced. Continue?")
         let caption = wire.wide("Batch convert")
@@ -1447,15 +1534,7 @@ priv fn batch_start_run(mut ctx: BatchUi) needs { Batch } {
         if result != BATCH_IDYES { return }
     }
     batch_save_options(ctx)
-    ctx.show_results = false
-    ctx.results.clear()
-    ctx.running = true
-    ctx.closing = false
-    ctx.cancel_requested = false
-    ctx.run_rename = ctx.options.rename_only
-    ctx.run_folder = ctx.options.folder.clone()
-    ctx.progress_count = 0u64
-    ctx.progress_max = ctx.files.len()
+    batch_show_preview(mut ctx)
 
     let shared_result = std.hot.try_box_new_shared<BatchShared>(BatchShared {
         cancel: std.sync.Atomic.new(false),
@@ -1492,8 +1571,18 @@ priv fn batch_start_run(mut ctx: BatchUi) needs { Batch } {
         batch_abort_start(mut ctx)
         return
     }
-    ctx.shared_handle = shared_handle
-    ctx.thread_handle = thread
+    let run_mode = ctx.options.mode
+    let run_folder = ctx.options.folder.clone()
+    let progress_max = ctx.files.len()
+    ctx.run = BatchRun {
+        phase: BatchRunPhase.Running,
+        mode: run_mode,
+        folder: run_folder,
+        shared: shared_handle,
+        thread: thread,
+        progress_count: 0u64,
+        progress_max: progress_max,
+    }
 
     batch_disable_inputs(ctx)
     let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_OPEN_FOLDER.to_i64()), BATCH_SW_HIDE)
@@ -1501,28 +1590,32 @@ priv fn batch_start_run(mut ctx: BatchUi) needs { Batch } {
     let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_START.to_i64()), 1i32)
     let progress = Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64())
     let _ = Batch.show_window(progress, BATCH_SW_SHOW)
-    let _ = Batch.send_message_w(progress, BATCH_PBM_SETRANGE32, 0u64, ctx.progress_max.to_i64())
+    let _ = Batch.send_message_w(progress, BATCH_PBM_SETRANGE32, 0u64, ctx.run.progress_max.to_i64())
     let _ = Batch.send_message_w(progress, BATCH_PBM_SETPOS, 0u64, 0i64)
-    let status = std.text.concat("0 of ", batch_num_text(ctx.progress_max))
+    let status = std.text.concat("0 of ", batch_num_text(ctx.run.progress_max))
     batch_set_status(ctx, status)
     let _ = Batch.invalidate_rect(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()), 0u64, 0i32)
 }
 
 priv fn batch_finish_run(mut ctx: BatchUi) -> bool needs { Batch } {
-    if ctx.thread_handle != 0u64 {
-        let _ = Batch.wait_for_single_object(ctx.thread_handle, BATCH_WAIT_INFINITE)
-        let _ = Batch.close_handle(ctx.thread_handle)
-        ctx.thread_handle = 0u64
+    let closing = ctx.run.phase == BatchRunPhase.Closing
+    let mode = ctx.run.mode
+    let run_folder = ctx.run.folder.clone()
+    if ctx.run.thread != 0u64 {
+        let _ = Batch.wait_for_single_object(ctx.run.thread, BATCH_WAIT_INFINITE)
+        let _ = Batch.close_handle(ctx.run.thread)
+        ctx.run.thread = 0u64
     }
     let results: Vec<BatchResult> = []
-    if ctx.shared_handle != 0u64 {
-        let shared = std.hot.try_box_into_inner<BatchShared>(ctx.shared_handle)
+    if ctx.run.shared != 0u64 {
+        let shared = std.hot.try_box_into_inner<BatchShared>(ctx.run.shared)
         match move shared {
             .Some(state) => { results = state.results },
             .None => {},
         }
-        ctx.shared_handle = 0u64
+        ctx.run.shared = 0u64
     }
+    ctx.run = BatchRun {}
     if results.len() < ctx.files.len() {
         let old_size = results.len()
         let i = old_size
@@ -1533,21 +1626,18 @@ priv fn batch_finish_run(mut ctx: BatchUi) -> bool needs { Batch } {
     } else if results.len() > ctx.files.len() {
         results.truncate(ctx.files.len())
     }
-    ctx.results = results
-    ctx.running = false
-    ctx.cancel_requested = false
 
     let converted = 0u64
     let skipped = 0u64
     let failed = 0u64
     let i = 0u64
-    while i < ctx.results.len() {
-        let good = ctx.results[i].error.is_empty() && !ctx.results[i].skipped && !ctx.results[i].to.is_empty()
-        if good {
+    while i < results.len() {
+        let kind = batch_result_kind(results[i])
+        if kind == BatchResultKind.Converted {
             converted += 1u64
             ctx.wrote = true
-            if ctx.run_rename { ctx.files[i] = ctx.results[i].to.clone() }
-        } else if ctx.results[i].skipped {
+            if mode == BatchMode.RenameOnly { ctx.files[i] = results[i].to.clone() }
+        } else if kind == BatchResultKind.Skipped {
             skipped += 1u64
         } else {
             failed += 1u64
@@ -1556,11 +1646,11 @@ priv fn batch_finish_run(mut ctx: BatchUi) -> bool needs { Batch } {
     }
 
     ctx.last_folder = ""
-    if ctx.run_rename {
+    if mode == BatchMode.RenameOnly {
         let j = 0u64
-        while j < ctx.results.len() {
-            if ctx.results[j].error.is_empty() && !ctx.results[j].skipped && !ctx.results[j].to.is_empty() {
-                ctx.last_folder = batch_normalize_folder(batch_folder_of(ctx.results[j].to))
+        while j < results.len() {
+            if batch_result_kind(results[j]) == BatchResultKind.Converted {
+                ctx.last_folder = batch_normalize_folder(batch_folder_of(results[j].to))
                 break
             }
             j += 1u64
@@ -1569,15 +1659,17 @@ priv fn batch_finish_run(mut ctx: BatchUi) -> bool needs { Batch } {
             ctx.last_folder = batch_normalize_folder(batch_folder_of(ctx.files[0]))
         }
     } else {
-        ctx.last_folder = batch_normalize_folder(ctx.run_folder)
+        ctx.last_folder = batch_normalize_folder(run_folder)
     }
 
-    batch_reset_preview(mut ctx)
-    ctx.show_results = true
+    let preview_count = ctx.files.len()
+    ctx.preview = batch_preview_pending(preview_count)
+    ctx.results = results
+    ctx.list_view = BatchListView.Results
     batch_set_text(ctx.hwnd, BATCH_ID_START, "&Start")
     let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64()), BATCH_SW_HIDE)
     batch_apply_idle(ctx)
-    let action = if ctx.run_rename { " renamed, " } else { " converted, " }
+    let action = if mode == BatchMode.RenameOnly { " renamed, " } else { " converted, " }
     let status = std.text.concat(std.text.concat(batch_num_text(converted), action),
                                  std.text.concat(batch_num_text(skipped), " skipped, "))
     let full_status = std.text.concat(status, std.text.concat(batch_num_text(failed), " failed"))
@@ -1586,11 +1678,7 @@ priv fn batch_finish_run(mut ctx: BatchUi) -> bool needs { Batch } {
     let _ = Batch.show_window(open, BATCH_SW_SHOW)
     let _ = Batch.enable_window(open, if ctx.last_folder.is_empty() { 0i32 } else { 1i32 })
     let _ = Batch.invalidate_rect(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()), 0u64, 0i32)
-    if ctx.closing {
-        ctx.closing = false
-        return true
-    }
-    false
+    closing
 }
 
 priv fn batch_open_folder(ctx: BatchUi) needs { Batch } {
@@ -1601,16 +1689,17 @@ priv fn batch_open_folder(ctx: BatchUi) needs { Batch } {
 }
 
 priv fn batch_shutdown(mut ctx: BatchUi) needs { Batch } {
-    if ctx.thread_handle != 0u64 {
-        batch_cancel(ctx.shared_handle)
-        let _ = Batch.wait_for_single_object(ctx.thread_handle, BATCH_WAIT_INFINITE)
-        let _ = Batch.close_handle(ctx.thread_handle)
-        ctx.thread_handle = 0u64
+    if ctx.run.thread != 0u64 {
+        batch_cancel(ctx.run.shared)
+        let _ = Batch.wait_for_single_object(ctx.run.thread, BATCH_WAIT_INFINITE)
+        let _ = Batch.close_handle(ctx.run.thread)
+        ctx.run.thread = 0u64
     }
-    if ctx.shared_handle != 0u64 {
-        let _ = std.hot.try_box_drop<BatchShared>(ctx.shared_handle)
-        ctx.shared_handle = 0u64
+    if ctx.run.shared != 0u64 {
+        let _ = std.hot.try_box_drop<BatchShared>(ctx.run.shared)
+        ctx.run.shared = 0u64
     }
+    ctx.run = BatchRun {}
     if ctx.font != 0u64 {
         let _ = Batch.delete_object(ctx.font)
         ctx.font = 0u64
@@ -1639,9 +1728,9 @@ priv fn batch_dialog_init(hwnd: u64, mut ctx: BatchUi) -> i64 needs { Batch } {
     let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_PERCENT.to_i64(), BATCH_EM_SETLIMITTEXT, 5u64, 0i64)
 
     batch_load_options(mut ctx)
-    ctx.updating = true
+    ctx.input_mode = BatchInputMode.Programmatic
     batch_fill_controls(hwnd, ctx)
-    ctx.updating = false
+    ctx.input_mode = BatchInputMode.User
 
     let outer = batch_apply_layout(hwnd, ctx.dpi, ctx.font)
     batch_init_list(hwnd, ctx)
@@ -1666,8 +1755,8 @@ priv fn batch_dialog_message(hwnd: u64, msg: u32, wp: u64, lp: i64, mut ctx: Bat
         let id = (wp & 0xFFFFu64).to_u32()
         let code = ((wp >> 16u64) & 0xFFFFu64).to_u32()
         if code == BATCH_EN_CHANGE {
-            if !ctx.updating && !ctx.running {
-                if id == BATCH_ID_FOLDER { ctx.folder_custom = true }
+            if ctx.input_mode == BatchInputMode.User && ctx.run.phase == BatchRunPhase.Idle {
+                if id == BATCH_ID_FOLDER { ctx.folder_mode = BatchFolderMode.Custom }
                 if id == BATCH_ID_FOLDER || id == BATCH_ID_PATTERN || id == BATCH_ID_FIRST_NUMBER ||
                    id == BATCH_ID_QUALITY || id == BATCH_ID_PIXELS || id == BATCH_ID_PERCENT {
                     batch_refresh(mut ctx)
@@ -1690,13 +1779,17 @@ priv fn batch_dialog_message(hwnd: u64, msg: u32, wp: u64, lp: i64, mut ctx: Bat
             if id == BATCH_ID_CLEAR { batch_clear_files(mut ctx); return 1i64 }
             if id == BATCH_ID_BROWSE { batch_browse_folder(mut ctx); return 1i64 }
             if id == BATCH_ID_START {
-                if ctx.running { batch_request_cancel(mut ctx, false) } else { batch_start_run(mut ctx) }
+                if ctx.run.phase != BatchRunPhase.Idle {
+                    batch_request_cancel(mut ctx, false)
+                } else {
+                    batch_start_run(mut ctx)
+                }
                 return 1i64
             }
             if id == BATCH_ID_OPEN_FOLDER { batch_open_folder(ctx); return 1i64 }
         }
         if id == BATCH_ID_CANCEL {
-            if ctx.running {
+            if ctx.run.phase != BatchRunPhase.Idle {
                 batch_request_cancel(mut ctx, true)
                 return 1i64
             }
@@ -1757,15 +1850,15 @@ priv fn batch_dialog_message(hwnd: u64, msg: u32, wp: u64, lp: i64, mut ctx: Bat
         return 1i64
     }
     if msg == BATCH_WM_PROGRESS {
-        if !ctx.running { return 1i64 }
+        if ctx.run.phase == BatchRunPhase.Idle { return 1i64 }
         let finished = lp.to_u64()
-        if finished > ctx.progress_count {
-            ctx.progress_count = std.num.min(finished, ctx.progress_max)
+        if finished > ctx.run.progress_count {
+            ctx.run.progress_count = std.num.min(finished, ctx.run.progress_max)
             let progress = Batch.get_dlg_item(hwnd, BATCH_ID_PROGRESS.to_i64())
-            let _ = Batch.send_message_w(progress, BATCH_PBM_SETPOS, ctx.progress_count, 0i64)
-            if !ctx.cancel_requested {
-                let status = std.text.concat(std.text.concat(batch_num_text(ctx.progress_count), " of "),
-                                             batch_num_text(ctx.progress_max))
+            let _ = Batch.send_message_w(progress, BATCH_PBM_SETPOS, ctx.run.progress_count, 0i64)
+            if ctx.run.phase == BatchRunPhase.Running {
+                let status = std.text.concat(std.text.concat(batch_num_text(ctx.run.progress_count), " of "),
+                                             batch_num_text(ctx.run.progress_max))
                 batch_set_status(ctx, status)
             }
         }
@@ -1777,7 +1870,7 @@ priv fn batch_dialog_message(hwnd: u64, msg: u32, wp: u64, lp: i64, mut ctx: Bat
         return 1i64
     }
     if msg == BATCH_WM_CLOSE {
-        if ctx.running {
+        if ctx.run.phase != BatchRunPhase.Idle {
             batch_request_cancel(mut ctx, true)
             return 1i64
         }
@@ -1837,30 +1930,23 @@ priv fn batch_new_ui(owner: u64, move files: Vec<str>) -> BatchUi {
         dpi: 96u32,
         files: files,
         options: BatchOptions {},
+        inputs: BatchInputValues {
+            first_number: .Some(1u32),
+            quality: .Some(100u32),
+            pixels: .Some(BATCH_DEFAULT_PIXELS),
+            percent: .Some(BATCH_DEFAULT_PERCENT),
+        },
         preview: [],
-        preview_ready: [],
         results: [],
-        show_results: false,
-        folder_custom: false,
-        updating: false,
-        running: false,
-        closing: false,
-        cancel_requested: false,
+        list_view: BatchListView.Preview,
+        folder_mode: BatchFolderMode.Automatic,
+        input_mode: BatchInputMode.User,
+        validation: BatchValidation.Valid,
+        run: BatchRun {},
         wrote: false,
-        first_number_valid: true,
-        quality_valid: true,
-        pixels_valid: true,
-        percent_valid: true,
-        reason: "",
         last_folder: "",
-        run_folder: "",
-        run_rename: false,
         pixels_default: BATCH_DEFAULT_PIXELS,
         percent_default: BATCH_DEFAULT_PERCENT,
-        shared_handle: 0u64,
-        thread_handle: 0u64,
-        progress_count: 0u64,
-        progress_max: 0u64,
     }
 }
 

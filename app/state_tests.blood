@@ -1,0 +1,62 @@
+namespace coverslip
+
+test "a rejected edit preserves the visible history and redo branch" {
+    let original = wire.unedited(40, 24)
+    let redo = wire.resized(original, 20, 12)
+    let replacement = wire.resized(original, 10, 6)
+    let s = Viewer { source: .File("picture.png"), history: EditHistory { entries: [original, redo] },
+                     phase: .Editing(.Append(replacement)) }
+    assert !finish_edit(mut s, false)
+    assert s.phase is .Restoring
+    assert current_edit(s.history) == original
+    assert !dirty(s)
+    assert finish_edit(mut s, true)
+    assert s.history.entries[1] == redo
+    s.phase = .Editing(.Append(replacement))
+    assert finish_edit(mut s, true)
+    assert dirty(s)
+    assert current_edit(s.history) == replacement
+    assert s.history.entries.len() == 2
+    s.phase = .Editing(.Seek(0))
+    assert !finish_edit(mut s, false)
+    assert current_edit(s.history) == replacement
+    assert finish_edit(mut s, false)
+    assert !edit_pending(s)
+}
+
+test "late detail failure cannot cancel a newer request; matching failure allows retry" {
+    let v = ViewState { zoom: .Actual }
+    let size = wire.Size { w: 12, h: 10 }
+    let a = PixelRequest { part: wire.Region { w: 12, h: 10 }, size }
+    let b = PixelRequest { part: wire.Region { x: 2, w: 12, h: 10 }, size }
+    assert request_detail(mut v, a)
+    assert request_detail(mut v, b)
+    let result = LoaderResult { status: 4, requested_detail: .Some(LoaderDetail { part: a.part, size }) }
+    assert !finish_requests(mut v, result)
+    assert !request_detail(mut v, b)
+    result.requested_detail = .Some(LoaderDetail { part: b.part, size })
+    let _ = finish_requests(mut v, result)
+    assert request_detail(mut v, b)
+}
+
+test "escape stops playback before clearing selection or leaving fullscreen" {
+    let s = Viewer { slides: .AwaitingImage, mode: .Fullscreen(Placement {}), source: .Clipboard("clip.png"),
+                     phase: .Ready, history: EditHistory { entries: [wire.unedited(12, 10)] } }
+    s.v.selection = .Some(wire.Region { w: 8, h: 5 })
+    assert dirty(s)
+    assert escape_action(s) == SLIDES
+    provide { std.Unsafe } { provide { Clipboard } {
+        assert enabled(s, SLIDES)
+        assert !enabled(s, DELETE)
+        s.slides = .Off
+        assert !enabled(s, SLIDES)
+        s.source = .File("picture.png")
+        s.phase = .Opening
+        assert !enabled(s, DELETE)
+    } }
+    assert escape_action(s) == DESELECT
+    s.v.selection = .None
+    assert escape_action(s) == FULL
+    s.mode = .Windowed
+    assert escape_action(s) == EXIT
+}

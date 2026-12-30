@@ -7,12 +7,8 @@ namespace coverslip
 const THUMBS_WM_RESULT: u32 = 0x8003u32  // WM_APP + 3
 const THUMBS_WM_RELAYOUT: u32 = 0x8004u32  // WM_APP + 4
 const THUMBS_WM_LEAVE: u32 = 0x8005u32
-
-const THUMBS_CELL_EMPTY: u32 = 0u32
-const THUMBS_CELL_QUEUED: u32 = 1u32
-const THUMBS_CELL_LOADING: u32 = 2u32
-const THUMBS_CELL_READY: u32 = 3u32
-const THUMBS_CELL_FAILED: u32 = 4u32
+const THUMBS_RESULT_TIMER: u64 = 1u64
+const THUMBS_RESULT_TIMER_MS: u32 = 50u32
 
 const THUMBS_DRAFT_PIXELS: u64 = 30000000u64
 const THUMBS_RENDER_BACKGROUND: u32 = 28u32
@@ -51,6 +47,7 @@ const THUMBS_IDC_ARROW: u64 = 32512u64
 
 const THUMBS_SWP_FLAGS: u32 = 0x0014u32
 
+const THUMBS_WM_TIMER: u32 = 0x0113u32
 const THUMBS_WM_SIZE: u32 = 0x0005u32
 const THUMBS_WM_DESTROY: u32 = 0x0002u32
 const THUMBS_WM_SETFOCUS: u32 = 0x0007u32
@@ -252,9 +249,27 @@ struct ThumbsScrollInfo {
 }
 
 @derive(Copy)
-struct ThumbsCell {
-    state: u32 = THUMBS_CELL_EMPTY
-    pixels: Pixels = Pixels {}
+enum ThumbsCell {
+    Empty,
+    Queued,
+    Loading,
+    Ready(Pixels),
+    Failed,
+}
+
+@derive(Copy, Eq)
+enum ThumbsSession { Starting, Open, Closed }
+
+@derive(Copy, Eq)
+enum ThumbsDecision { Undecided, Picked, Cancelled }
+
+@derive(Copy, Eq)
+enum ThumbsHandoff { Stay, Command(u64) }
+
+@derive(Copy)
+struct ThumbsOwner {
+    old_proc: u64 = 0u64
+    handoff: ThumbsHandoff = ThumbsHandoff.Stay
 }
 
 @derive(Copy)
@@ -272,14 +287,60 @@ struct ThumbsResult {
     pixels: Pixels = Pixels {}
 }
 
+@derive(Copy, Eq)
+enum ThumbsNotify { Idle, Posted, Timed }
+
+struct ThumbsInbox {
+    results: Vec<ThumbsResult> = []
+    notify: ThumbsNotify = ThumbsNotify.Idle
+}
+
+struct ThumbsWorkQueue {
+    tasks: Vec<ThumbsTask> = []
+    head: u64 = 0u64
+}
+
 @derive(Copy)
-struct ThumbsWorker {
+struct ThumbsCache {
+    bytes: u64 = 0u64
+}
+
+@derive(Copy)
+struct ThumbsWheel {
+    remainder: i32 = 0i32
+}
+
+@derive(Copy, Eq)
+enum ThumbsEcho { Quiet, Pending { key: u16, at: u64 } }
+
+struct ThumbsTypeahead {
+    buffer: Vec<u16> = []
+    typed_at: u64 = 0u64
+    echo: ThumbsEcho = ThumbsEcho.Quiet
+}
+
+struct ThumbsDisplay {
+    dpi: u32 = 96u32
+    pending_dpi: Option<u32> = .None
+}
+
+@derive(Copy)
+struct ThumbsWorkerRun {
     decoder: Decoder = Decoder {}
     thread: u64 = 0u64
     tid: u32 = 0u32
-    running: bool = false
-    finished: bool = false
 }
+
+@derive(Copy)
+enum ThumbsWorker { Free, Running(ThumbsWorkerRun), Exited(u64) }
+
+@derive(Copy, Eq)
+enum ThumbsKeyAction {
+    Ignore, MoveLeft, MoveRight, MoveUp, MoveDown, PageUp, PageDown, First, Last, Pick, Cancel, Letter(u16),
+}
+
+@derive(Copy, Eq)
+enum ThumbsScrollAction { Ignore, Line(i32), Page(i32), Track, Top, Bottom }
 
 @derive(Copy)
 struct ThumbsRange {
@@ -299,21 +360,18 @@ struct ThumbsState {
     count: u64 = 0u64
     selection: u64 = 0u64
     generation: u64 = 0u64
-    ready: bool = false
-    done_pending: bool = false
-    picked_ok: bool = false
+    session: ThumbsSession = ThumbsSession.Starting
+    decision: ThumbsDecision = ThumbsDecision.Undecided
+    owner: ThumbsOwner = ThumbsOwner {}
     cells: Vec<ThumbsCell> = []
-    cached_bytes: u64 = 0u64
-    queue: Vec<ThumbsTask> = []
-    queue_head: u64 = 0u64
-    results: Vec<ThumbsResult> = []
+    cache: ThumbsCache = ThumbsCache {}
+    queue: ThumbsWorkQueue = ThumbsWorkQueue {}
+    inbox: ThumbsInbox = ThumbsInbox {}
     quit: bool = false
-    notify_pending: bool = false
     wake_event: u64 = 0u64
     quit_event: u64 = 0u64
     workers: Vec<ThumbsWorker> = []
-    old_parent_proc: u64 = 0u64
-    dpi: u32 = 96u32
+    display: ThumbsDisplay = ThumbsDisplay {}
     scale: f64 = 1.0
     thumb_px: i32 = THUMBS_CELL_PICTURE
     cell_w: i32 = 180i32
@@ -331,11 +389,8 @@ struct ThumbsState {
     view_w: i32 = 0i32
     view_h: i32 = 0i32
     scroll_y: i32 = 0i32
-    wheel_remainder: i8 = 0
-    typed: Vec<u16> = []
-    typed_at: u64 = 0u64
-    suppress_char: u16 = 0u16
-    suppress_at: u64 = 0u64
+    wheel: ThumbsWheel = ThumbsWheel {}
+    typeahead: ThumbsTypeahead = ThumbsTypeahead {}
     font: u64 = 0u64
     bg_brush: u64 = 0u64
     sel_brush: u64 = 0u64
@@ -419,6 +474,8 @@ extern service Thumbs {
     fn reset_event(event: u64) -> i32 = "ResetEvent"
     fn switch_to_thread() -> i32 = "SwitchToThread"
     fn get_active_processor_count(group: u32) -> u32 = "GetActiveProcessorCount"
+    fn set_timer(hwnd: u64, id: u64, elapse: u32, proc: u64) -> u64 = "SetTimer"
+    fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer"
 
     // Shell and theming.
     fn dwm_set_window_attribute(hwnd: u64, attr: u32, mut data: i32, size: u32) -> i32 = "DwmSetWindowAttribute"
@@ -560,15 +617,16 @@ priv fn thumbs_sync_scrollbar(s: ThumbsState) needs { Thumbs } {
 }
 
 priv fn thumbs_update_metrics(mut s: ThumbsState) needs { Thumbs } {
-    if s.dpi == 0u32 { s.dpi = 96u32 }
-    s.scale = s.dpi.to_f64() / 96.0
+    if s.display.dpi == 0u32 { s.display.dpi = 96u32 }
+    let dpi = s.display.dpi
+    s.scale = dpi.to_f64() / 96.0
     s.thumb_px = std.num.max(16, thumbs_px(s.scale, THUMBS_CELL_PICTURE))
     s.cell_w = s.thumb_px + 2i32 * thumbs_px(s.scale, THUMBS_CELL_PAD)
     s.margin = thumbs_px(s.scale, THUMBS_CELL_MARGIN)
     s.gap = thumbs_px(s.scale, THUMBS_TEXT_GAP)
     s.bottom_pad = thumbs_px(s.scale, THUMBS_TEXT_PAD)
     s.inset = thumbs_px(s.scale, THUMBS_TEXT_INSET)
-    let metric_scroll = Thumbs.get_system_metrics_for_dpi(THUMBS_SM_CXVSCROLL, s.dpi)
+    let metric_scroll = Thumbs.get_system_metrics_for_dpi(THUMBS_SM_CXVSCROLL, dpi)
     s.scroll_w = if metric_scroll <= 0i32 { 17i32 } else { metric_scroll }
 
     if s.font != 0u64 {
@@ -578,10 +636,10 @@ priv fn thumbs_update_metrics(mut s: ThumbsState) needs { Thumbs } {
     let metrics = ThumbsNonClientMetrics { cb_size: std.mem.size_of<ThumbsNonClientMetrics>().to_u32() }
     let lf = ThumbsLogFont {}
     if Thumbs.system_parameters_info_for_dpi(THUMBS_SPI_GETNONCLIENTMETRICS, metrics.cb_size, mut metrics,
-                                             0u32, s.dpi) != 0 {
+                                             0u32, dpi) != 0 {
         lf = metrics.message_font
     } else {
-        lf.height = -((10i32 * s.dpi.to_i32() + 36i32) / 72i32)
+        lf.height = -((10i32 * dpi.to_i32() + 36i32) / 72i32)
         lf.weight = 400i32
         thumbs_set_face(mut lf, "Segoe UI")
     }
@@ -676,9 +734,9 @@ priv fn thumbs_paint(s: ThumbsState, dc: u64) needs { Thumbs } {
             let bx = x + (s.cell_w - s.thumb_px) / 2
             let box = ThumbsRect { left: bx, top: y, right: bx + s.thumb_px, bottom: y + s.thumb_px }
             let c = s.cells[i]
-            if c.state == THUMBS_CELL_READY && c.pixels.data != 0u64 {
-                let w = c.pixels.width.to_i32()
-                let h = c.pixels.height.to_i32()
+            if c is .Ready(pixels) && pixels.data != 0u64 {
+                let w = pixels.width.to_i32()
+                let h = pixels.height.to_i32()
                 let ix = box.left + (s.thumb_px - w) / 2
                 let iy = box.top + (s.thumb_px - h) / 2
                 let info = ThumbsBitmapInfoHeader {
@@ -689,7 +747,7 @@ priv fn thumbs_paint(s: ThumbsState, dc: u64) needs { Thumbs } {
                     bit_count: 32u16,
                     compression: 0u32,
                 }
-                let _ = Thumbs.stretch_dibits(dc, ix, iy, w, h, 0i32, 0i32, w, h, c.pixels.data, info,
+                let _ = Thumbs.stretch_dibits(dc, ix, iy, w, h, 0i32, 0i32, w, h, pixels.data, info,
                                              THUMBS_DIB_RGB_COLORS, THUMBS_SRCCOPY)
             } else {
                 let inner = ThumbsRect {
@@ -731,35 +789,128 @@ priv fn thumbs_claim(handle: u64) -> ThumbsState needs { Thumbs } {
     }
 }
 
+priv fn thumbs_is_open(s: ThumbsState) -> bool {
+    s.session == ThumbsSession.Open
+}
+
+priv fn thumbs_owner_leave(mut s: ThumbsState, id: u64) {
+    if id != THUMBNAILS.to_u64() {
+        s.owner.handoff = ThumbsHandoff.Command(id)
+    }
+    if s.decision == ThumbsDecision.Undecided {
+        s.decision = ThumbsDecision.Cancelled
+    }
+}
+
+priv fn thumbs_queue_reset(mut q: ThumbsWorkQueue) {
+    q.tasks.clear()
+    q.head = 0u64
+}
+
+priv fn thumbs_queue_empty(q: ThumbsWorkQueue) -> bool {
+    q.head >= q.tasks.len()
+}
+
+priv fn thumbs_queue_take(mut q: ThumbsWorkQueue) -> Option<ThumbsTask> {
+    if q.head >= q.tasks.len() {
+        thumbs_queue_reset(mut q)
+        return .None
+    }
+    let task = q.tasks[q.head]
+    q.head += 1u64
+    if q.head >= q.tasks.len() {
+        thumbs_queue_reset(mut q)
+    }
+    .Some(task)
+}
+
+priv fn thumbs_queue_discard(mut q: ThumbsWorkQueue, mut cells: Vec<ThumbsCell>) {
+    let k = q.head
+    let n = q.tasks.len()
+    while k < n {
+        let t = q.tasks[k]
+        if t.index < cells.len() {
+            let c = cells[t.index]
+            if c is .Queued {
+                cells[t.index] = ThumbsCell.Empty
+            }
+        }
+        k += 1u64
+    }
+    thumbs_queue_reset(mut q)
+}
+
+priv fn thumbs_inbox_push(mut inbox: ThumbsInbox, move result: ThumbsResult) -> bool {
+    let post = inbox.notify == ThumbsNotify.Idle
+    if post { inbox.notify = ThumbsNotify.Posted }
+    inbox.results.push(move result)
+    post
+}
+
+priv fn thumbs_cache_add(mut c: ThumbsCache, pixels: Pixels) {
+    c.bytes += pixels.width.to_u64() * pixels.height.to_u64() * 4u64
+}
+
+priv fn thumbs_cache_drop(mut c: ThumbsCache, pixels: Pixels) {
+    let bytes = pixels.width.to_u64() * pixels.height.to_u64() * 4u64
+    c.bytes = if bytes <= c.bytes { c.bytes - bytes } else { 0u64 }
+}
+
+priv fn thumbs_cache_reset(mut c: ThumbsCache) {
+    c.bytes = 0u64
+}
+
+priv fn thumbs_wheel_reset(mut w: ThumbsWheel) {
+    w.remainder = 0i32
+}
+
+priv fn thumbs_wheel_settle(mut w: ThumbsWheel, total: i32, outward: bool) {
+    w.remainder = if outward { 0i32 } else { total % 120i32 }
+}
+
 priv fn thumbs_clear_queues(mut s: ThumbsState) needs { Client, std.Unsafe } {
-    s.queue.clear()
-    s.queue_head = 0u64
+    thumbs_queue_reset(mut s.queue)
     let i = 0u64
-    while i < s.results.len() {
-        let r = s.results[i]
+    while i < s.inbox.results.len() {
+        let r = s.inbox.results[i]
         if r.pixels.data != 0u64 {
             let p = r.pixels
             pixels_free(mut p)
         }
         i += 1u64
     }
-    s.results.clear()
-    s.notify_pending = false
+    s.inbox.results.clear()
+    s.inbox.notify = ThumbsNotify.Idle
 }
 
 // ---- Worker lifetime ------------------------------------------------------------------------
+
+priv fn thumbs_retire_worker(mut s: ThumbsState, slot_index: u64) {
+    if slot_index >= s.workers.len() { return }
+    let w = s.workers[slot_index]
+    match w {
+        .Running(run) => { s.workers[slot_index] = ThumbsWorker.Exited(run.thread) },
+        _ => {},
+    }
+}
 
 priv fn thumbs_stop_workers(handle: u64) needs { Thumbs, Client, std.Unsafe } {
     let s = thumbs_claim(handle)
     s.quit = true
     if s.quit_event != 0u64 { let _ = Thumbs.set_event(s.quit_event) }
+    if s.inbox.notify == ThumbsNotify.Timed && s.hwnd != 0u64 {
+        let _ = Thumbs.kill_timer(s.hwnd, THUMBS_RESULT_TIMER)
+    }
     let n = s.workers.len()
     let i = 0u64
     while i < n {
         let slot = s.workers[i]
-        if slot.running && !slot.finished && slot.thread != 0u64 {
-            let d = slot.decoder
-            dec_abandon(mut d)
+        match slot {
+            .Running(run) => {
+                let d = run.decoder
+                dec_abandon(mut d)
+            },
+            _ => {},
         }
         i += 1u64
     }
@@ -767,7 +918,16 @@ priv fn thumbs_stop_workers(handle: u64) needs { Thumbs, Client, std.Unsafe } {
     let threads: Vec<u64> = []
     let j = 0u64
     while j < n {
-        if s.workers[j].thread != 0u64 { threads.push(s.workers[j].thread) }
+        let slot = s.workers[j]
+        match slot {
+            .Running(run) => {
+                if run.thread != 0u64 { threads.push(run.thread) }
+            },
+            .Exited(thread) => {
+                if thread != 0u64 { threads.push(thread) }
+            },
+            _ => {},
+        }
         j += 1u64
     }
     std.hot.box_put<ThumbsState>(handle, move s)
@@ -779,7 +939,7 @@ priv fn thumbs_stop_workers(handle: u64) needs { Thumbs, Client, std.Unsafe } {
     let k = 0u64
     while k < s2.workers.len() {
         // Each joined worker has already closed its own decoder.
-        s2.workers[k] = ThumbsWorker {}
+        s2.workers[k] = ThumbsWorker.Free
         k += 1u64
     }
     if s2.quit_event != 0u64 { let _ = Thumbs.reset_event(s2.quit_event) }
@@ -799,14 +959,20 @@ priv fn thumbs_worker_run(state_handle: u64) needs { Thumbs, Client, std.Unsafe 
         let s = thumbs_claim(state_handle)
         let i = 0u64
         while i < s.workers.len() {
-            if s.workers[i].tid == tid {
-                slot_index = i
-                let slot = s.workers[i]
-                decoder = slot.decoder
-                found = true
-                break
+            let w = s.workers[i]
+            match w {
+                .Running(run) => {
+                    if run.tid == tid {
+                        slot_index = i
+                        decoder = run.decoder
+                        found = true
+                        i = s.workers.len()
+                    } else {
+                        i += 1u64
+                    }
+                },
+                _ => { i += 1u64 },
             }
-            i += 1u64
         }
         wake = s.wake_event
         quit_ev = s.quit_event
@@ -826,14 +992,9 @@ priv fn thumbs_worker_run(state_handle: u64) needs { Thumbs, Client, std.Unsafe 
             std.hot.box_put<ThumbsState>(state_handle, move s)
             break
         }
-        if s.queue_head >= s.queue.len() {
+        if thumbs_queue_empty(s.queue) {
             if r == THUMBS_WORKER_WAIT_TIMEOUT {
-                if slot_index < s.workers.len() {
-                    let w = s.workers[slot_index]
-                    w.finished = true
-                    w.running = false
-                    s.workers[slot_index] = w
-                }
+                thumbs_retire_worker(mut s, slot_index)
                 std.hot.box_put<ThumbsState>(state_handle, move s)
                 let d = decoder
                 dec_stop(mut d)
@@ -842,17 +1003,15 @@ priv fn thumbs_worker_run(state_handle: u64) needs { Thumbs, Client, std.Unsafe 
             std.hot.box_put<ThumbsState>(state_handle, move s)
             continue
         }
-        let task = s.queue[s.queue_head]
-        s.queue_head += 1u64
-        if s.queue_head >= s.queue.len() {
-            s.queue.clear()
-            s.queue_head = 0u64
+        let task = match thumbs_queue_take(mut s.queue) {
+            .Some(taken) => taken,
+            .None => ThumbsTask {},
+        }
+        if thumbs_queue_empty(s.queue) {
             let _ = Thumbs.reset_event(wake)
         }
         if task.index < s.cells.len() {
-            let c = s.cells[task.index]
-            c.state = THUMBS_CELL_LOADING
-            s.cells[task.index] = c
+            s.cells[task.index] = ThumbsCell.Loading
         }
         let path = if task.index < s.names.len() {
             std.text.concat(s.folder, s.names[task.index])
@@ -888,12 +1047,22 @@ priv fn thumbs_worker_run(state_handle: u64) needs { Thumbs, Client, std.Unsafe 
             std.hot.box_put<ThumbsState>(state_handle, move s2)
             break
         }
-        let post = !s2.notify_pending
-        s2.notify_pending = true
-        s2.results.push(ThumbsResult { generation: task.generation, index: task.index, ok, pixels })
+        let result = ThumbsResult { generation: task.generation, index: task.index, ok, pixels }
+        let post = thumbs_inbox_push(mut s2.inbox, move result)
         std.hot.box_put<ThumbsState>(state_handle, move s2)
         if post && hwnd != 0u64 {
-            let _ = Thumbs.post_message_w(hwnd, THUMBS_WM_RESULT, 0u64, 0i64)
+            if Thumbs.post_message_w(hwnd, THUMBS_WM_RESULT, 0u64, 0i64) == 0i32 {
+                let s3 = thumbs_claim(state_handle)
+                if s3.inbox.notify == ThumbsNotify.Posted {
+                    if Thumbs.set_timer(hwnd, THUMBS_RESULT_TIMER, THUMBS_RESULT_TIMER_MS, 0u64) != 0u64 {
+                        s3.inbox.notify = ThumbsNotify.Timed
+                    } else if Thumbs.post_message_w(hwnd, THUMBS_WM_RESULT, 0u64, 0i64) == 0i32 {
+                        // Keep the inbox open to the next worker notification instead of wedging.
+                        s3.inbox.notify = ThumbsNotify.Idle
+                    }
+                }
+                std.hot.box_put<ThumbsState>(state_handle, move s3)
+            }
         }
     }
     let d = decoder
@@ -911,32 +1080,42 @@ fn thumbs_worker(param: u64) -> u32 {
 }
 
 priv fn thumbs_ensure_workers(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
-    if !s.ready { return }
+    if !thumbs_is_open(s) { return }
     let i = 0u64
     let n = s.workers.len()
     while i < n {
         let slot = s.workers[i]
-        if slot.finished {
-            if slot.thread != 0u64 {
-                let _ = Thumbs.wait_for_single_object(slot.thread, THUMBS_WORKER_WAIT_INFINITE)
-                let _ = Thumbs.close_handle(slot.thread)
-            }
-            s.workers[i] = ThumbsWorker {}
+        match slot {
+            .Exited(thread) => {
+                if thread != 0u64 {
+                    let _ = Thumbs.wait_for_single_object(thread, THUMBS_WORKER_WAIT_INFINITE)
+                    let _ = Thumbs.close_handle(thread)
+                }
+                s.workers[i] = ThumbsWorker.Free
+            },
+            _ => {},
         }
         let current = s.workers[i]
-        if current.thread == 0u64 {
-            let dec = Decoder {}
-            // Publish the cancellation handle now; launch the sandbox on the first worker request.
-            if client_ensure_ptr(mut dec).is_some() {
-                let tid = 0u32
-                let th = Thumbs.create_thread(0u64, 0u64, std.ffi.CFn.raw(Thumbs.worker_sym()), s.handle,
-                                              0u32, mut tid)
-                if th != 0u64 {
-                    s.workers[i] = ThumbsWorker { decoder: dec, thread: th, tid, running: true, finished: false }
-                } else {
-                    dec_stop(mut dec)
+        match current {
+            .Free => {
+                let dec = Decoder {}
+                // Publish the cancellation handle now; launch the sandbox on the first worker request.
+                if client_ensure_ptr(mut dec).is_some() {
+                    let tid = 0u32
+                    let th = Thumbs.create_thread(0u64, 0u64, std.ffi.CFn.raw(Thumbs.worker_sym()), s.handle,
+                                                  0u32, mut tid)
+                    if th != 0u64 {
+                        s.workers[i] = ThumbsWorker.Running(ThumbsWorkerRun {
+                            decoder: dec,
+                            thread: th,
+                            tid,
+                        })
+                    } else {
+                        dec_stop(mut dec)
+                    }
                 }
-            }
+            },
+            _ => {},
         }
         i += 1u64
     }
@@ -950,38 +1129,22 @@ priv fn thumbs_enqueue_row(mut s: ThumbsState, row: i32) {
     let i = begin
     while i < end {
         let c = s.cells[i]
-        if c.state == THUMBS_CELL_EMPTY {
-            c.state = THUMBS_CELL_QUEUED
-            s.cells[i] = c
-            s.queue.push(ThumbsTask { generation: s.generation, index: i, box: s.thumb_px.to_u32() })
+        if c is .Empty {
+            s.cells[i] = ThumbsCell.Queued
+            s.queue.tasks.push(ThumbsTask { generation: s.generation, index: i, box: s.thumb_px.to_u32() })
         }
         i += 1u64
     }
 }
 
 priv fn thumbs_update_tasks(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
-    if !s.ready || s.rows == 0u64 {
-        s.queue.clear()
-        s.queue_head = 0u64
+    if !thumbs_is_open(s) || s.rows == 0u64 {
+        thumbs_queue_reset(mut s.queue)
         let _ = Thumbs.reset_event(s.wake_event)
         return
     }
     let w = thumbs_work_rows(s)
-    let qn = s.queue.len()
-    let k = s.queue_head
-    while k < qn {
-        let t = s.queue[k]
-        if t.index < s.cells.len() {
-            let c = s.cells[t.index]
-            if c.state == THUMBS_CELL_QUEUED {
-                c.state = THUMBS_CELL_EMPTY
-                s.cells[t.index] = c
-            }
-        }
-        k += 1u64
-    }
-    s.queue.clear()
-    s.queue_head = 0u64
+    thumbs_queue_discard(mut s.queue, mut s.cells)
     if w.last >= w.first {
         let v = thumbs_visible_rows(s)
         let vf = v.first
@@ -1003,7 +1166,7 @@ priv fn thumbs_update_tasks(mut s: ThumbsState) needs { Thumbs, Client, std.Unsa
             d += 1i32
         }
     }
-    if s.queue.is_empty() {
+    if s.queue.tasks.is_empty() {
         let _ = Thumbs.reset_event(s.wake_event)
     } else {
         thumbs_ensure_workers(mut s)
@@ -1019,15 +1182,18 @@ priv fn thumbs_free_result_pixels(r: ThumbsResult) needs { Client, std.Unsafe } 
 }
 
 priv fn thumbs_on_results(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
-    s.notify_pending = false
-    let batch_len = s.results.len()
+    if s.inbox.notify == ThumbsNotify.Timed && s.hwnd != 0u64 {
+        let _ = Thumbs.kill_timer(s.hwnd, THUMBS_RESULT_TIMER)
+    }
+    s.inbox.notify = ThumbsNotify.Idle
+    let batch_len = s.inbox.results.len()
     if s.hwnd == 0u64 || s.cells.len() == 0u64 {
         let i = 0u64
         while i < batch_len {
-            thumbs_free_result_pixels(s.results[i])
+            thumbs_free_result_pixels(s.inbox.results[i])
             i += 1u64
         }
-        s.results.clear()
+        s.inbox.results.clear()
         return
     }
     let v = thumbs_visible_rows(s)
@@ -1035,40 +1201,39 @@ priv fn thumbs_on_results(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe
     let visible_changed = false
     let i = 0u64
     while i < batch_len {
-        let r = s.results[i]
+        let r = s.inbox.results[i]
         if r.generation != s.generation || r.index >= s.cells.len() {
             thumbs_free_result_pixels(r)
         } else {
             let cell = s.cells[r.index]
-            if cell.state != THUMBS_CELL_LOADING {
-                thumbs_free_result_pixels(r)
-            } else {
-                let row = (r.index / s.cols.to_u64()).to_i32()
-                let in_cache = c_range.last >= c_range.first && row >= c_range.first && row <= c_range.last
-                let visible = v.last >= v.first && row >= v.first && row <= v.last
-                if r.ok && r.pixels.data != 0u64 && in_cache {
-                    let c2 = cell
-                    c2.pixels = r.pixels
-                    c2.state = THUMBS_CELL_READY
-                    s.cells[r.index] = c2
-                    s.cached_bytes += r.pixels.width.to_u64() * r.pixels.height.to_u64() * 4u64
-                    if visible { visible_changed = true }
-                } else {
-                    let c2 = cell
-                    if r.ok {
-                        c2.state = THUMBS_CELL_EMPTY
+            match cell {
+                .Loading => {
+                    let row = (r.index / s.cols.to_u64()).to_i32()
+                    let in_cache = c_range.last >= c_range.first && row >= c_range.first
+                        && row <= c_range.last
+                    let visible = v.last >= v.first && row >= v.first && row <= v.last
+                    if r.ok && r.pixels.data != 0u64 && in_cache {
+                        s.cells[r.index] = ThumbsCell.Ready(r.pixels)
+                        thumbs_cache_add(mut s.cache, r.pixels)
+                        if visible { visible_changed = true }
                     } else {
-                        c2.state = if in_cache { THUMBS_CELL_FAILED } else { THUMBS_CELL_EMPTY }
-                        if in_cache && visible { visible_changed = true }
+                        if r.ok {
+                            s.cells[r.index] = ThumbsCell.Empty
+                        } else if in_cache {
+                            s.cells[r.index] = ThumbsCell.Failed
+                            if visible { visible_changed = true }
+                        } else {
+                            s.cells[r.index] = ThumbsCell.Empty
+                        }
+                        thumbs_free_result_pixels(r)
                     }
-                    s.cells[r.index] = c2
-                    thumbs_free_result_pixels(r)
-                }
+                },
+                _ => { thumbs_free_result_pixels(r) },
             }
         }
         i += 1u64
     }
-    s.results.clear()
+    s.inbox.results.clear()
     if visible_changed {
         let _ = Thumbs.invalidate_rect(s.hwnd, 0u64, 0i32)
     }
@@ -1076,13 +1241,36 @@ priv fn thumbs_on_results(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe
 
 priv fn thumbs_drop_cell(mut s: ThumbsState, index: u64) needs { Client, std.Unsafe } {
     let cell = s.cells[index]
-    if cell.pixels.data != 0u64 {
-        let bytes = cell.pixels.width.to_u64() * cell.pixels.height.to_u64() * 4u64
-        s.cached_bytes = if bytes <= s.cached_bytes { s.cached_bytes - bytes } else { 0u64 }
-        let p = cell.pixels
-        pixels_free(mut p)
+    match cell {
+        .Ready(pixels) => {
+            if pixels.data != 0u64 {
+                thumbs_cache_drop(mut s.cache, pixels)
+                let p = pixels
+                pixels_free(mut p)
+            }
+        },
+        _ => {},
     }
-    s.cells[index] = ThumbsCell {}
+    s.cells[index] = ThumbsCell.Empty
+}
+
+priv fn thumbs_release_cells(mut s: ThumbsState) needs { Client, std.Unsafe } {
+    let i = 0u64
+    while i < s.cells.len() {
+        let cell = s.cells[i]
+        match cell {
+            .Ready(pixels) => {
+                if pixels.data != 0u64 {
+                    let p = pixels
+                    pixels_free(mut p)
+                }
+            },
+            _ => {},
+        }
+        s.cells[i] = ThumbsCell.Empty
+        i += 1u64
+    }
+    thumbs_cache_reset(mut s.cache)
 }
 
 priv fn thumbs_evict_row(mut s: ThumbsState, row: i32) needs { Client, std.Unsafe } {
@@ -1091,8 +1279,10 @@ priv fn thumbs_evict_row(mut s: ThumbsState, row: i32) needs { Client, std.Unsaf
     let end = std.num.min(s.count, begin + s.cols.to_u64())
     let i = begin
     while i < end {
-        if s.cells[i].state == THUMBS_CELL_READY {
-            thumbs_drop_cell(mut s, i)
+        let cell = s.cells[i]
+        match cell {
+            .Ready(_) => { thumbs_drop_cell(mut s, i) },
+            _ => {},
         }
         i += 1u64
     }
@@ -1108,7 +1298,7 @@ priv fn thumbs_evict(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
             thumbs_evict_row(mut s, row)
             row += 1i32
         }
-        s.cached_bytes = 0u64
+        thumbs_cache_reset(mut s.cache)
         return
     }
     let row = 0i32
@@ -1125,9 +1315,9 @@ priv fn thumbs_evict(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
     let width = std.num.max(1, s.view_w - s.scroll_w).to_u64()
     let height = std.num.max(1, s.view_h).to_u64()
     let cap = std.num.max(16u64 << 20u64, 5u64 * width * height * 4u64)
-    if s.cached_bytes <= cap { return }
+    if s.cache.bytes <= cap { return }
     let v = thumbs_visible_rows(s)
-    while s.cached_bytes > cap {
+    while s.cache.bytes > cap {
         let best_dist = -1i32
         let best_index = 0u64
         let r = cache.first
@@ -1143,9 +1333,15 @@ priv fn thumbs_evict(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
             let end = std.num.min(s.count, begin + s.cols.to_u64())
             let i = begin
             while i < end {
-                if s.cells[i].state == THUMBS_CELL_READY && dist > best_dist {
-                    best_dist = dist
-                    best_index = i
+                let cell = s.cells[i]
+                match cell {
+                    .Ready(_) => {
+                        if dist > best_dist {
+                            best_dist = dist
+                            best_index = i
+                        }
+                    },
+                    _ => {},
                 }
                 i += 1u64
             }
@@ -1172,7 +1368,7 @@ priv fn thumbs_hit_test(s: ThumbsState, x: i32, y: i32) -> Option<u64> {
 }
 
 priv fn thumbs_scroll_to(mut s: ThumbsState, y: i64) needs { Thumbs, Client, std.Unsafe } {
-    if s.hwnd == 0u64 || !s.ready { return }
+    if s.hwnd == 0u64 || !thumbs_is_open(s) { return }
     let target = thumbs_clamp_scroll(s, y)
     if target == s.scroll_y { return }
     s.scroll_y = target
@@ -1185,34 +1381,51 @@ priv fn thumbs_scroll_to(mut s: ThumbsState, y: i64) needs { Thumbs, Client, std
 // Carry high-resolution wheel fractions across messages. A remainder is
 // always in -119..119. Widen before arithmetic, then clamp before narrowing.
 priv fn thumbs_wheel_target(mut s: ThumbsState, delta: i16) -> i64 {
-    let total = s.wheel_remainder.to_i32() + delta.to_i32()
+    let total = s.wheel.remainder + delta.to_i32()
     let y = s.scroll_y.to_i64() - (total / 120).to_i64() * 3 * s.cell_h.to_i64()
     // Don't let a fraction pushing past an edge cancel the next reverse notch.
     let outward = (total > 0 && y <= 0) || (total < 0 && y >= thumbs_max_scroll(s).to_i64())
-    s.wheel_remainder = if outward { 0 } else { (total % 120).to_i8() }
+    thumbs_wheel_settle(mut s.wheel, total, outward)
     y
 }
 
-priv fn thumbs_on_scroll(mut s: ThumbsState, wp: u64) needs { Thumbs, Client, std.Unsafe } {
-    if !s.ready { return }
+priv fn thumbs_scroll_action(wp: u64) -> ThumbsScrollAction {
     let code = wp & 0xFFFFu64
     if code == THUMBS_SB_LINEUP {
-        thumbs_scroll_to(mut s, s.scroll_y.to_i64() - s.cell_h.to_i64())
+        ThumbsScrollAction.Line(-1i32)
     } else if code == THUMBS_SB_LINEDOWN {
-        thumbs_scroll_to(mut s, s.scroll_y.to_i64() + s.cell_h.to_i64())
+        ThumbsScrollAction.Line(1i32)
     } else if code == THUMBS_SB_PAGEUP {
-        thumbs_scroll_to(mut s, s.scroll_y.to_i64() - std.num.max(1, s.view_h - s.cell_h).to_i64())
+        ThumbsScrollAction.Page(-1i32)
     } else if code == THUMBS_SB_PAGEDOWN {
-        thumbs_scroll_to(mut s, s.scroll_y.to_i64() + std.num.max(1, s.view_h - s.cell_h).to_i64())
+        ThumbsScrollAction.Page(1i32)
     } else if code == THUMBS_SB_THUMBPOSITION || code == THUMBS_SB_THUMBTRACK {
-        let si = ThumbsScrollInfo { cb_size: 28u32, mask: THUMBS_SIF_TRACKPOS }
-        if Thumbs.get_scroll_info(s.scrollbar, THUMBS_SB_CTL, mut si) != 0 {
-            thumbs_scroll_to(mut s, si.track_pos.to_i64())
-        }
+        ThumbsScrollAction.Track
     } else if code == THUMBS_SB_TOP {
-        thumbs_scroll_to(mut s, 0)
+        ThumbsScrollAction.Top
     } else if code == THUMBS_SB_BOTTOM {
-        thumbs_scroll_to(mut s, thumbs_max_scroll(s).to_i64())
+        ThumbsScrollAction.Bottom
+    } else {
+        ThumbsScrollAction.Ignore
+    }
+}
+
+priv fn thumbs_on_scroll(mut s: ThumbsState, wp: u64) needs { Thumbs, Client, std.Unsafe } {
+    if !thumbs_is_open(s) { return }
+    match thumbs_scroll_action(wp) {
+        .Line(direction) => thumbs_scroll_to(mut s, s.scroll_y.to_i64()
+            + direction.to_i64() * s.cell_h.to_i64()),
+        .Page(direction) => thumbs_scroll_to(mut s, s.scroll_y.to_i64()
+            + direction.to_i64() * std.num.max(1, s.view_h - s.cell_h).to_i64()),
+        .Track => {
+            let si = ThumbsScrollInfo { cb_size: 28u32, mask: THUMBS_SIF_TRACKPOS }
+            if Thumbs.get_scroll_info(s.scrollbar, THUMBS_SB_CTL, mut si) != 0 {
+                thumbs_scroll_to(mut s, si.track_pos.to_i64())
+            }
+        },
+        .Top => thumbs_scroll_to(mut s, 0),
+        .Bottom => thumbs_scroll_to(mut s, thumbs_max_scroll(s).to_i64()),
+        .Ignore => {},
     }
 }
 
@@ -1288,13 +1501,34 @@ priv fn thumbs_jump_prefix(mut s: ThumbsState, prefix: [u16], keep_current: bool
     false
 }
 
+priv fn thumbs_typeahead_clear(mut ta: ThumbsTypeahead) {
+    ta.buffer.clear()
+}
+
+priv fn thumbs_typeahead_arm_echo(mut ta: ThumbsTypeahead, ch: u16, now: u64) {
+    ta.echo = ThumbsEcho.Pending { key: ch, at: now }
+}
+
+priv fn thumbs_typeahead_consume_echo(mut ta: ThumbsTypeahead, ch: u16, now: u64) -> bool {
+    let suppressed = match ta.echo {
+        ThumbsEcho.Pending { key, at } => now - at < 300u64 && thumbs_lower_u16(ch) == thumbs_lower_u16(key),
+        ThumbsEcho.Quiet => false,
+    }
+    ta.echo = ThumbsEcho.Quiet
+    suppressed
+}
+
+priv fn thumbs_typeahead_push(mut ta: ThumbsTypeahead, ch: u16, now: u64) {
+    if now - ta.typed_at > 1200u64 { ta.buffer.clear() }
+    ta.typed_at = now
+    if ta.buffer.len() >= 32u64 { ta.buffer.clear() }
+    ta.buffer.push(ch)
+}
+
 priv fn thumbs_type_letter(mut s: ThumbsState, ch: u16) needs { Thumbs, Client, std.Unsafe } {
     let now = Thumbs.get_tick_count64()
-    if now - s.typed_at > 1200u64 { s.typed.clear() }
-    s.typed_at = now
-    if s.typed.len() >= 32u64 { s.typed.clear() }
-    s.typed.push(ch)
-    let prefix: Vec<u16> = s.typed.clone()
+    thumbs_typeahead_push(mut s.typeahead, ch, now)
+    let prefix: Vec<u16> = s.typeahead.buffer.clone()
     let first = prefix[0u64]
     let same = true
     for c in prefix {
@@ -1310,45 +1544,73 @@ priv fn thumbs_type_letter(mut s: ThumbsState, ch: u16) needs { Thumbs, Client, 
         let _ = thumbs_jump_prefix(mut s, prefix.view_of(), false)
         return
     }
-    if thumbs_jump_prefix(mut s, prefix.view_of(), s.typed.len() > 1u64) { return }
+    if thumbs_jump_prefix(mut s, prefix.view_of(), s.typeahead.buffer.len() > 1u64) { return }
     prefix.clear()
     prefix.push(ch)
-    s.typed.clear()
-    s.typed.push(ch)
+    thumbs_typeahead_clear(mut s.typeahead)
+    s.typeahead.buffer.push(ch)
     let _ = thumbs_jump_prefix(mut s, prefix.view_of(), false)
+}
+
+priv fn thumbs_page_rows(s: ThumbsState) -> i32 {
+    let rows = std.num.max(1, s.view_h - 2i32 * s.margin) / std.num.max(1, s.cell_h)
+    if rows < 1i32 { 1i32 } else { rows }
+}
+
+priv fn thumbs_key_action(key: u64) -> ThumbsKeyAction {
+    let k = key & 0xFFFFu64
+    if k == THUMBS_VK_LEFT {
+        ThumbsKeyAction.MoveLeft
+    } else if k == THUMBS_VK_RIGHT {
+        ThumbsKeyAction.MoveRight
+    } else if k == THUMBS_VK_UP {
+        ThumbsKeyAction.MoveUp
+    } else if k == THUMBS_VK_DOWN {
+        ThumbsKeyAction.MoveDown
+    } else if k == THUMBS_VK_PRIOR {
+        ThumbsKeyAction.PageUp
+    } else if k == THUMBS_VK_NEXT {
+        ThumbsKeyAction.PageDown
+    } else if k == THUMBS_VK_HOME {
+        ThumbsKeyAction.First
+    } else if k == THUMBS_VK_END {
+        ThumbsKeyAction.Last
+    } else if k == THUMBS_VK_RETURN {
+        ThumbsKeyAction.Pick
+    } else if k == THUMBS_VK_ESCAPE || k == THUMBS_VK_T {
+        ThumbsKeyAction.Cancel
+    } else if k >= 0x41u64 && k <= 0x5au64 {
+        ThumbsKeyAction.Letter((k + 32u64).to_u16())
+    } else {
+        ThumbsKeyAction.Ignore
+    }
 }
 
 priv fn thumbs_on_key(mut s: ThumbsState, key: u64) needs { Thumbs, Client, std.Unsafe } {
     if s.count == 0u64 { return }
-    let page_rows = std.num.max(1, s.view_h - 2i32 * s.margin) / std.num.max(1, s.cell_h)
-    if page_rows < 1i32 { page_rows = 1i32 }
-    let k = key & 0xFFFFu64
-    if k == THUMBS_VK_LEFT {
-        thumbs_move_selection(mut s, s.selection.to_i64() - 1i64)
-    } else if k == THUMBS_VK_RIGHT {
-        thumbs_move_selection(mut s, s.selection.to_i64() + 1i64)
-    } else if k == THUMBS_VK_UP {
-        thumbs_move_vertical(mut s, -1i32)
-    } else if k == THUMBS_VK_DOWN {
-        thumbs_move_vertical(mut s, 1i32)
-    } else if k == THUMBS_VK_PRIOR {
-        thumbs_move_rows(mut s, -page_rows.to_i64())
-    } else if k == THUMBS_VK_NEXT {
-        thumbs_move_rows(mut s, page_rows.to_i64())
-    } else if k == THUMBS_VK_HOME {
-        thumbs_move_selection(mut s, 0i64)
-    } else if k == THUMBS_VK_END {
-        thumbs_move_selection(mut s, s.count.to_i64() - 1i64)
-    } else if k == THUMBS_VK_RETURN {
-        thumbs_pick(mut s)
-    } else if k == THUMBS_VK_ESCAPE {
-        thumbs_cancel(mut s)
-    } else if k == THUMBS_VK_T {
-        thumbs_cancel(mut s)
-    } else if k >= 0x41u64 && k <= 0x5au64 {
-        s.suppress_char = k.to_u16()
-        s.suppress_at = Thumbs.get_tick_count64()
-        thumbs_type_letter(mut s, (k + 32u64).to_u16())
+    match thumbs_key_action(key) {
+        .MoveLeft => thumbs_move_selection(mut s, s.selection.to_i64() - 1i64),
+        .MoveRight => thumbs_move_selection(mut s, s.selection.to_i64() + 1i64),
+        .MoveUp => thumbs_move_vertical(mut s, -1i32),
+        .MoveDown => thumbs_move_vertical(mut s, 1i32),
+        .PageUp => {
+            let page_rows = thumbs_page_rows(s)
+            thumbs_move_rows(mut s, -page_rows.to_i64())
+        },
+        .PageDown => {
+            let page_rows = thumbs_page_rows(s)
+            thumbs_move_rows(mut s, page_rows.to_i64())
+        },
+        .First => thumbs_move_selection(mut s, 0i64),
+        .Last => thumbs_move_selection(mut s, s.count.to_i64() - 1i64),
+        .Pick => thumbs_pick(mut s),
+        .Cancel => thumbs_cancel(mut s),
+        .Letter(ch) => {
+            let now = Thumbs.get_tick_count64()
+            thumbs_typeahead_arm_echo(mut s.typeahead, ch, now)
+            thumbs_type_letter(mut s, ch)
+        },
+        .Ignore => {},
     }
 }
 
@@ -1356,67 +1618,64 @@ priv fn thumbs_on_char(mut s: ThumbsState, wp: u64) needs { Thumbs, Client, std.
     if wp < 32u64 || wp == 127u64 { return }
     let ch = (wp & 0xFFFFu64).to_u16()
     let now = Thumbs.get_tick_count64()
-    if s.suppress_char != 0u16 && now - s.suppress_at < 300u64
-            && thumbs_lower_u16(ch) == thumbs_lower_u16(s.suppress_char) {
-        s.suppress_char = 0u16
-        return
-    }
-    s.suppress_char = 0u16
+    if thumbs_typeahead_consume_echo(mut s.typeahead, ch, now) { return }
     if ch == 116u16 || ch == 84u16 { return }
     if !thumbs_is_print(ch) { return }
     thumbs_type_letter(mut s, ch)
 }
 
-priv fn thumbs_pick(mut s: ThumbsState) needs { Thumbs } {
-    if s.done_pending || s.parent == 0u64 { return }
-    s.done_pending = true
-    s.picked_ok = true
+priv fn thumbs_decide(mut s: ThumbsState, decision: ThumbsDecision) needs { Thumbs } {
+    if s.decision != ThumbsDecision.Undecided || s.parent == 0u64 { return }
+    s.decision = decision
     Thumbs.post_quit_message(0i32)
 }
 
+priv fn thumbs_pick(mut s: ThumbsState) needs { Thumbs } {
+    thumbs_decide(mut s, ThumbsDecision.Picked)
+}
+
 priv fn thumbs_cancel(mut s: ThumbsState) needs { Thumbs } {
-    if s.done_pending || s.parent == 0u64 { return }
-    s.done_pending = true
-    s.picked_ok = false
-    Thumbs.post_quit_message(0i32)
+    thumbs_decide(mut s, ThumbsDecision.Cancelled)
 }
 
 // ---- Window messages ------------------------------------------------------------------------
 
 priv fn thumbs_known_message(msg: u32) -> bool {
     msg == THUMBS_WM_PRINTCLIENT || msg == THUMBS_WM_PRINT || msg == THUMBS_WM_RESULT
-        || msg == THUMBS_WM_DESTROY || msg == THUMBS_WM_KEYDOWN || msg == THUMBS_WM_CHAR
-        || msg == THUMBS_WM_LBUTTONDOWN || msg == THUMBS_WM_LBUTTONDBLCLK
+        || msg == THUMBS_WM_TIMER || msg == THUMBS_WM_DESTROY || msg == THUMBS_WM_KEYDOWN
+        || msg == THUMBS_WM_CHAR || msg == THUMBS_WM_LBUTTONDOWN || msg == THUMBS_WM_LBUTTONDBLCLK
         || msg == THUMBS_WM_MOUSEWHEEL || msg == THUMBS_WM_VSCROLL
 }
 
 priv fn thumbs_handle_message(mut s: ThumbsState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
         needs { Thumbs, Client, std.Unsafe } {
     if msg == THUMBS_WM_PRINTCLIENT {
-        if s.ready { thumbs_paint(s, wp) }
+        if thumbs_is_open(s) { thumbs_paint(s, wp) }
         return 0i64
     } else if msg == THUMBS_WM_PRINT {
-        if (lp & THUMBS_PRF_CLIENT) != 0i64 && s.ready { thumbs_paint(s, wp) }
+        if (lp & THUMBS_PRF_CLIENT) != 0i64 && thumbs_is_open(s) { thumbs_paint(s, wp) }
         return 0i64
     } else if msg == THUMBS_WM_RESULT {
-        if s.ready { thumbs_on_results(mut s) }
+        if thumbs_is_open(s) { thumbs_on_results(mut s) }
+        return 0i64
+    } else if msg == THUMBS_WM_TIMER {
+        if wp == THUMBS_RESULT_TIMER && thumbs_is_open(s) { thumbs_on_results(mut s) }
         return 0i64
     } else if msg == THUMBS_WM_DESTROY {
-        if !s.done_pending {
-            s.done_pending = true
-            s.picked_ok = false
+        if s.decision == ThumbsDecision.Undecided {
+            s.decision = ThumbsDecision.Cancelled
             Thumbs.post_quit_message(0i32)
         }
         return 0i64
     } else if msg == THUMBS_WM_KEYDOWN {
-        if s.ready { thumbs_on_key(mut s, wp) }
+        if thumbs_is_open(s) { thumbs_on_key(mut s, wp) }
         return 0i64
     } else if msg == THUMBS_WM_CHAR {
-        if s.ready { thumbs_on_char(mut s, wp) }
+        if thumbs_is_open(s) { thumbs_on_char(mut s, wp) }
         return 0i64
     } else if msg == THUMBS_WM_LBUTTONDOWN || msg == THUMBS_WM_LBUTTONDBLCLK {
         let _ = Thumbs.set_focus(hwnd)
-        if s.ready {
+        if thumbs_is_open(s) {
             let p = mouse_point(lp)
             match thumbs_hit_test(s, p.x, p.y) {
                 .Some(index) => {
@@ -1431,57 +1690,63 @@ priv fn thumbs_handle_message(mut s: ThumbsState, hwnd: u64, msg: u32, wp: u64, 
         }
         return 0i64
     } else if msg == THUMBS_WM_MOUSEWHEEL {
-        if s.ready {
+        if thumbs_is_open(s) {
             let target = thumbs_wheel_target(mut s, wheel_delta(wp))
             thumbs_scroll_to(mut s, target)
         }
         return 0i64
     } else if msg == THUMBS_WM_VSCROLL {
-        if s.ready { thumbs_on_scroll(mut s, wp) }
+        if thumbs_is_open(s) { thumbs_on_scroll(mut s, wp) }
         return 0i64
     }
     0i64
 }
 
+priv fn thumbs_request_dpi(mut s: ThumbsState) -> Option<u32> needs { Thumbs } {
+    if s.hwnd == 0u64 { return .None }
+    let raw_dpi = Thumbs.get_dpi_for_window(s.hwnd)
+    let ndpi = if raw_dpi == 0u32 { 96u32 } else { raw_dpi }
+    if ndpi == s.display.dpi { return .None }
+    s.display.pending_dpi = .Some(ndpi)
+    .Some(ndpi)
+}
+
+priv fn thumbs_apply_dpi(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
+    if s.display.pending_dpi is .Some(dpi) {
+        s.display.pending_dpi = .None
+        s.display.dpi = dpi
+        thumbs_update_metrics(mut s)
+        thumbs_release_cells(mut s)
+        s.generation += 1u64
+        thumbs_wheel_reset(mut s.wheel)
+    }
+}
+
+priv fn thumbs_layout_refresh(mut s: ThumbsState) needs { Thumbs, Client, std.Unsafe } {
+    thumbs_compute_layout(mut s)
+    thumbs_evict(mut s)
+    thumbs_update_tasks(mut s)
+}
+
 priv fn thumbs_relayout_handle(handle: u64) needs { Thumbs, Client, std.Unsafe } {
     let s = thumbs_claim(handle)
-    if s.hwnd == 0u64 || !s.ready {
+    if s.hwnd == 0u64 || !thumbs_is_open(s) {
         std.hot.box_put<ThumbsState>(handle, move s)
         return
     }
     let hwnd = s.hwnd
-    let raw_dpi = Thumbs.get_dpi_for_window(hwnd)
-    let ndpi = if raw_dpi == 0u32 { 96u32 } else { raw_dpi }
-    if ndpi != s.dpi {
+    let pending = thumbs_request_dpi(mut s)
+    if pending is .Some(_) {
         std.hot.box_put<ThumbsState>(handle, move s)
         thumbs_stop_workers(handle)
         let s2 = thumbs_claim(handle)
-        s2.dpi = ndpi
-        thumbs_update_metrics(mut s2)
-        let i = 0u64
-        while i < s2.cells.len() {
-            let cell = s2.cells[i]
-            if cell.pixels.data != 0u64 {
-                let p = cell.pixels
-                pixels_free(mut p)
-            }
-            s2.cells[i] = ThumbsCell {}
-            i += 1u64
-        }
-        s2.cached_bytes = 0u64
-        s2.generation += 1u64
-        s2.wheel_remainder = 0
-        thumbs_compute_layout(mut s2)
-        thumbs_evict(mut s2)
-        thumbs_update_tasks(mut s2)
+        thumbs_apply_dpi(mut s2)
+        thumbs_layout_refresh(mut s2)
         std.hot.box_put<ThumbsState>(handle, move s2)
-        let _ = Thumbs.invalidate_rect(hwnd, 0u64, 0i32)
-        return
+    } else {
+        thumbs_layout_refresh(mut s)
+        std.hot.box_put<ThumbsState>(handle, move s)
     }
-    thumbs_compute_layout(mut s)
-    thumbs_evict(mut s)
-    thumbs_update_tasks(mut s)
-    std.hot.box_put<ThumbsState>(handle, move s)
     let _ = Thumbs.invalidate_rect(hwnd, 0u64, 0i32)
 }
 
@@ -1504,7 +1769,7 @@ priv fn thumbs_proc_dispatch(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
         let dc = Thumbs.begin_paint(hwnd, mut ps)
         if dc != 0u64 {
             let s = thumbs_claim(handle)
-            if s.ready { thumbs_paint(s, dc) }
+            if thumbs_is_open(s) { thumbs_paint(s, dc) }
             std.hot.box_put<ThumbsState>(handle, move s)
         }
         let _ = Thumbs.end_paint(hwnd, ps)
@@ -1526,10 +1791,19 @@ fn thumbs_window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
     }
 }
 
+priv fn thumbs_owner_leave_id(msg: u32, wp: u64, lp: i64) -> Option<u64> {
+    if msg == 16u32 {
+        .Some(EXIT.to_u64())
+    } else if msg == 0x111u32 && lp == 0i64 {
+        .Some(wp & 65535u64)
+    } else {
+        .None
+    }
+}
+
 priv fn thumbs_parent_dispatch(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { Thumbs, MainApi } {
     // Finish the modal loop before asking the owner to act on its current file.
-    if msg == 16 || (msg == 0x111 && lp == 0) {
-        let id = if msg == 16 { EXIT.to_u64() } else { wp & 65535 }
+    if thumbs_owner_leave_id(msg, wp, lp) is .Some(id) {
         let _ = Thumbs.post_message_w(hwnd, THUMBS_WM_LEAVE, id, 0)
         return 0
     }
@@ -1670,10 +1944,10 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
     let workers: Vec<ThumbsWorker> = []
     let wi = 0u32
     while wi < worker_count {
-        workers.push(ThumbsWorker {})
+        workers.push(ThumbsWorker.Free)
         wi += 1u32
     }
-    let cells: Vec<ThumbsCell> = Vec.filled(count, ThumbsCell {})
+    let cells: Vec<ThumbsCell> = Vec.filled(count, ThumbsCell.Empty)
     let dpi_raw = Thumbs.get_dpi_for_window(overlay)
     let dpi = if dpi_raw == 0u32 { 96u32 } else { dpi_raw }
     let st = ThumbsState {
@@ -1689,7 +1963,7 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
         wake_event: wake,
         quit_event,
         workers,
-        dpi,
+        display: ThumbsDisplay { dpi: dpi },
         bg_brush,
         sel_brush,
         sel_border_brush,
@@ -1710,7 +1984,7 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
     {
         let s = thumbs_claim(handle)
         s.handle = handle
-        s.ready = true
+        s.session = ThumbsSession.Open
         thumbs_compute_layout(mut s)
         let row = s.selection / s.cols.to_u64()
         s.scroll_y = thumbs_clamp_scroll(s, s.margin.to_i64() + row.to_i64() * s.cell_h.to_i64()
@@ -1734,7 +2008,7 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
         let _ = Thumbs.set_prop_w(owner, old_name[0..32], old_proc)
         let _ = Thumbs.set_prop_w(owner, ov_name[0..32], overlay)
         let s = thumbs_claim(handle)
-        s.old_parent_proc = old_proc
+        s.owner.old_proc = old_proc
         std.hot.box_put<ThumbsState>(handle, move s)
     }
 
@@ -1742,24 +2016,27 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
     loop {
         let r = Thumbs.get_message_w(mut messages, 0u64, 0u32, 0u32)
         if r <= 0i32 { break }
-        if messages.hwnd == owner && messages.id == THUMBS_WM_LEAVE { break }
+        if messages.hwnd == owner && messages.id == THUMBS_WM_LEAVE {
+            let s = thumbs_claim(handle)
+            thumbs_owner_leave(mut s, messages.wp)
+            std.hot.box_put<ThumbsState>(handle, move s)
+            break
+        }
         let _ = Thumbs.translate_message(messages)
         let _ = Thumbs.dispatch_message_w(messages)
     }
 
-    // The picked path before tearing the state down.
+    // The picked path and owner handoff before tearing the state down.
     let selected = ""
+    let old_parent_proc = 0u64
+    let handoff: ThumbsHandoff = ThumbsHandoff.Stay
     {
         let s = thumbs_claim(handle)
-        if s.picked_ok && s.selection < s.names.len() {
+        if s.decision == ThumbsDecision.Picked && s.selection < s.names.len() {
             selected = std.text.concat(s.folder, s.names[s.selection])
         }
-        std.hot.box_put<ThumbsState>(handle, move s)
-    }
-    let old_parent_proc = 0u64
-    {
-        let s = thumbs_claim(handle)
-        old_parent_proc = s.old_parent_proc
+        old_parent_proc = s.owner.old_proc
+        handoff = s.owner.handoff
         std.hot.box_put<ThumbsState>(handle, move s)
     }
     if old_parent_proc != 0u64 && Thumbs.is_window(owner) != 0 {
@@ -1772,16 +2049,7 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
     thumbs_stop_workers(handle)
     {
         let s = thumbs_claim(handle)
-        let i = 0u64
-        while i < s.cells.len() {
-            let cell = s.cells[i]
-            if cell.pixels.data != 0u64 {
-                let p = cell.pixels
-                pixels_free(mut p)
-            }
-            s.cells[i] = ThumbsCell {}
-            i += 1u64
-        }
+        thumbs_release_cells(mut s)
         delete_thumbs_gdi(s)
         if s.wake_event != 0u64 {
             let _ = Thumbs.close_handle(s.wake_event)
@@ -1806,16 +2074,17 @@ pub fn show_thumbnails(owner: u64, path: str) -> str needs { Thumbs, Files, Clie
         s.names_wide.clear()
         s.cells.clear()
         s.workers.clear()
-        s.typed.clear()
+        thumbs_typeahead_clear(mut s.typeahead)
         s.folder = ""
-        s.ready = false
-        s.done_pending = false
-        s.picked_ok = false
+        s.session = ThumbsSession.Closed
+        s.decision = ThumbsDecision.Undecided
+        s.owner.handoff = ThumbsHandoff.Stay
         std.hot.box_put<ThumbsState>(handle, move s)
     }
     let _ = std.hot.try_box_drop<ThumbsState>(handle)
-    if messages.id == THUMBS_WM_LEAVE && messages.wp != THUMBNAILS.to_u64() {
-        let _ = Thumbs.post_message_w(owner, 0x111, messages.wp, 0)
+    match handoff {
+        .Command(id) => { let _ = Thumbs.post_message_w(owner, 0x111, id, 0) },
+        .Stay => {},
     }
     selected
 }

@@ -5,6 +5,18 @@ namespace transfuse
 
 fn raw_bad() -> Error { Error { message: "This camera raw photo is damaged, or of a camera that isn't known yet." } }
 
+/// The families of camera raw file whose first bytes say how to read them.
+@derive(Copy, Eq)
+priv enum RawKind { Fuji, Minolta, Ciff, CanonBoxes, Phase, Folder }
+
+/// The kinds of file that keep a TIFF directory but have their own sensor reader.
+@derive(Copy, Eq)
+priv enum FolderKind { Pana, Olympus, Picture }
+
+/// Whether only the shape of the sensor is wanted or also the numbers of its dots.
+@derive(Copy, Eq)
+priv enum ReadStage { Shape, Dots }
+
 /// What the sensor saw, and what is known about it.
 priv struct Negative {
     w: u64 = 0, h: u64 = 0
@@ -92,9 +104,19 @@ priv fn Album.real(b: Album, d: [u8], dir: u64, tag: u64) -> Vec<f64> {
     out
 }
 
+/// One photo that a camera put inside its file.
+@derive(Copy)
+priv struct Shot { w: u64, h: u64, at: u64 }
+
+/// What an embedded-photo search found.
+priv enum PreviewPick { Taken(Photo), Example(image.Image), Neither }
+
+/// The camera's own photos inside the file, largest first.
+priv struct Previews { shots: Vec<Shot> }
+
 /// The photos inside, as JPEG: their size and where they start. Largest first.
-priv fn photos_inside(d: [u8]) -> Vec<(u64, u64, u64)> {
-    let out: Vec<(u64, u64, u64)> = []
+priv fn shots_inside(d: [u8]) -> Vec<Shot> {
+    let out: Vec<Shot> = []
     let i: u64 = 0
     while i + 12 < d.len() {
         if d[i] != 255 || d[i + 1] != 0xd8 || d[i + 2] != 255 { i += 1; continue }
@@ -103,7 +125,7 @@ priv fn photos_inside(d: [u8]) -> Vec<(u64, u64, u64)> {
             if k + 10 > d.len() || d[k] != 255 { break }
             let m = d[k + 1]
             if m == 0xc0 || m == 0xc1 || m == 0xc2 {
-                if d[k + 4] == 8 && d[k + 9] == 3 { out.push((HIGH.u16(d, k + 7), HIGH.u16(d, k + 5), i)) }
+                if d[k + 4] == 8 && d[k + 9] == 3 { out.push(Shot { w: HIGH.u16(d, k + 7), h: HIGH.u16(d, k + 5), at: i }) }
                 break
             }
             if m == 0xda || m == 0xc3 || m < 0xc0 { break }
@@ -112,8 +134,31 @@ priv fn photos_inside(d: [u8]) -> Vec<(u64, u64, u64)> {
         i += 3
     }
     // The smaller of two goes after the larger.
-    for a in 1..out.len() { let b = a; while b > 0 && out[b].0 * out[b].1 > out[b - 1].0 * out[b - 1].1 { let t = out[b]; out[b] = out[b - 1]; out[b - 1] = t; b -= 1 } }
+    for a in 1..out.len() { let b = a; while b > 0 && out[b].w * out[b].h > out[b - 1].w * out[b - 1].h { let t = out[b]; out[b] = out[b - 1]; out[b - 1] = t; b -= 1 } }
     out
+}
+
+priv fn Previews.of(d: [u8]) -> Previews { Previews { shots: shots_inside(d) } }
+
+/// The first photo wide enough to stand in when the sensor cannot be read.
+priv fn Previews.fallback(p: Previews, d: [u8], way: u64) -> Option<Photo> {
+    for shot in p.shots {
+        if shot.w >= 600 { if photo_at(d, shot.at) is .Some(m) { return .Some(as_taken(move m, way)) } }
+    }
+    .None
+}
+
+/// A full-size photo, or the small one to develop the dots by, or neither.
+priv fn Previews.pick(p: Previews, d: [u8], n: Negative, way: u64) -> PreviewPick {
+    for shot in p.shots {
+        if shot.w > n.wide * 5 / 4 && shot.h > n.high * 5 / 4 && n.wide * n.high < 4000000 { continue }
+        if shot.w < 100 { break }
+        if photo_at(d, shot.at) is .Some(m) {
+            if shot.w * 100 >= n.wide * 92 && shot.h * 100 >= n.high * 92 { return .Taken(as_taken(move m, way)) }
+            return .Example(move m)
+        }
+    }
+    .Neither
 }
 
 /// The JPEG that starts at a place, up to the mark that ends it.
@@ -127,10 +172,33 @@ priv fn photo_at(d: [u8], at: u64) -> Option<image.Image> {
     if (try image.decode(d[at..end], image.Caps { max_pixels: image.MAX_RASTER_PIXELS })) is .Ok(p) { .Some(p) } else { .None }
 }
 
+/// The first bytes some cameras stamp on their raw files before any TIFF directory.
+priv fn stamped_raw(d: [u8]) -> bool {
+    if starts(d, b"FUJIFILMCCD-RAW") || starts(d, b"\0MRM") || starts(d, b"FOVb") || starts(d, b"IIU\0") || starts(d, b"IIRO") || starts(d, b"IIRS") || starts(d, b"MMOR") { return true }
+    d.len() > 14 && starts(d[6..14], b"HEAPCCDR") || d.len() > 12 && starts(d[4..12], b"ftypcrx ")
+}
+
+/// What kind of raw file this is from its first bytes, for the readers that know it.
+priv fn probe_raw(d: [u8]) -> Option<RawKind> {
+    if starts(d, b"FUJIFILMCCD-RAW") { return .Some(.Fuji) }
+    if starts(d, b"\0MRM") { return .Some(.Minolta) }
+    if d.len() > 14 && starts(d[6..14], b"HEAPCCDR") { return .Some(.Ciff) }
+    if d.len() > 12 && starts(d[4..12], b"ftypcrx ") { return .Some(.CanonBoxes) }
+    if d.len() > 16 && starts(d[8..12], b"IIII") { return .Some(.Phase) }
+    if starts(d, b"II") || starts(d, b"MM") { return .Some(.Folder) }
+    .None
+}
+
+/// Which sensor reader a TIFF that starts with II or MM needs.
+priv fn folder_kind(d: [u8]) -> FolderKind {
+    if starts(d, b"IIU\0") { return .Pana }
+    if starts(d, b"IIRO") || starts(d, b"IIRS") || starts(d, b"MMOR") { return .Olympus }
+    .Picture
+}
+
 /// Whether this is what a camera's sensor saw, by its first bytes or by what its TIFF says of its dots.
 pub fn is_raw(d: [u8]) -> bool {
-    if starts(d, b"FUJIFILMCCD-RAW") || starts(d, b"\0MRM") || starts(d, b"FOVb") || starts(d, b"IIU\0") || starts(d, b"IIRO") || starts(d, b"IIRS") || starts(d, b"MMOR") { return true }
-    if d.len() > 14 && starts(d[6..14], b"HEAPCCDR") || d.len() > 12 && starts(d[4..12], b"ftypcrx ") { return true }
+    if stamped_raw(d) { return true }
     if !starts(d, b"II*\0") && !starts(d, b"MM\0*") { return false }
     if starts(d[std.num.min<u64>(8, d.len())..d.len()], b"IIII") || starts(d[std.num.min<u64>(8, d.len())..d.len()], b"CR\x02") { return true }
     let b = album(d, 0)
@@ -146,39 +214,35 @@ pub fn is_raw(d: [u8]) -> bool {
 }
 
 fn decode_raw(d: [u8]) -> Photo needs { std.tasks.Tasks } fails { Error } {
-    let photos = photos_inside(d)
+    let previews = Previews.of(d)
     let turn: Option<u64> = .None
     // Read only the numbers of the sensor first: a camera's own full-size photo needs none of its dots.
-    let head = try read_negative(d, mut turn, false)
+    let head = try read_negative(d, mut turn, .Shape)
     let way = turn ?? 1
     if head is .Err(_) {
         // Nothing but the camera's own photo to go by.
-        for p in photos { if p.0 >= 600 { if photo_at(d, p.2) is .Some(m) { return as_taken(move m, way) } } }
+        if previews.fallback(d, way) is .Some(p) { return p }
         let _ = head?
         fail raw_bad()
     }
     let n = head?
     let example: Option<image.Image> = .None
-    for p in photos {
-        if p.0 > n.wide * 5 / 4 && p.1 > n.high * 5 / 4 && n.wide * n.high < 4000000 { continue }
-        if p.0 < 100 { break }
-        if photo_at(d, p.2) is .Some(m) {
-            if p.0 * 100 >= n.wide * 92 && p.1 * 100 >= n.high * 92 { return as_taken(move m, way) }
-            example = .Some(move m)
-            break
-        }
+    match previews.pick(d, n, way) {
+        .Taken(p) => return p,
+        .Example(m) => { example = .Some(move m) },
+        .Neither => {}
     }
     // No full-size photo inside: the sensor's dots are needed now.
-    let n = try read_negative(d, mut turn, true)
+    let n = try read_negative(d, mut turn, .Dots)
     if n is .Err(_) {
         let way = turn ?? 1
-        for p in photos { if p.0 >= 600 { if photo_at(d, p.2) is .Some(m) { return as_taken(move m, way) } } }
+        if previews.fallback(d, way) is .Some(p) { return p }
         let _ = n?
         fail raw_bad()
     }
     let n = n?
     // A DNG names its colours itself, and what is small in it is often no more than a hint.
-    if n.inks.len() == 9 { if example is .Some(m) { if m.w < 900 { example = .None } } } else if example is .None { example = plain_example(d) }
+    if n.inks.len() == 9 { if example is .Some(m) { if m.w < 900 { example = .None } } } else if example is .None { example = Previews.plain(d) }
     if n.v.len() == 0 { fail raw_bad() }
     // The dots of one Nikon are twice as high as they are wide.
     let tall = n.wide > n.high * 5 / 2
@@ -198,7 +262,7 @@ priv fn as_taken(move m: image.Image, way: u64) -> Photo {
 }
 
 /// A small picture without any packing, as older cameras put it in their files.
-priv fn plain_example(d: [u8]) -> Option<image.Image> {
+priv fn Previews.plain(d: [u8]) -> Option<image.Image> {
     let base: u64 = 0
     if starts(d, b"\0MRM") { base = 48 }
     if !starts(d[std.num.min<u64>(base, d.len())..d.len()], b"II") && !starts(d[std.num.min<u64>(base, d.len())..d.len()], b"MM") { return .None }
@@ -220,15 +284,17 @@ priv fn plain_example(d: [u8]) -> Option<image.Image> {
 }
 
 /// Finds out what kind of file this is and takes the numbers of its sensor. Without numbers but with a size, only the camera's own photo can be used.
-/// With `dots` false only the numbers are taken: the sensor's dots are not decoded yet.
-priv fn read_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative fails { Error } {
-    if starts(d, b"FUJIFILMCCD-RAW") { return fuji_negative(d, dots)? }
-    if starts(d, b"\0MRM") { return minolta_negative(d, mut turn, dots)? }
-    if d.len() > 14 && starts(d[6..14], b"HEAPCCDR") { return ciff_negative(d, mut turn, dots)? }
-    if d.len() > 12 && starts(d[4..12], b"ftypcrx ") { return canon_boxes(d, mut turn)? }
-    if d.len() > 16 && starts(d[8..12], b"IIII") { return phase_negative(d, 8, mut turn, dots)? }
-    if starts(d, b"II") || starts(d, b"MM") { return folder_negative(d, mut turn, dots)? }
-    fail raw_bad()
+/// With `.Shape` only the numbers are taken: the sensor's dots are not decoded yet.
+priv fn read_negative(d: [u8], mut turn: Option<u64>, stage: ReadStage) -> Negative fails { Error } {
+    let kind = probe_raw(d) ?? fail raw_bad()
+    match kind {
+        .Fuji => fuji_negative(d, stage)?,
+        .Minolta => minolta_negative(d, mut turn, stage)?,
+        .Ciff => ciff_negative(d, mut turn, stage)?,
+        .CanonBoxes => canon_boxes(d, mut turn)?,
+        .Phase => phase_negative(d, 8, mut turn, stage)?,
+        .Folder => folder_negative(d, mut turn, stage)?,
+    }
 }
 
 /// Canon's newer files. They always hold a photo of the full size, so only the way up is looked for.
@@ -245,7 +311,7 @@ priv fn Negative.frame(mut n: Negative, left: u64, top: u64, wide: u64, high: u6
 
 const BAYER: [u8; 4] = [0, 1, 1, 2]
 
-priv fn folder_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative fails { Error } {
+priv fn folder_negative(d: [u8], mut turn: Option<u64>, stage: ReadStage) -> Negative fails { Error } {
     let b = album(d, 0)
     let e = b.e
     if b.list.len() == 0 { fail raw_bad() }
@@ -257,7 +323,8 @@ priv fn folder_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative 
     let model: Vec<u8> = []
     for v in b.of(d, first, 272) { model.push(v.to_u8()) }
     model.push(0u8)
-    if starts(d, b"IIU\0") { return pana_negative(d, b, dots)? }
+    let kind = folder_kind(d)
+    if kind is .Pana { return pana_negative(d, b, stage)? }
     // The largest one with the dots of a sensor.
     let (dir, most): (u64, u64) = (0, 0)
     for f in b.list {
@@ -267,21 +334,21 @@ priv fn folder_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative 
         let size = b.one(d, f.at, 256, 1) * b.one(d, f.at, 257, 1)
         if size > most { most = size; dir = f.at }
     }
-    if starts(d, b"IIRO") || starts(d, b"IIRS") || starts(d, b"MMOR") { return olympus_negative(d, b, first, dots)? }
-    if starts(maker, b"SONY") && most == 0 && !starts(model, b"DSLR-A100") && b.one(d, first, 256, 0) > 2000 { return old_sony(d, b, first, dots)? }
+    if kind is .Olympus { return olympus_negative(d, b, first, stage)? }
+    if starts(maker, b"SONY") && most == 0 && !starts(model, b"DSLR-A100") && b.one(d, first, 256, 0) > 2000 { return old_sony(d, b, first, stage)? }
     if most == 0 && starts(model, b"DSLR-A100") {
         let n = Negative { w: 3881, h: 2608, white: 4095.0 }
-        if dots { n.v = sony_dots(d, b.one(d, first, 330, 0), n.w, n.h) }
+        if stage is .Dots { n.v = sony_dots(d, b.one(d, first, 330, 0), n.w, n.h) }
         n.frame(0, 0, 3872, 2592)
         return n
     }
     // Phase One and Leaf hide their own directory in the notes.
     if most == 0 || starts(maker, b"Phase One") || starts(maker, b"Leaf") {
-        for p in [b.place(d, first, 37500), b.notes, 8] { if p > 0 && p + 12 < d.len() && (starts(d[p..d.len()], b"IIII") || starts(d[p..d.len()], b"MMMM")) { return phase_negative(d, p, mut turn, dots)? } }
+        for p in [b.place(d, first, 37500), b.notes, 8] { if p > 0 && p + 12 < d.len() && (starts(d[p..d.len()], b"IIII") || starts(d[p..d.len()], b"MMMM")) { return phase_negative(d, p, mut turn, stage)? } }
     }
     if most == 0 {
         // Canon's first digital ones: a JPEG without loss right after the notes.
-        if starts(maker, b"Canon") { let p = b.one(d, first, 0x111, 0); let _ = p; return canon_one(d, b, dots)? }
+        if starts(maker, b"Canon") { let p = b.one(d, first, 0x111, 0); let _ = p; return canon_one(d, b, stage)? }
         fail raw_bad()
     }
     let n = Negative { w: b.one(d, dir, 256, 0), h: b.one(d, dir, 257, 0) }
@@ -334,7 +401,7 @@ priv fn folder_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative 
     if (pack == 1 || pack == 32769 || pack == 32773 || pack == 32772 || pack == 99) && leaf {
         turn = .Some(match (leaf_word(d, "ImgProf_rotation_angle") + 360 - std.num.min<u64>(leaf_word(d, "CaptProf_raw_data_rotation"), 360)) % 360 { 90 => 6, 180 => 3, 270 => 8, _ => 1 })
     }
-    if !dots { return n }
+    if stage is .Shape { return n }
     let count = n.w * n.h * n.ways
     let at = if from.len() > 0 { b.base + from[0] } else { 0 }
     let all: u64 = 0
@@ -540,7 +607,7 @@ priv fn turned_over(m: [f64]) -> Option<Vec<f64>> {
 }
 
 /// Olympus and OM System.
-priv fn olympus_negative(d: [u8], b: Album, dir: u64, dots: bool) -> Negative fails { Error } {
+priv fn olympus_negative(d: [u8], b: Album, dir: u64, stage: ReadStage) -> Negative fails { Error } {
     let n = Negative { w: b.one(d, dir, 256, 0), h: b.one(d, dir, 257, 0) }
     sized(n.w, n.h, "camera raw")?
     let from = b.of(d, dir, 273)
@@ -551,7 +618,7 @@ priv fn olympus_negative(d: [u8], b: Album, dir: u64, dots: bool) -> Negative fa
     n.h += n.h & 1
     n.mask = BAYER.to_vec()
     n.frame(0, 0, 0, 0)
-    if dots {
+    if stage is .Dots {
         if all >= count * 2 { n.v = plain_dots(d, from[0], b.e, n.w * n.h); let top: u16 = 0; for v in n.v { top = std.num.max<u16>(top, v) }; n.white = if top > 4095 { 65535.0 } else { 4095.0 } }
         else if all * 2 >= count * 3 {
             // 12 bits. Every ten dots may have a byte of nothing after them, and the odd rows may come after all the even ones.
@@ -599,7 +666,7 @@ priv fn olympus_tens(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
 }
 
 /// Panasonic and Leica: the directory has numbers of its own for everything.
-priv fn pana_negative(d: [u8], b: Album, dots: bool) -> Negative fails { Error } {
+priv fn pana_negative(d: [u8], b: Album, stage: ReadStage) -> Negative fails { Error } {
     let dir = b.list[0].at
     let n = Negative { w: b.one(d, dir, 2, 0), h: b.one(d, dir, 3, 0) }
     sized(n.w, n.h, "camera raw")?
@@ -619,7 +686,7 @@ priv fn pana_negative(d: [u8], b: Album, dots: bool) -> Negative fails { Error }
     n.white = ((1u64 << std.num.clamp<u64>(bits, 8, 16)) - 1).to_f32()
     let dark = b.of(d, dir, 0x1c)
     if dark.len() > 0 { let g = b.one(d, dir, 0x1d, dark[0]); let l = b.one(d, dir, 0x1e, dark[0]); n.black = [dark[0].to_f32(), g.to_f32(), g.to_f32(), l.to_f32()]; for i in 0..4u64 { n.black[i] = n.black[i] + 15.0 } }
-    if dots {
+    if stage is .Dots {
         match way {
             5 => n.v = pana_packs(d, at, n.w, n.h, if bits == 14 { 14 } else { 12 }, 0x1ff8)
             6 => n.v = pana_scaled(d, at, n.w, n.h, bits == 14)
@@ -637,7 +704,7 @@ priv fn pana_negative(d: [u8], b: Album, dots: bool) -> Negative fails { Error }
 }
 
 /// Minolta: a small head of its own with a TIFF inside, then 12 bits for each dot.
-priv fn minolta_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative fails { Error } {
+priv fn minolta_negative(d: [u8], mut turn: Option<u64>, stage: ReadStage) -> Negative fails { Error } {
     let end = 8 + HIGH.u32(d, 4)
     let n = Negative { white: 4095.0 }
     let (i, sw, sh): (u64, u64, u64) = (8, 0, 0)
@@ -649,19 +716,19 @@ priv fn minolta_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative
         i += 8 + size
     }
     sized(n.w, n.h, "camera raw")?
-    if dots { n.v = if bits == 16 { plain_dots(d, end, HIGH, n.w * n.h) } else { packed_dots(d, end, 12, n.w, n.h, n.w * 3 / 2) } }
+    if stage is .Dots { n.v = if bits == 16 { plain_dots(d, end, HIGH, n.w * n.h) } else { packed_dots(d, end, 12, n.w, n.h, n.w * 3 / 2) } }
     n.frame(0, 0, 0, 0)
     n.middle(sw, sh)
     n
 }
 
 /// Canon's oldest files: boxes in boxes, each with its list at the end.
-priv fn ciff_negative(d: [u8], mut turn: Option<u64>, dots: bool) -> Negative fails { Error } {
+priv fn ciff_negative(d: [u8], mut turn: Option<u64>, stage: ReadStage) -> Negative fails { Error } {
     let n = Negative {}
     let which: u64 = 0
     ciff_box(d, LOW.u32(d, 2), d.len(), mut n, mut turn, mut which, 0)
     sized(n.w, n.h, "camera raw")?
-    if dots {
+    if stage is .Dots {
         let (v, top) = canon_dots(d, n.w, n.h, which)
         n.v = move v
         n.white = top.to_f32()
@@ -711,7 +778,7 @@ priv fn camera_head(d: [u8], at: u64) -> Option<(u64, u64, u64, u64)> {
 }
 
 /// Canon's files with a JPEG without loss: the ones on TIFF without a word on the sensor in it.
-priv fn canon_one(d: [u8], b: Album, dots: bool) -> Negative fails { Error } {
+priv fn canon_one(d: [u8], b: Album, stage: ReadStage) -> Negative fails { Error } {
     let n = Negative {}
     // The last directory, or the largest JPEG without loss in the file.
     let (at, best): (u64, u64) = (0, 0)
@@ -739,7 +806,7 @@ priv fn canon_one(d: [u8], b: Album, dots: bool) -> Negative fails { Error } {
     // Newer ones cut the sensor in upright strips.
     let cuts: Vec<u64> = []
     for f in b.list { let c = b.of(d, f.at, 0xc640); if c.len() == 3 { cuts = move c } }
-    if dots {
+    if stage is .Dots {
         let s = camera_jpeg(d[at..d.len()])?
         n.v = move s.v
         if cuts.len() == 3 && cuts[0] > 0 && cuts[1] > 0 && cuts[0] * cuts[1] + cuts[2] == n.w {
@@ -760,11 +827,11 @@ priv fn canon_one(d: [u8], b: Album, dots: bool) -> Negative fails { Error } {
 }
 
 /// Sony's R1 has its own directory, and the F828 scrambles everything.
-priv fn old_sony(d: [u8], b: Album, dir: u64, dots: bool) -> Negative fails { Error } {
+priv fn old_sony(d: [u8], b: Album, dir: u64, stage: ReadStage) -> Negative fails { Error } {
     let n = Negative { w: b.one(d, dir, 256, 0), h: b.one(d, dir, 257, 0), white: 16368.0 }
     sized(n.w, n.h, "camera raw")?
     if d.len() < 210000 { fail raw_bad() }
-    if dots {
+    if stage is .Dots {
         let key = HIGH.u32(d, 200896 + d[200896].to_u64() * 4)
         let u = unsony(key)
         let head: Vec<u8> = []
@@ -797,7 +864,7 @@ priv fn leaf_word(d: [u8], name: str) -> u64 {
 }
 
 /// Phase One, and Leaf after it.
-priv fn phase_negative(d: [u8], base: u64, mut turn: Option<u64>, dots: bool) -> Negative fails { Error } {
+priv fn phase_negative(d: [u8], base: u64, mut turn: Option<u64>, stage: ReadStage) -> Negative fails { Error } {
     let e = Ends { big: d[base] == 77 }
     let list = base + e.u32(d, base + 8)
     let many = e.u32(d, list)
@@ -817,7 +884,7 @@ priv fn phase_negative(d: [u8], base: u64, mut turn: Option<u64>, dots: bool) ->
     sized(n.w, n.h, "camera raw")?
     if at == 0 { fail raw_bad() }
     n.frame(left, top, wide, high)
-    if dots {
+    if stage is .Dots {
         if way < 3 {
             n.v = plain_dots(d, at, e, n.w * n.h)
             let mask: u16 = if way == 1 { 0x5555 } else { 0x1354 }
@@ -835,7 +902,7 @@ priv fn phase_negative(d: [u8], base: u64, mut turn: Option<u64>, dots: bool) ->
 }
 
 /// Fujifilm: a head with three places in it, a photo, notes and the dots.
-priv fn fuji_negative(d: [u8], dots: bool) -> Negative fails { Error } {
+priv fn fuji_negative(d: [u8], stage: ReadStage) -> Negative fails { Error } {
     let (notes, at) = (HIGH.u32(d, 92), HIGH.u32(d, 100))
     let long = HIGH.u32(d, 104)
     let n = Negative {}
@@ -871,8 +938,8 @@ priv fn fuji_negative(d: [u8], dots: bool) -> Negative fails { Error } {
         if dark.len() > 0 { let s: f32 = 0.0; for v in dark { s += v.to_f32() }; let m = s / dark.len().to_f32(); n.black = [m, m, m, m] }
         sized(n.w, n.h, "camera raw")?
         if size * 8 < n.w * n.h * std.num.max<u64>(bits, 8) { fail raw_bad() }
-        if size >= n.w * n.h * 2 { if dots { n.v = plain_dots(d, from, LOW, n.w * n.h) } } else if bits > 8 && bits < 16 {
-            if dots {
+        if size >= n.w * n.h * 2 { if stage is .Dots { n.v = plain_dots(d, from, LOW, n.w * n.h) } } else if bits > 8 && bits < 16 {
+            if stage is .Dots {
                 // The lowest bits first, the highest, or the highest of words of four bytes: the smoothest is right.
                 let row = n.w * bits / 8
                 let mid = std.num.min<u64>(from + n.h / 8 * row * 4, d.len())
@@ -886,7 +953,7 @@ priv fn fuji_negative(d: [u8], dots: bool) -> Negative fails { Error } {
     } else {
         sized(n.w, n.h, "camera raw")?
         if size < n.w * n.h * 3 / 2 { fail raw_bad() }
-        if dots {
+        if stage is .Dots {
             // Older ones have a head in front of the dots.
             n.v = plain_dots(d, d.len() - std.num.min<u64>(n.w * n.h * 2, d.len()), HIGH, n.w * n.h)
             let (a, b): (u64, u64) = (0, 0)

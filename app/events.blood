@@ -1,5 +1,41 @@
 namespace coverslip
 
+@derive(Copy)
+enum Gesture {
+    Idle,
+    Selecting { anchor: WindowPoint },
+    Panning { last: WindowPoint },
+}
+
+fn end_gesture(mut s: Viewer) needs { MainApi } {
+    if s.gesture is .Idle { return }
+    s.gesture = .Idle
+    if MainApi.captured() == s.v.hwnd { let _ = MainApi.release() }
+}
+
+fn edit_pending(s: Viewer) -> bool { s.phase is .Editing(_) | .Restoring }
+
+// Actions that read the document run against the last acknowledged edit.
+// Keep their ordering even when several shortcuts arrive during a render.
+priv fn resume_actions(mut s: Viewer)
+    needs { MainApi, Files, Dialogs, Clipboard, Batch, Thumbs, View, LoaderApi, Client, std.Unsafe } {
+    while !edit_pending(s) {
+        let .Some(action) = s.deferred.pop_front() else { break }
+        match move action {
+            .Invoke(id) => command(mut s, id),
+            .Drop(path) => { if may_leave(mut s) { open_file(mut s, move path, false) } },
+            .Close => { let _ = MainApi.post(s.v.hwnd, 16, 0, 0); break },
+        }
+    }
+}
+
+priv fn escape_action(s: Viewer) -> u32 {
+    if s.slides != .Off { return SLIDES }
+    if s.v.selection.is_some() { return DESELECT }
+    if s.mode is .Fullscreen(_) { return FULL }
+    EXIT
+}
+
 priv fn shortcut(s: Viewer, key: u64) -> u32 needs { MainApi } {
     if MainApi.key(17) < 0 {
         let shift = MainApi.key(16) < 0
@@ -15,7 +51,7 @@ priv fn shortcut(s: Viewer, key: u64) -> u32 needs { MainApi } {
         49 => ACTUAL, 48 => FIT, 76 => LEFT, 82 => RIGHT, 72 => FLIP_H, 86 => FLIP_V,
         83 => SAVE_AS, 84 => THUMBNAILS, 66 => BATCH, 87 => SLIDES, 46 => DELETE,
         116 => RELOAD, 122 | 13 => FULL,
-        27 => if s.slideshow { SLIDES } else if s.v.selection.w > 0 { DESELECT } else if s.fullscreen { FULL } else { EXIT },
+        27 => escape_action(s),
         _ => 0,
     }
 }
@@ -52,6 +88,7 @@ priv fn wheel_delta(wp: u64) -> i16 { (wp >> 16).to_i16() }
 priv fn handle_event(mut s: Viewer, msg: u32, wp: u64, lp: i64) -> Option<i64>
     needs { MainApi, Files, Dialogs, Clipboard, Batch, Thumbs, View, LoaderApi, Client, std.Unsafe } {
     let hwnd = s.v.hwnd
+    if s.life == .Closing { return .None }
     let p = mouse_point(lp)
     if msg == 0x8001 || (msg == 0x113 && wp == RESULT_TIMER) {
         let _ = MainApi.cancel(hwnd, RESULT_TIMER)
@@ -59,62 +96,98 @@ priv fn handle_event(mut s: Viewer, msg: u32, wp: u64, lp: i64) -> Option<i64>
             let .Some(result) = loader_result(mut s.loader) else { break }
             accept_image(mut s, result)
         }
+        resume_actions(mut s)
     } else if msg == 0x113 {
         let _ = MainApi.cancel(hwnd, wp)
         if wp == SHOW_TIMER { reveal(mut s) }
-        if wp == FRAME_TIMER { loader_next(mut s.loader) }
-        if wp == SLIDE_TIMER && s.slideshow { command(mut s, NEXT) }
-        if wp == REDRAW_TIMER { view_changed(mut s.v, mut s.loader) }
-    } else if msg == 15 { view_paint(s.v, s.path) }
+        if wp == FRAME_TIMER && s.frame == .Armed {
+            s.frame = .AwaitingFrame
+            loader_next(mut s.loader)
+        }
+        if wp == SLIDE_TIMER && s.slides == .Armed {
+            s.slides = .AwaitingImage
+            command(mut s, NEXT)
+        }
+        if wp == REDRAW_TIMER { refresh_window(mut s) }
+    } else if msg == 15 { view_paint(s.v, s.phase) }
     else if msg == 5 {
-        if wp != 1 { view_changed(mut s.v, mut s.loader) }
+        if wp != 1 { refresh_window(mut s) }
     } else if msg == 0x2e0 && lp != 0 {
         let r = std.ffi.Ptr.from_raw<WindowRect>(lp.to_u64()).read()
         let _ = MainApi.set_pos(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14)
     } else if msg == 0x117 && (lp >> 16) == 0 { update_menu(s, wp) }
     else if msg == 0x111 && lp == 0 { command(mut s, (wp & 65535).to_u32()) }
     else if msg == 0x100 { command(mut s, shortcut(s, wp)) }
-    else if msg == 0x20a {
+    else if msg == 0x20a && s.phase is .Ready {
         let _ = MainApi.client_point(hwnd, mut p)
         let delta = wheel_delta(wp)
-        view_zoom(mut s.v, mut s.loader, std.f64.pow(1.25, delta.to_i32().to_f64() / 120.0), p.x, p.y)
-    } else if msg == 0x201 {
+        view_zoom(mut s.v, mut s.loader, .Scale(std.f64.pow(1.25, delta.to_i32().to_f64() / 120.0)), p.x, p.y)
+    } else if msg == 0x201 && s.phase is .Ready {
         let _ = MainApi.capture(hwnd)
-        s.drag = p
-        s.selecting = s.v.width > 0 && (s.v.fit || (wp & 4) != 0)
-        if s.selecting {
-            s.v.selection = wire.Region {}
+        if s.v.zoom is .Fit || (wp & 4) != 0 {
+            s.gesture = .Selecting(p)
+            s.v.selection = .None
             let _ = MainApi.invalidate(hwnd, 0, 0)
             update_title(s)
-        }
+        } else { s.gesture = .Panning(p) }
     } else if msg == 0x200 && MainApi.captured() == hwnd {
-        if s.selecting {
-            view_select(mut s.v, s.drag.x, s.drag.y, p.x, p.y)
-            update_title(s)
-        } else if !s.v.fit {
-            s.v.pan_x += (p.x - s.drag.x).to_f64()
-            s.v.pan_y += (p.y - s.drag.y).to_f64()
-            s.drag = p
-            view_changed(mut s.v, mut s.loader)
+        match s.gesture {
+            .Selecting(anchor) => {
+                view_select(mut s.v, anchor.x, anchor.y, p.x, p.y)
+                update_title(s)
+            },
+            .Panning(last) => {
+                s.v.pan_x += (p.x - last.x).to_f64()
+                s.v.pan_y += (p.y - last.y).to_f64()
+                s.gesture = .Panning(p)
+                view_changed(mut s.v, mut s.loader)
+            },
+            .Idle => {},
         }
-    } else if msg == 0x202 { let _ = MainApi.release() }
+    } else if msg == 0x202 || msg == 0x1f { end_gesture(mut s) }
+    else if msg == 0x215 { s.gesture = .Idle }
     else if msg == 0x203 { toggle_fullscreen(mut s) }
     else if msg == 0x7b {
         let .Some(choice) = menu_choice(s, p) else { return .None }
         command(mut s, choice)
     } else if msg == 16 || msg == 0x11 || msg == 0x16 {
         if msg == 0x16 && wp == 0 { return .Some(0) }
+        if msg != 0x16 && edit_pending(s) {
+            if msg == 16 { s.deferred.push_back(.Close) }
+            return .Some(0)
+        }
         if msg != 0x16 && !may_leave(mut s) { return .Some(0) }
         if msg == 0x11 { return .Some(1) }
         remember_window(s)
+        s.life = .Closing
         let _ = MainApi.destroy(hwnd)
     } else if msg == 0x233 {
         let buf = Vec.filled(32768, 0u16)
         let n = MainApi.file(wp, 0, mut buf, 32768)
         MainApi.finish(wp)
-        if n > 0 && n < 32768 && may_leave(mut s) { open_file(mut s, wire.text(buf), false) }
+        if n > 0 && n < 32768 {
+            if edit_pending(s) { s.deferred.push_back(.Drop(wire.text(buf))) }
+            else if may_leave(mut s) { open_file(mut s, wire.text(buf), false) }
+        }
     } else { return .None }
     .Some(0)
+}
+
+priv fn refresh_window(mut s: Viewer) needs { MainApi, View, LoaderApi, Client, std.Unsafe } {
+    if s.phase is .Ready { view_changed(mut s.v, mut s.loader) }
+    else { let _ = MainApi.invalidate(s.v.hwnd, 0, 0) }
+}
+
+@derive(Copy)
+priv enum Reentry { Defer { timer: u64 }, Veto, Default }
+
+priv fn reentry(msg: u32) -> Reentry {
+    match msg {
+        0x8001 => .Defer(RESULT_TIMER),
+        5 | 15 => .Defer(REDRAW_TIMER),
+        16 | 0x11 => .Veto,
+        _ => .Default,
+    }
 }
 
 // No pointer from an asynchronously posted message is treated as owned state. A modal dialog can
@@ -132,9 +205,11 @@ pub fn window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
                     let _ = std.hot.try_box_put(key, move state)
                     if result is .Some(value) { return value }
                 } else {
-                    if msg == 0x8001 { let _ = MainApi.timer(hwnd, RESULT_TIMER, 30, 0) }
-                    if msg == 5 || msg == 15 { let _ = MainApi.timer(hwnd, REDRAW_TIMER, 30, 0) }
-                    if msg == 16 || msg == 0x11 { return 0 }
+                    match reentry(msg) {
+                        .Defer(timer) => { let _ = MainApi.timer(hwnd, timer, 30, 0) },
+                        .Veto => return 0,
+                        .Default => {},
+                    }
                 }
             }
             // DefWindowProc can synchronously send WM_CLOSE, WM_SIZE or menu

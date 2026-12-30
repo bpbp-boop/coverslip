@@ -44,18 +44,23 @@ const BATCH_WM_WORKER_DONE: u32 = 0x8015u32
 const BATCH_WAIT_INFINITE: u32 = 0xFFFFFFFFu32
 
 @derive(Copy, Eq, Show)
+pub enum BatchMode { Convert, RenameOnly }
+
+@derive(Copy, Eq, Show)
+pub enum BatchFormat { Original, Jpeg, Png, Webp, Tiff, Bmp }
+
+@derive(Copy, Eq, Show)
 pub enum BatchSize { Keep, LongestSide, Percent }
 
 @derive(Copy, Eq, Show)
 pub enum BatchClash { Number, Skip, Replace }
 
 pub struct BatchOptions {
-    pub rename_only: bool = false
+    pub mode: BatchMode = BatchMode.Convert
     pub folder: str = ""
     pub pattern: str = "{name}"
     pub first_number: u32 = 1u32
-    pub keep_format: bool = true
-    pub format: u32 = BATCH_FORMAT_JPEG
+    pub format: BatchFormat = BatchFormat.Original
     pub quality: u32 = 100u32
     pub size: BatchSize = BatchSize.Keep
     pub amount: u32 = 0u32
@@ -93,7 +98,7 @@ pub struct BatchPool {
 
 pub struct BatchPair {
     pub slot: u64
-    pub result: BatchResult
+    pub result: BatchConvertOutcome
 }
 
 // One conversion worker's share of the plan. Shared so the worker thread can borrow it;
@@ -104,9 +109,20 @@ pub struct BatchPart {
     pub pool: u64
     pub files: Vec<str>
     pub options: BatchOptions
-    pub work: Vec<u64>
-    pub targets: Vec<str>
+    pub work: Vec<BatchWorkItem>
     pub results: Vec<BatchPair>
+}
+
+pub struct BatchWorkItem {
+    pub index: u64
+    pub target: str
+}
+
+// What a worker reports for one claimed file slot.
+pub enum BatchConvertOutcome {
+    Converted { to: str },
+    Failed { message: str },
+    Cancelled,
 }
 
 @repr(C) @derive(Copy)
@@ -142,7 +158,7 @@ pub struct BatchFileAttributeData {
 }
 
 priv struct BatchTargetFormat {
-    format: u32,
+    format: BatchFormat,
     extension: str,
 }
 
@@ -422,11 +438,10 @@ priv fn batch_copy_files(files: Vec<str>) -> Vec<str> {
 
 priv fn batch_copy_options(options: BatchOptions) -> BatchOptions {
     BatchOptions {
-        rename_only: options.rename_only,
+        mode: options.mode,
         folder: options.folder.clone(),
         pattern: options.pattern.clone(),
         first_number: options.first_number,
-        keep_format: options.keep_format,
         format: options.format,
         quality: options.quality,
         size: options.size,
@@ -436,13 +451,22 @@ priv fn batch_copy_options(options: BatchOptions) -> BatchOptions {
     }
 }
 
-priv fn batch_pool_next(handle: u64, total: u64) -> Option<u64> needs { Batch } {
+@derive(Copy, Eq)
+priv enum BatchClaim { Slot { slot: u64 }, Exhausted }
+
+priv fn batch_pool_claim(handle: u64, total: u64) -> BatchClaim needs { Batch } {
     loop {
-        let state = std.hot.try_with_box_mut<BatchPool, Option<u64>>(handle) { mut pool =>
+        let state = std.hot.try_with_box_mut<BatchPool, Option<BatchClaim>>(handle) { mut pool =>
             let slot = pool.next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if slot < total { Option<u64>.Some(slot) } else { Option<u64>.None }
+            if slot < total {
+                Option<BatchClaim>.Some(BatchClaim.Slot { slot: slot })
+            } else {
+                Option<BatchClaim>.Some(BatchClaim.Exhausted)
+            }
         }
-        if state is .Some(value) { return value }
+        if state is .Some(value) {
+            if value is .Some(claim) { return claim }
+        }
         Batch.sleep(0u32)
     }
 }
@@ -641,32 +665,49 @@ priv fn batch_invalid_characters(name: str) -> bool {
     false
 }
 
-priv fn batch_saveable_format(extension: str) -> u32 {
-    if extension.is_empty() { return 0u32 }
+priv fn batch_saveable_format(extension: str) -> Option<BatchFormat> {
+    if extension.is_empty() { return .None }
     let lower = batch_ascii_lower(extension)
-    if lower == ".jpg" || lower == ".jpeg" { return BATCH_FORMAT_JPEG }
-    if lower == ".png" { return BATCH_FORMAT_PNG }
-    if lower == ".webp" { return BATCH_FORMAT_WEBP }
-    if lower == ".tif" || lower == ".tiff" { return BATCH_FORMAT_TIFF }
-    if lower == ".bmp" { return BATCH_FORMAT_BMP }
-    0u32
+    if lower == ".jpg" || lower == ".jpeg" { return .Some(BatchFormat.Jpeg) }
+    if lower == ".png" { return .Some(BatchFormat.Png) }
+    if lower == ".webp" { return .Some(BatchFormat.Webp) }
+    if lower == ".tif" || lower == ".tiff" { return .Some(BatchFormat.Tiff) }
+    if lower == ".bmp" { return .Some(BatchFormat.Bmp) }
+    .None
 }
 
-priv fn batch_default_extension(format: u32) -> str {
-    if format == BATCH_FORMAT_JPEG { ".jpg" }
-    else if format == BATCH_FORMAT_PNG { ".png" }
-    else if format == BATCH_FORMAT_WEBP { ".webp" }
-    else if format == BATCH_FORMAT_TIFF { ".tif" }
-    else if format == BATCH_FORMAT_BMP { ".bmp" }
-    else { ".jpg" }
+priv fn batch_format_code(format: BatchFormat) -> u32 {
+    match format {
+        BatchFormat.Jpeg => BATCH_FORMAT_JPEG,
+        BatchFormat.Png => BATCH_FORMAT_PNG,
+        BatchFormat.Webp => BATCH_FORMAT_WEBP,
+        BatchFormat.Tiff => BATCH_FORMAT_TIFF,
+        BatchFormat.Bmp => BATCH_FORMAT_BMP,
+        BatchFormat.Original => BATCH_FORMAT_JPEG,
+    }
+}
+
+priv fn batch_default_extension(format: BatchFormat) -> str {
+    match format {
+        BatchFormat.Png => ".png",
+        BatchFormat.Webp => ".webp",
+        BatchFormat.Tiff => ".tif",
+        BatchFormat.Bmp => ".bmp",
+        BatchFormat.Jpeg | BatchFormat.Original => ".jpg",
+    }
 }
 
 priv fn batch_target_format(extension: str, options: BatchOptions) -> BatchTargetFormat {
-    if options.keep_format && !extension.is_empty() {
-        let known = batch_saveable_format(extension)
-        if known != 0u32 { return BatchTargetFormat { format: known, extension: extension.clone() } }
+    if options.format == BatchFormat.Original && !extension.is_empty() {
+        match batch_saveable_format(extension) {
+            .Some(known) => {
+                return BatchTargetFormat { format: known, extension: extension.clone() }
+            },
+            .None => {},
+        }
     }
-    BatchTargetFormat { format: options.format, extension: batch_default_extension(options.format) }
+    let chosen = if options.format == BatchFormat.Original { BatchFormat.Jpeg } else { options.format }
+    BatchTargetFormat { format: chosen, extension: batch_default_extension(chosen) }
 }
 
 priv fn batch_name_units(name: str) -> u64 {
@@ -674,83 +715,134 @@ priv fn batch_name_units(name: str) -> u64 {
     wide.len() - 1u64
 }
 
+@derive(Copy, Eq)
+priv enum BatchPatternScan { Literal, Placeholder }
+
+priv enum BatchPatternPart {
+    Literal { text: str },
+    Name,
+    Number { width: Option<u32> },
+    Date,
+}
+
+priv fn batch_pattern_token(token: str) -> Option<BatchPatternPart> {
+    if token == "name" { return .Some(BatchPatternPart.Name) }
+    if token == "n" { return .Some(BatchPatternPart.Number { width: .None }) }
+    if token == "date" { return .Some(BatchPatternPart.Date) }
+    if token.len() >= 3u64 && token.starts_with("n:") {
+        let digits = token[2u64..]
+        let width = 0u64
+        let j = 0u64
+        while j < digits.len() {
+            let digit = digits.byte(j)
+            if digit < 48u8 || digit > 57u8 { return .None }
+            width = width * 10u64 + (digit - 48u8).to_u64()
+            if width > 255u64 { return .None }
+            j += 1u64
+        }
+        if width == 0u64 { return .None }
+        return .Some(BatchPatternPart.Number { width: .Some(width.to_u32()) })
+    }
+    .None
+}
+
+priv fn batch_pattern_parse(pattern: str) -> Option<Vec<BatchPatternPart>> {
+    let parts: Vec<BatchPatternPart> = []
+    let scan = BatchPatternScan.Literal
+    let start = 0u64
+    let at = 0u64
+    while at < pattern.len() {
+        let b = pattern.byte(at)
+        match scan {
+            BatchPatternScan.Literal => {
+                if b == 125u8 { return .None }
+                if b == 123u8 {
+                    if at > start {
+                        parts.push(BatchPatternPart.Literal { text: pattern[start..at].clone() })
+                    }
+                    scan = BatchPatternScan.Placeholder
+                    at += 1u64
+                    start = at
+                } else {
+                    at += 1u64
+                }
+            },
+            BatchPatternScan.Placeholder => {
+                if b == 125u8 {
+                    let token = pattern[start..at]
+                    let part = batch_pattern_token(token) ?? return .None
+                    parts.push(part)
+                    scan = BatchPatternScan.Literal
+                    at += 1u64
+                    start = at
+                } else if b == 123u8 {
+                    return .None
+                } else {
+                    at += 1u64
+                }
+            },
+        }
+    }
+    if scan == BatchPatternScan.Placeholder { return .None }
+    if at > start {
+        parts.push(BatchPatternPart.Literal { text: pattern[start..at].clone() })
+    }
+    .Some(parts)
+}
+
+priv fn batch_pattern_has_date(parts: Vec<BatchPatternPart>) -> bool {
+    for part in parts {
+        match part {
+            BatchPatternPart.Date => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn batch_pattern_expand(parts: Vec<BatchPatternPart>, source_stem: str, number: u64,
+                             date: str) -> Option<str> {
+    let out = ""
+    for part in parts {
+        match part {
+            BatchPatternPart.Literal { text } => out.push(text),
+            BatchPatternPart.Name => out.push(source_stem),
+            BatchPatternPart.Date => {
+                if date.is_empty() { return .None }
+                out.push(date)
+            },
+            BatchPatternPart.Number { width } => {
+                match width {
+                    .Some(digits) => out.push(batch_pad_number(number, digits.to_u64())),
+                    .None => out.push(batch_num_text(number)),
+                }
+            },
+        }
+    }
+    .Some(out)
+}
+
+priv fn batch_pattern_eval(pattern: str, source_stem: str, number: u64, date: str) -> Option<str> {
+    match batch_pattern_parse(pattern) {
+        .Some(parts) => batch_pattern_expand(parts, source_stem, number, date),
+        .None => .None,
+    }
+}
+
 pub fn batch_name(path: str, options: BatchOptions, index: u32) -> str needs { Batch } {
     let split = batch_split_file_name(path)
     let source_stem = split.0
     let source_extension = split.1
 
-    let parts: Vec<str> = []
-    let pattern = options.pattern
-    let date = ""
-    let have_date = false
-    let at = 0u64
-    while at < pattern.len() {
-        let b = pattern.byte(at)
-        if b == 125u8 { return "" }
-        if b != 123u8 {
-            let start = at
-            while at < pattern.len() {
-                let c = pattern.byte(at)
-                if c == 123u8 || c == 125u8 { break }
-                at += 1u64
-            }
-            parts.push(pattern[start..at].clone())
-            continue
-        }
-        let close = -1i64
-        let k = at + 1u64
-        while k < pattern.len() {
-            if pattern.byte(k) == 125u8 {
-                close = k.to_i64()
-                break
-            }
-            k += 1u64
-        }
-        if close < 0i64 { return "" }
-        let token = pattern[(at + 1u64)..close.to_u64()]
-        if token == "name" {
-            parts.push(source_stem.clone())
-        } else if token == "n" {
-            parts.push(batch_num_text(options.first_number.to_u64() + index.to_u64()))
-        } else if token == "date" {
-            if !have_date {
-                date = batch_file_date(path)
-                have_date = true
-            }
-            if date.is_empty() { return "" }
-            parts.push(date.clone())
-        } else if token.len() >= 3u64 && token.starts_with("n:") {
-            let digits = token[2u64..]
-            let width = 0u64
-            let j = 0u64
-            let ok = true
-            while j < digits.len() {
-                let digit = digits.byte(j)
-                if digit < 48u8 || digit > 57u8 {
-                    ok = false
-                    break
-                }
-                width = width * 10u64 + (digit - 48u8).to_u64()
-                if width > 255u64 {
-                    ok = false
-                    break
-                }
-                j += 1u64
-            }
-            if !ok || width == 0u64 { return "" }
-            parts.push(batch_pad_number(options.first_number.to_u64() + index.to_u64(), width))
-        } else {
-            return ""
-        }
-        at = close.to_u64() + 1u64
-    }
-
-    let base = std.text.join(parts, "")
+    let parts = batch_pattern_parse(options.pattern) ?? return ""
+    let date = if batch_pattern_has_date(parts) { batch_file_date(path) } else { "" }
+    let number = options.first_number.to_u64() + index.to_u64()
+    let base = batch_pattern_expand(parts, source_stem, number, date) ?? return ""
     if base.is_empty() { return "" }
     let last = base.byte(base.len() - 1u64)
     if last == 46u8 || last == 32u8 || batch_reserved_name(base) || batch_invalid_characters(base) { return "" }
 
-    let extension = if options.rename_only { source_extension } else {
+    let extension = if options.mode == BatchMode.RenameOnly { source_extension.clone() } else {
         batch_target_format(source_extension, options).extension
     }
     let name = std.text.concat(base, extension)
@@ -860,75 +952,54 @@ priv fn batch_post_progress(hwnd: u64, finished: u64) needs { Batch } {
 }
 
 priv fn batch_convert_file(mut decoder: Decoder, path: str, to: str, options: BatchOptions,
-                           shared_handle: u64) -> BatchResult needs { Batch, Client, Files, std.Unsafe } {
-    let result = BatchResult { from: path.clone(), to: to.clone() }
-    if batch_cancelled(shared_handle) {
-        result.to = ""
-        result.error = BATCH_ERR_CANCELLED
-        return result
-    }
+                           shared_handle: u64) -> BatchConvertOutcome
+    needs { Batch, Client, Files, std.Unsafe } {
+    if batch_cancelled(shared_handle) { return BatchConvertOutcome.Cancelled }
     let wide = wire.wide(path)
     let info = BatchFileAttributeData {}
     let have_info = Batch.get_file_attributes_ex_w(wide.view_of(), 0i32, mut info) != 0i32
 
     let opened = dec_open(mut decoder, path)
     if opened.status != BATCH_STATUS_OK {
-        result.to = ""
-        result.error = batch_description(opened.status)
-        return result
+        return BatchConvertOutcome.Failed { message: batch_description(opened.status) }
     }
     let resized = batch_resize_target(options, opened.width, opened.height)
     if !resized.error.is_empty() {
-        result.to = ""
-        result.error = resized.error.clone()
-        return result
+        return BatchConvertOutcome.Failed { message: resized.error.clone() }
     }
     let source = wire.Region { x: 0u32, y: 0u32, w: opened.width, h: opened.height }
     if resized.edit {
-        if batch_cancelled(shared_handle) {
-            result.to = ""
-            result.error = BATCH_ERR_CANCELLED
-            return result
-        }
+        if batch_cancelled(shared_handle) { return BatchConvertOutcome.Cancelled }
         let edit = wire.resized(wire.unedited(opened.width, opened.height), resized.w, resized.h)
         let edited = dec_edit(mut decoder, edit)
         if edited.status != BATCH_STATUS_OK {
-            result.to = ""
-            result.error = batch_description(edited.status)
-            return result
+            return BatchConvertOutcome.Failed { message: batch_description(edited.status) }
         }
         source = wire.Region { x: 0u32, y: 0u32, w: resized.w, h: resized.h }
     }
-    if batch_cancelled(shared_handle) {
-        result.to = ""
-        result.error = BATCH_ERR_CANCELLED
-        return result
-    }
+    if batch_cancelled(shared_handle) { return BatchConvertOutcome.Cancelled }
 
     let split = batch_split_file_name(path)
     let target = batch_target_format(split.1, options)
     let quality = std.num.clamp(options.quality, 1u32, 100u32)
-    let out = new_output(result.to)
+    let out = new_output(to)
     if out.file == 0u64 {
-        result.to = ""
-        result.error = BATCH_ERR_CANT_WRITE
-        return result
+        return BatchConvertOutcome.Failed { message: BATCH_ERR_CANT_WRITE }
     }
-    let saved = dec_save(mut decoder, out.file, source, target.format, quality)
-    let written = finish_output(out, result.to, saved.status == BATCH_STATUS_OK)
+    let saved = dec_save(mut decoder, out.file, source, batch_format_code(target.format), quality)
+    let written = finish_output(out, to, saved.status == BATCH_STATUS_OK)
     if !written {
-        result.to = ""
-        result.error = if saved.status == BATCH_STATUS_OK {
+        let message = if saved.status == BATCH_STATUS_OK {
             BATCH_ERR_CANT_WRITE
         } else {
             batch_description_save(saved.status)
         }
-        return result
+        return BatchConvertOutcome.Failed { message: message }
     }
     if have_info {
-        batch_copy_modified_time(result.to, BatchFileTime { low: info.write_low, high: info.write_high })
+        batch_copy_modified_time(to, BatchFileTime { low: info.write_low, high: info.write_high })
     }
-    result
+    BatchConvertOutcome.Converted { to: to.clone() }
 }
 
 priv fn batch_numbered_name(base: str, folder: str, sources: Set<str>, assigned: Set<str>) -> str
@@ -951,27 +1022,50 @@ priv fn batch_numbered_name(base: str, folder: str, sources: Set<str>, assigned:
     ""
 }
 
-priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle: u64,
-                          hwnd: u64) -> Vec<BatchResult> needs { Batch, Client, Files, std.Unsafe } {
-    let count = files.len()
-    let results: Vec<BatchResult> = Vec.with_capacity<BatchResult>(count)
+@derive(Copy, Eq)
+priv enum BatchConvertDecision { Convert, Skipped, InvalidName, NoFreeName }
+
+priv enum BatchSlotOutcome {
+    Waiting,
+    Finished { result: BatchConvertOutcome },
+}
+
+priv struct BatchConversionPlan {
+    decisions: Vec<BatchConvertDecision>,
+    work: Vec<BatchWorkItem>,
+}
+
+priv fn batch_slot_waiting(count: u64) -> Vec<BatchSlotOutcome> {
+    let outcomes: Vec<BatchSlotOutcome> = Vec.with_capacity<BatchSlotOutcome>(count)
     let i = 0u64
     while i < count {
-        results.push(BatchResult { from: files[i].clone() })
+        outcomes.push(BatchSlotOutcome.Waiting)
         i += 1u64
     }
+    outcomes
+}
 
+priv fn batch_slot_is_waiting(outcome: BatchSlotOutcome) -> bool {
+    match outcome {
+        BatchSlotOutcome.Waiting => true,
+        _ => false,
+    }
+}
+
+priv fn batch_plan_conversion(files: Vec<str>, options: BatchOptions) -> BatchConversionPlan needs { Batch } {
+    let count = files.len()
+    let decisions: Vec<BatchConvertDecision> = Vec.with_capacity<BatchConvertDecision>(count)
+    let work: Vec<BatchWorkItem> = Vec.with_capacity<BatchWorkItem>(count)
     let sources: Set<str> = Set.new<str>()
     for path in files {
         sources.insert(batch_fold_key(batch_full_path(path)))
     }
     let assigned: Set<str> = Set.new<str>()
-    let work: Vec<u64> = []
-    i = 0u64
+    let i = 0u64
     while i < count {
         let name = batch_name(files[i], options, i.to_u32())
         if name.is_empty() {
-            results[i].error = BATCH_ERR_INVALID_NAME
+            decisions.push(BatchConvertDecision.InvalidName)
             i += 1u64
             continue
         }
@@ -982,7 +1076,7 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
         if present {
             let source_or_run = sources.contains(key) || assigned.contains(key)
             if options.clash == BatchClash.Skip {
-                results[i].skipped = true
+                decisions.push(BatchConvertDecision.Skipped)
                 i += 1u64
                 continue
             }
@@ -991,7 +1085,7 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
             if !can_replace {
                 let numbered = batch_numbered_name(chosen, options.folder, sources, assigned)
                 if numbered.is_empty() {
-                    results[i].error = BATCH_ERR_NO_FREE_NAME
+                    decisions.push(BatchConvertDecision.NoFreeName)
                     i += 1u64
                     continue
                 }
@@ -1001,42 +1095,88 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
             }
         }
         assigned.insert(key)
-        results[i].to = batch_join_folder(options.folder, chosen)
-        work.push(i)
+        let target = batch_join_folder(options.folder, chosen)
+        work.push(BatchWorkItem { index: i, target })
+        decisions.push(BatchConvertDecision.Convert)
         i += 1u64
     }
+    BatchConversionPlan { decisions, work }
+}
 
-    if work.is_empty() {
+priv fn batch_convert_outcome_result(from: str, move outcome: BatchConvertOutcome) -> BatchResult {
+    let result = BatchResult { from: from.clone() }
+    match move outcome {
+        BatchConvertOutcome.Converted { to } => { result.to = to },
+        BatchConvertOutcome.Failed { message } => { result.error = message },
+        BatchConvertOutcome.Cancelled => { result.error = BATCH_ERR_CANCELLED },
+    }
+    result
+}
+
+priv fn batch_finish_conversion(files: Vec<str>, plan: BatchConversionPlan,
+                                move outcomes: Vec<BatchSlotOutcome>) -> Vec<BatchResult> {
+    let count = files.len()
+    let results: Vec<BatchResult> = Vec.with_capacity<BatchResult>(count)
+    let i = 0u64
+    for outcome in move outcomes {
+        let decision = plan.decisions[i]
+        match decision {
+            BatchConvertDecision.Convert => {
+                match move outcome {
+                    BatchSlotOutcome.Finished { result } => {
+                        results.push(batch_convert_outcome_result(files[i], move result))
+                    },
+                    BatchSlotOutcome.Waiting => {
+                        results.push(BatchResult { from: files[i].clone(), skipped: false, to: "",
+                                                   error: BATCH_ERR_CANCELLED })
+                    },
+                }
+            },
+            BatchConvertDecision.Skipped => {
+                results.push(BatchResult { from: files[i].clone(), skipped: true })
+            },
+            BatchConvertDecision.InvalidName => {
+                results.push(BatchResult { from: files[i].clone(), error: BATCH_ERR_INVALID_NAME })
+            },
+            BatchConvertDecision.NoFreeName => {
+                results.push(BatchResult { from: files[i].clone(), error: BATCH_ERR_NO_FREE_NAME })
+            },
+        }
+        i += 1u64
+    }
+    results
+}
+
+priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle: u64,
+                          hwnd: u64) -> Vec<BatchResult> needs { Batch, Client, Files, std.Unsafe } {
+    let count = files.len()
+    let plan = batch_plan_conversion(files, options)
+    let work_count = plan.work.len()
+    if work_count == 0u64 {
+        let outcomes = batch_slot_waiting(count)
         batch_post_progress(hwnd, count)
-        return results
+        return batch_finish_conversion(files, plan, move outcomes)
     }
     if !batch_ensure_folder(options.folder) {
-        for slot in work {
-            results[slot].to = ""
-            results[slot].error = BATCH_ERR_CANT_MAKE_FOLDER
+        let outcomes = batch_slot_waiting(count)
+        for item in plan.work {
+            outcomes[item.index] = BatchSlotOutcome.Finished {
+                result: BatchConvertOutcome.Failed { message: BATCH_ERR_CANT_MAKE_FOLDER },
+            }
         }
         batch_post_progress(hwnd, count)
-        return results
+        return batch_finish_conversion(files, plan, move outcomes)
     }
     if batch_cancelled(shared_handle) {
-        for slot in work {
-            results[slot].to = ""
-            results[slot].error = BATCH_ERR_CANCELLED
+        let outcomes = batch_slot_waiting(count)
+        for item in plan.work {
+            outcomes[item.index] = BatchSlotOutcome.Finished { result: BatchConvertOutcome.Cancelled }
         }
         batch_post_progress(hwnd, count)
-        return results
+        return batch_finish_conversion(files, plan, move outcomes)
     }
 
-    let work_count = work.len()
     let prefinished = count - work_count
-    // Planned output path for each work slot, so workers only need their own copy of the plan.
-    let targets: Vec<str> = Vec.with_capacity<str>(work_count)
-    let t = 0u64
-    while t < work_count {
-        targets.push(results[work[t]].to.clone())
-        t += 1u64
-    }
-
     let workers = batch_conversion_workers(work_count)
     if workers >= 2u64 {
         let pool_result = std.hot.try_box_new_shared<BatchPool>(BatchPool {
@@ -1060,8 +1200,7 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
                     pool: pool_handle,
                     files: batch_copy_files(files),
                     options: batch_copy_options(options),
-                    work: work.clone(),
-                    targets: targets.clone(),
+                    work: plan.work.clone(),
                     results: [],
                 }
                 let part_result = std.hot.try_box_new_shared<BatchPart>(move part)
@@ -1086,12 +1225,7 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
                 }
                 let _ = std.hot.try_box_drop<BatchPool>(pool_handle)
 
-                let processed: Vec<bool> = Vec.with_capacity<bool>(work_count)
-                let slot = 0u64
-                while slot < work_count {
-                    processed.push(false)
-                    slot += 1u64
-                }
+                let outcomes = batch_slot_waiting(count)
                 let processed_count = 0u64
                 for part_handle in part_handles {
                     let part = std.hot.try_box_into_inner<BatchPart>(part_handle)
@@ -1099,11 +1233,12 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
                         .Some(value) => {
                             for pair in move value.results {
                                 let slot = pair.slot
-                                if slot < work_count && !processed[slot] {
-                                    let index = work[slot]
-                                    results[index] = pair.result
-                                    processed[slot] = true
-                                    processed_count += 1u64
+                                if slot < work_count {
+                                    let index = plan.work[slot].index
+                                    if batch_slot_is_waiting(outcomes[index]) {
+                                        outcomes[index] = BatchSlotOutcome.Finished { result: pair.result }
+                                        processed_count += 1u64
+                                    }
                                 }
                             }
                         },
@@ -1111,18 +1246,10 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
                     }
                 }
                 if !batch_cancelled(shared_handle) {
-                    batch_convert_remaining(files, options, shared_handle, hwnd, work, targets, mut results,
-                                            mut processed, mut processed_count, prefinished)
+                    batch_convert_remaining(files, options, shared_handle, hwnd, plan.work, mut outcomes,
+                                            mut processed_count, prefinished)
                 }
-                slot = 0u64
-                while slot < work_count {
-                    if !processed[slot] {
-                        let index = work[slot]
-                        results[index].to = ""
-                        results[index].error = BATCH_ERR_CANCELLED
-                    }
-                    slot += 1u64
-                }
+                let results = batch_finish_conversion(files, plan, move outcomes)
                 if prefinished + processed_count < count {
                     batch_post_progress(hwnd, count)
                 }
@@ -1133,24 +1260,11 @@ priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle:
     }
 
     // One processor (or a failed pool allocation): the batch worker converts files itself.
-    let processed: Vec<bool> = Vec.with_capacity<bool>(work_count)
-    let s = 0u64
-    while s < work_count {
-        processed.push(false)
-        s += 1u64
-    }
+    let outcomes = batch_slot_waiting(count)
     let processed_count = 0u64
-    batch_convert_remaining(files, options, shared_handle, hwnd, work, targets, mut results, mut processed,
-                            mut processed_count, prefinished)
-    let slot = 0u64
-    while slot < work_count {
-        if !processed[slot] {
-            let index = work[slot]
-            results[index].to = ""
-            results[index].error = BATCH_ERR_CANCELLED
-        }
-        slot += 1u64
-    }
+    batch_convert_remaining(files, options, shared_handle, hwnd, plan.work, mut outcomes, mut processed_count,
+                            prefinished)
+    let results = batch_finish_conversion(files, plan, move outcomes)
     if prefinished + processed_count < count {
         batch_post_progress(hwnd, count)
     }
@@ -1166,33 +1280,23 @@ priv fn batch_conversion_workers(work_count: u64) -> u64 needs { Batch } {
 }
 
 priv fn batch_convert_remaining(files: Vec<str>, options: BatchOptions, shared_handle: u64, hwnd: u64,
-                                work: Vec<u64>, targets: Vec<str>, mut results: Vec<BatchResult>,
-                                mut processed: Vec<bool>, mut processed_count: u64, prefinished: u64)
+                                work: Vec<BatchWorkItem>, mut outcomes: Vec<BatchSlotOutcome>,
+                                mut processed_count: u64, prefinished: u64)
     needs { Batch, Client, Files, std.Unsafe } {
     let decoder = Decoder {}
     let slot = 0u64
     while slot < work.len() {
-        if !processed[slot] {
+        let index = work[slot].index
+        if batch_slot_is_waiting(outcomes[index]) {
             if batch_cancelled(shared_handle) { break }
-            let index = work[slot]
-            results[index] = batch_convert_file(mut decoder, files[index], targets[slot], options, shared_handle)
-            processed[slot] = true
+            let converted = batch_convert_file(mut decoder, files[index], work[slot].target, options, shared_handle)
+            outcomes[index] = BatchSlotOutcome.Finished { result: converted }
             processed_count += 1u64
             batch_post_progress(hwnd, prefinished + processed_count)
         }
         slot += 1u64
     }
     dec_stop(mut decoder)
-}
-
-priv fn batch_same_flags(a: Vec<bool>, b: Vec<bool>) -> bool {
-    if a.len() != b.len() { return false }
-    let i = 0u64
-    while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1u64
-    }
-    true
 }
 
 priv fn batch_rename_progress(hwnd: u64, count: u64) needs { Batch } {
@@ -1209,161 +1313,361 @@ priv fn batch_post_move(from: str, to: str) -> bool needs { Batch } {
     Batch.move_file_ex_w(wf.view_of(), wt.view_of(), 0u32) != 0i32
 }
 
+@derive(Copy, Eq)
+priv enum BatchRenameBase { Invalid, Unchanged, Candidate }
+
+@derive(Copy, Eq)
+priv enum BatchRenameHold { Moving, Stationary }
+
+priv enum BatchRenameOutcome {
+    InvalidName,
+    Unchanged,
+    Skipped,
+    Failed { message: str },
+    Move { target: str },
+}
+
+priv struct BatchRenameSource {
+    key: str,
+    folder: str,
+    raw: str,
+    base: BatchRenameBase,
+}
+
+priv struct BatchRenamePass {
+    outcomes: Vec<BatchRenameOutcome>,
+    holds: Vec<BatchRenameHold>,
+}
+
+@derive(Copy, Eq)
+priv enum BatchMoveState { Pending, Staged, Committed, Lost }
+
+priv struct BatchMoveOp {
+    index: u64,
+    source: str,
+    target: str,
+    temp: Option<str>,
+    state: BatchMoveState,
+}
+
+@derive(Copy, Eq)
+priv enum BatchPhaseResult { Complete, Failed { index: u64 } }
+
+priv fn batch_rename_initial_holds(sources: Vec<BatchRenameSource>) -> Vec<BatchRenameHold> {
+    let holds: Vec<BatchRenameHold> = Vec.with_capacity<BatchRenameHold>(sources.len())
+    for source in sources {
+        let hold = match source.base {
+            BatchRenameBase.Candidate => BatchRenameHold.Moving,
+            BatchRenameBase.Invalid | BatchRenameBase.Unchanged => BatchRenameHold.Stationary,
+        }
+        holds.push(hold)
+    }
+    holds
+}
+
+priv fn batch_rename_same_holds(a: Vec<BatchRenameHold>, b: Vec<BatchRenameHold>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn batch_rename_occupied(sources: Vec<BatchRenameSource>, settled: Vec<BatchRenameHold>,
+                              previous: Vec<BatchRenameHold>, at: u64, file_name: str,
+                              assigned: Set<str>) -> bool needs { Batch } {
+    let full = batch_full_path(batch_join_folder(sources[at].folder, file_name))
+    let key = batch_fold_key(full)
+    if assigned.contains(key) { return true }
+    if key == sources[at].key { return false }
+    let other_source = false
+    let j = 0u64
+    while j < sources.len() {
+        if j == at || sources[j].key != key {
+            j += 1u64
+            continue
+        }
+        other_source = true
+        let stays = if j < at {
+            settled[j] == BatchRenameHold.Stationary
+        } else {
+            previous[j] == BatchRenameHold.Stationary
+        }
+        if stays { return true }
+        j += 1u64
+    }
+    if other_source { return false }
+    batch_path_exists(full)
+}
+
+priv fn batch_rename_decide(sources: Vec<BatchRenameSource>, settled: Vec<BatchRenameHold>,
+                            previous: Vec<BatchRenameHold>, at: u64, clash: BatchClash,
+                            assigned: Set<str>) -> BatchRenameOutcome needs { Batch } {
+    let base = sources[at].base
+    if base == BatchRenameBase.Invalid { return BatchRenameOutcome.InvalidName }
+    if base == BatchRenameBase.Unchanged { return BatchRenameOutcome.Unchanged }
+    let chosen = sources[at].raw.clone()
+    let occupied = batch_rename_occupied(sources, settled, previous, at, chosen, assigned)
+    if occupied {
+        if clash == BatchClash.Skip { return BatchRenameOutcome.Skipped }
+        // Replace may never destroy a file outside the run, so here it numbers like Number.
+        let split = batch_split_file_name(chosen)
+        let stem = split.0
+        let extension = split.1
+        let found = false
+        let numbered = ""
+        let number = 2u64
+        while number < 100000u64 {
+            let middle = std.text.concat(" (", batch_num_text(number))
+            let candidate = std.text.concat(std.text.concat(stem, middle), std.text.concat(")", extension))
+            if batch_name_units(candidate) > 255u64 { break }
+            if !batch_rename_occupied(sources, settled, previous, at, candidate, assigned) {
+                numbered = candidate
+                found = true
+                break
+            }
+            number += 1u64
+        }
+        if !found { return BatchRenameOutcome.Failed { message: BATCH_ERR_NO_FREE_NAME } }
+        chosen = numbered
+    }
+    let target = batch_join_folder(sources[at].folder, chosen)
+    BatchRenameOutcome.Move { target }
+}
+
+priv fn batch_rename_sweep(sources: Vec<BatchRenameSource>, previous: Vec<BatchRenameHold>,
+                           clash: BatchClash) -> BatchRenamePass needs { Batch } {
+    let count = sources.len()
+    let outcomes: Vec<BatchRenameOutcome> = Vec.with_capacity<BatchRenameOutcome>(count)
+    let holds: Vec<BatchRenameHold> = Vec.with_capacity<BatchRenameHold>(count)
+    let assigned: Set<str> = Set.new<str>()
+    let at = 0u64
+    while at < count {
+        let outcome = batch_rename_decide(sources, holds, previous, at, clash, assigned)
+        match move outcome {
+            BatchRenameOutcome.Move { target } => {
+                assigned.insert(batch_fold_key(batch_full_path(target)))
+                holds.push(BatchRenameHold.Moving)
+                outcomes.push(BatchRenameOutcome.Move { target })
+            },
+            BatchRenameOutcome.InvalidName => {
+                holds.push(BatchRenameHold.Stationary)
+                outcomes.push(BatchRenameOutcome.InvalidName)
+            },
+            BatchRenameOutcome.Unchanged => {
+                holds.push(BatchRenameHold.Stationary)
+                outcomes.push(BatchRenameOutcome.Unchanged)
+            },
+            BatchRenameOutcome.Skipped => {
+                holds.push(BatchRenameHold.Stationary)
+                outcomes.push(BatchRenameOutcome.Skipped)
+            },
+            BatchRenameOutcome.Failed { message } => {
+                holds.push(BatchRenameHold.Stationary)
+                outcomes.push(BatchRenameOutcome.Failed { message })
+            },
+        }
+        at += 1u64
+    }
+    BatchRenamePass { outcomes, holds }
+}
+
+priv fn batch_rename_plan(sources: Vec<BatchRenameSource>, clash: BatchClash) -> Vec<BatchRenameOutcome>
+    needs { Batch } {
+    let count = sources.len()
+    let previous = batch_rename_initial_holds(sources)
+    let current = BatchRenamePass { outcomes: [], holds: previous.clone() }
+    let pass = 0u64
+    let planned = false
+    while pass <= count + 1u64 && !planned {
+        current = batch_rename_sweep(sources, previous, clash)
+        if batch_rename_same_holds(current.holds, previous) {
+            planned = true
+        } else if pass == count + 1u64 {
+            planned = true
+        } else {
+            previous = current.holds.clone()
+            pass += 1u64
+        }
+    }
+    current.outcomes
+}
+
+priv fn batch_rename_stage(mut ops: Vec<BatchMoveOp>, sources: Vec<BatchRenameSource>, process_id: u64,
+                           reserved: Set<str>) -> BatchPhaseResult needs { Batch } {
+    let counter = 0u64
+    let at = 0u64
+    while at < ops.len() {
+        let index = ops[at].index
+        let temp = batch_make_temp(sources[index].folder, process_id, mut counter, reserved)
+        if !batch_post_move(ops[at].source, temp) {
+            return BatchPhaseResult.Failed { index }
+        }
+        ops[at].temp = .Some(temp)
+        ops[at].state = BatchMoveState.Staged
+        at += 1u64
+    }
+    BatchPhaseResult.Complete
+}
+
+priv fn batch_rename_commit(mut ops: Vec<BatchMoveOp>) -> BatchPhaseResult needs { Batch } {
+    let at = 0u64
+    while at < ops.len() {
+        let index = ops[at].index
+        let moved = false
+        let temp_value = ops[at].temp.clone()
+        match move temp_value {
+            .Some(temp) => {
+                moved = batch_post_move(temp, ops[at].target)
+            },
+            .None => {},
+        }
+        if !moved {
+            return BatchPhaseResult.Failed { index }
+        }
+        ops[at].state = BatchMoveState.Committed
+        at += 1u64
+    }
+    BatchPhaseResult.Complete
+}
+
+priv fn batch_rename_rollback_stage(mut ops: Vec<BatchMoveOp>) needs { Batch } {
+    let at = ops.len()
+    while at > 0u64 {
+        at -= 1u64
+        if ops[at].state == BatchMoveState.Staged {
+            let restored = false
+            let temp_value = ops[at].temp.clone()
+            match move temp_value {
+                .Some(temp) => {
+                    restored = batch_post_move(temp, ops[at].source)
+                },
+                .None => {},
+            }
+            if restored {
+                ops[at].state = BatchMoveState.Pending
+            } else {
+                ops[at].state = BatchMoveState.Lost
+            }
+        }
+    }
+}
+
+priv fn batch_rename_rollback_commit(mut ops: Vec<BatchMoveOp>) needs { Batch } {
+    let at = ops.len()
+    while at > 0u64 {
+        at -= 1u64
+        if ops[at].state == BatchMoveState.Committed {
+            let rewound = false
+            let temp_value = ops[at].temp.clone()
+            match move temp_value {
+                .Some(temp) => {
+                    rewound = batch_post_move(ops[at].target, temp)
+                },
+                .None => {},
+            }
+            if rewound {
+                ops[at].state = BatchMoveState.Staged
+            } else {
+                ops[at].state = BatchMoveState.Lost
+            }
+        }
+    }
+    at = 0u64
+    while at < ops.len() {
+        if ops[at].state != BatchMoveState.Lost {
+            let temp_value = ops[at].temp.clone()
+            match move temp_value {
+                .Some(temp) => {
+                    if batch_path_exists(temp) {
+                        if batch_post_move(temp, ops[at].source) {
+                            ops[at].state = BatchMoveState.Pending
+                        } else {
+                            ops[at].state = BatchMoveState.Lost
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        at += 1u64
+    }
+}
+
+priv fn batch_rename_fail(mut results: Vec<BatchResult>, ops: Vec<BatchMoveOp>, failed_index: u64) {
+    for op in ops {
+        let index = op.index
+        results[index].to = ""
+        if index == failed_index {
+            results[index].error = BATCH_ERR_CANT_RENAME
+        } else if op.state == BatchMoveState.Lost {
+            results[index].error = BATCH_ERR_CANT_PUT_BACK
+        } else {
+            results[index].error = BATCH_ERR_CANT_FINISH_RENAME
+        }
+    }
+}
+
 priv fn batch_run_rename(files: Vec<str>, options: BatchOptions, shared_handle: u64,
                          hwnd: u64) -> Vec<BatchResult> needs { Batch } {
     let count = files.len()
     let results: Vec<BatchResult> = Vec.with_capacity<BatchResult>(count)
-    let source_full: Vec<str> = Vec.with_capacity<str>(count)
-    let source_keys: Vec<str> = Vec.with_capacity<str>(count)
-    let folders: Vec<str> = Vec.with_capacity<str>(count)
-    let raw_names: Vec<str> = Vec.with_capacity<str>(count)
-    let targets: Vec<str> = Vec.with_capacity<str>(count)
-    let errors: Vec<str> = Vec.with_capacity<str>(count)
-    let valid: Vec<bool> = Vec.with_capacity<bool>(count)
-    let unchanged: Vec<bool> = Vec.with_capacity<bool>(count)
-    let skipped: Vec<bool> = Vec.with_capacity<bool>(count)
-    let prev_stationary: Vec<bool> = Vec.with_capacity<bool>(count)
-
+    let sources: Vec<BatchRenameSource> = Vec.with_capacity<BatchRenameSource>(count)
     let i = 0u64
     while i < count {
-        results.push(BatchResult { from: files[i].clone() })
         let full = batch_full_path(files[i])
-        source_full.push(full)
-        source_keys.push(batch_fold_key(source_full[i]))
+        let key = batch_fold_key(full)
         let folder = batch_folder_of(files[i])
-        folders.push(folder)
         let raw = batch_name(files[i], options, i.to_u32())
-        raw_names.push(raw)
-        targets.push("")
-        errors.push("")
-        valid.push(false)
-        unchanged.push(false)
-        skipped.push(false)
-        prev_stationary.push(false)
-        if raw_names[i].is_empty() {
-            errors[i] = BATCH_ERR_INVALID_NAME
-            prev_stationary[i] = true
-            i += 1u64
-            continue
+        let base = if raw.is_empty() {
+            BatchRenameBase.Invalid
+        } else if batch_full_path(batch_join_folder(folder, raw)) == full {
+            BatchRenameBase.Unchanged
+        } else {
+            BatchRenameBase.Candidate
         }
-        valid[i] = true
-        let target = batch_join_folder(folders[i], raw_names[i])
-        if batch_full_path(target) == source_full[i] {
-            unchanged[i] = true
-            prev_stationary[i] = true
-            targets[i] = target
-        }
+        sources.push(BatchRenameSource {
+            key: key,
+            folder: folder,
+            raw: raw,
+            base: base,
+        })
+        results.push(BatchResult { from: files[i].clone() })
         i += 1u64
     }
 
     // Named targets can be other files in this run; assume those move until a clash keeps
     // them put, then plan again.
-    let stationary: Vec<bool> = Vec.with_capacity<bool>(count)
-    let pass = 0u64
-    let planned = false
-    while pass <= count + 1u64 && !planned {
-        stationary.clear()
-        i = 0u64
-        while i < count {
-            stationary.push(false)
-            skipped[i] = false
-            errors[i] = ""
-            i += 1u64
-        }
-        let assigned: Set<str> = Set.new<str>()
-        i = 0u64
-        while i < count {
-            if !valid[i] {
-                errors[i] = BATCH_ERR_INVALID_NAME
-                stationary[i] = true
-                i += 1u64
-                continue
-            }
-            if unchanged[i] {
-                stationary[i] = true
-                targets[i] = batch_join_folder(folders[i], raw_names[i])
-                i += 1u64
-                continue
-            }
-
-            let chosen = raw_names[i].clone()
-            let occupied = batch_occupied(folders[i], chosen, i, source_keys, assigned, stationary,
-                                          prev_stationary, source_full)
-            if occupied {
-                if options.clash == BatchClash.Skip {
-                    skipped[i] = true
-                    stationary[i] = true
-                    targets[i] = ""
-                    i += 1u64
-                    continue
-                }
-                // Replace may never destroy a file outside the run, so here it numbers like Number.
-                let split = batch_split_file_name(chosen)
-                let stem = split.0
-                let extension = split.1
-                let found = false
-                let numbered = ""
-                let number = 2u64
-                while number < 100000u64 {
-                    let middle = std.text.concat(" (", batch_num_text(number))
-                    let candidate = std.text.concat(std.text.concat(stem, middle),
-                                                    std.text.concat(")", extension))
-                    if batch_name_units(candidate) > 255u64 { break }
-                    if !batch_occupied(folders[i], candidate, i, source_keys, assigned, stationary,
-                                       prev_stationary, source_full) {
-                        numbered = candidate
-                        found = true
-                        break
-                    }
-                    number += 1u64
-                }
-                if !found {
-                    errors[i] = BATCH_ERR_NO_FREE_NAME
-                    stationary[i] = true
-                    targets[i] = ""
-                    i += 1u64
-                    continue
-                }
-                chosen = numbered
-            }
-            let target = batch_join_folder(folders[i], chosen)
-            targets[i] = target.clone()
-            assigned.insert(batch_fold_key(batch_full_path(target)))
-            stationary[i] = false
-            i += 1u64
-        }
-        if batch_same_flags(stationary, prev_stationary) {
-            planned = true
-        } else {
-            prev_stationary.clear()
-            for flag in stationary {
-                prev_stationary.push(flag)
-            }
-            if pass == count + 1u64 { planned = true }
-        }
-        if !planned { pass += 1u64 }
-    }
-
+    let outcomes = batch_rename_plan(sources, options.clash)
+    let ops: Vec<BatchMoveOp> = []
     i = 0u64
-    while i < count {
-        if !valid[i] || !errors[i].is_empty() {
-            results[i].to = ""
-            results[i].error = errors[i].clone()
-        } else if skipped[i] {
-            results[i].skipped = true
-            results[i].to = ""
-        } else if unchanged[i] {
-            results[i].to = files[i].clone()
-        } else {
-            results[i].to = targets[i].clone()
+    for outcome in move outcomes {
+        match move outcome {
+            BatchRenameOutcome.InvalidName => {
+                results[i].error = BATCH_ERR_INVALID_NAME
+            },
+            BatchRenameOutcome.Unchanged => {
+                results[i].to = files[i].clone()
+            },
+            BatchRenameOutcome.Skipped => {
+                results[i].skipped = true
+            },
+            BatchRenameOutcome.Failed { message } => {
+                results[i].error = message
+            },
+            BatchRenameOutcome.Move { target } => {
+                results[i].to = target.clone()
+                ops.push(BatchMoveOp {
+                    index: i,
+                    source: files[i].clone(),
+                    target: target,
+                    temp: .None,
+                    state: BatchMoveState.Pending,
+                })
+            },
         }
-        i += 1u64
-    }
-
-    let ops: Vec<u64> = []
-    i = 0u64
-    while i < count {
-        if valid[i] && errors[i].is_empty() && !skipped[i] && !unchanged[i] { ops.push(i) }
         i += 1u64
     }
 
@@ -1372,90 +1676,40 @@ priv fn batch_run_rename(files: Vec<str>, options: BatchOptions, shared_handle: 
         return results
     }
     if batch_cancelled(shared_handle) {
-        for index in ops {
-            results[index].to = ""
-            results[index].error = BATCH_ERR_CANCELLED
+        for op in ops {
+            results[op.index].to = ""
+            results[op.index].error = BATCH_ERR_CANCELLED
         }
         batch_rename_progress(hwnd, count)
         return results
     }
 
     let process_id = Batch.get_current_process_id().to_u64()
-    let temp_counter = 0u64
     let reserved_targets: Set<str> = Set.new<str>()
-    for index in ops {
-        reserved_targets.insert(batch_fold_key(batch_full_path(targets[index])))
+    for op in ops {
+        reserved_targets.insert(batch_fold_key(batch_full_path(op.target)))
     }
 
-    let temps: Vec<str> = Vec.with_capacity<str>(count)
-    let t = 0u64
-    while t < count {
-        temps.push("")
-        t += 1u64
+    let staged = batch_rename_stage(mut ops, sources, process_id, reserved_targets)
+    match staged {
+        BatchPhaseResult.Failed { index } => {
+            batch_rename_rollback_stage(mut ops)
+            batch_rename_fail(mut results, ops, index)
+            batch_rename_progress(hwnd, count)
+            return results
+        },
+        BatchPhaseResult.Complete => {},
     }
 
-    let staged: Vec<u64> = []
-    let failed_stage = count
-    for index in ops {
-        let temp = batch_make_temp(folders[index], process_id, mut temp_counter, reserved_targets)
-        if !batch_post_move(files[index], temp) {
-            failed_stage = index
-            break
-        }
-        temps[index] = temp
-        staged.push(index)
-    }
-
-    if failed_stage != count {
-        let put_back_failed: Set<u64> = Set.new<u64>()
-        let s = staged.len()
-        while s > 0u64 {
-            s -= 1u64
-            let index = staged[s]
-            if !batch_post_move(temps[index], files[index]) { put_back_failed.insert(index) }
-        }
-        for index in ops {
-            results[index].to = ""
-            if index == failed_stage { results[index].error = BATCH_ERR_CANT_RENAME }
-            else if put_back_failed.contains(index) { results[index].error = BATCH_ERR_CANT_PUT_BACK }
-            else { results[index].error = BATCH_ERR_CANT_FINISH_RENAME }
-        }
-        batch_rename_progress(hwnd, count)
-        return results
-    }
-
-    let committed: Vec<u64> = []
-    let failed_commit = count
-    for index in ops {
-        if !batch_post_move(temps[index], targets[index]) {
-            failed_commit = index
-            break
-        }
-        committed.push(index)
-    }
-
-    if failed_commit != count {
-        let put_back_failed: Set<u64> = Set.new<u64>()
-        let c = committed.len()
-        while c > 0u64 {
-            c -= 1u64
-            let index = committed[c]
-            if !batch_post_move(targets[index], temps[index]) { put_back_failed.insert(index) }
-        }
-        for index in ops {
-            if put_back_failed.contains(index) { continue }
-            if !temps[index].is_empty() && batch_path_exists(temps[index]) {
-                if !batch_post_move(temps[index], files[index]) { put_back_failed.insert(index) }
-            }
-        }
-        for index in ops {
-            results[index].to = ""
-            if index == failed_commit { results[index].error = BATCH_ERR_CANT_RENAME }
-            else if put_back_failed.contains(index) { results[index].error = BATCH_ERR_CANT_PUT_BACK }
-            else { results[index].error = BATCH_ERR_CANT_FINISH_RENAME }
-        }
-        batch_rename_progress(hwnd, count)
-        return results
+    let committed = batch_rename_commit(mut ops)
+    match committed {
+        BatchPhaseResult.Failed { index } => {
+            batch_rename_rollback_commit(mut ops)
+            batch_rename_fail(mut results, ops, index)
+            batch_rename_progress(hwnd, count)
+            return results
+        },
+        BatchPhaseResult.Complete => {},
     }
 
     batch_rename_progress(hwnd, count)
@@ -1481,33 +1735,10 @@ priv fn batch_make_temp(folder: str, process_id: u64, mut counter: u64, reserved
     }
 }
 
-priv fn batch_occupied(folder: str, file_name: str, at: u64, source_keys: Vec<str>,
-                       assigned: Set<str>, stationary: Vec<bool>, prev_stationary: Vec<bool>,
-                       source_full: Vec<str>) -> bool needs { Batch } {
-    let full = batch_full_path(batch_join_folder(folder, file_name))
-    let key = batch_fold_key(full)
-    if assigned.contains(key) { return true }
-    if key == source_keys[at] { return false }
-    let other_source = false
-    let j = 0u64
-    while j < source_full.len() {
-        if j == at || source_keys[j] != key {
-            j += 1u64
-            continue
-        }
-        other_source = true
-        let stays = if j < at { stationary[j] } else { prev_stationary[j] }
-        if stays { return true }
-        j += 1u64
-    }
-    if other_source { return false }
-    batch_path_exists(full)
-}
-
 pub fn batch_run(files: Vec<str>, options: BatchOptions, shared_handle: u64,
                  hwnd: u64) -> Vec<BatchResult> needs { Batch, Client, Files, std.Unsafe } {
     if files.is_empty() { return [] }
-    if options.rename_only { return batch_run_rename(files, options, shared_handle, hwnd) }
+    if options.mode == BatchMode.RenameOnly { return batch_run_rename(files, options, shared_handle, hwnd) }
     batch_run_convert(files, options, shared_handle, hwnd)
 }
 
@@ -1566,16 +1797,16 @@ priv fn batch_part_process(mut part: BatchPart) needs { Batch, Client, Files, st
     let decoder = Decoder {}
     while true {
         if batch_cancelled(part.shared) { break }
-        let next = batch_pool_next(part.pool, part.work.len())
-        if next is .Some(slot) {
-            let index = part.work[slot]
-            let converted = batch_convert_file(mut decoder, part.files[index], part.targets[slot], part.options,
-                                               part.shared)
-            part.results.push(BatchPair { slot, result: converted })
-            let finished = batch_pool_finished_add(part.pool)
-            batch_post_progress(part.hwnd, finished)
-        } else {
-            break
+        match batch_pool_claim(part.pool, part.work.len()) {
+            BatchClaim.Slot { slot } => {
+                let index = part.work[slot].index
+                let converted = batch_convert_file(mut decoder, part.files[index], part.work[slot].target,
+                                                   part.options, part.shared)
+                part.results.push(BatchPair { slot, result: converted })
+                let finished = batch_pool_finished_add(part.pool)
+                batch_post_progress(part.hwnd, finished)
+            },
+            BatchClaim.Exhausted => break,
         }
     }
     dec_stop(mut decoder)

@@ -2,8 +2,13 @@
 /// Provenance: adapted from Atlesque/Transfuse core (MIT), commit 3dce78a (heic.blood); tiles decode in parallel, colour and orientation are row-parallel.
 namespace transfuse
 
-/// One picture, part of a picture or note in the file.
-struct Item { id: u64, kind: Vec<u8> = [], idat: bool = false, parts: Vec<(u64, u64)> = [], props: Vec<u64> = [] }
+/// Where an item's bytes live: in the file itself, or in the `idat` box.
+@derive(Copy, Eq)
+enum Location { InFile, InIdat }
+
+/// One picture, part of a picture or note in the file. `place` is set by `iloc` once the
+/// item's bytes are located; `parts` are the extents from that location.
+struct Item { id: u64, kind: Vec<u8> = [], place: Option<Location> = .None, parts: Vec<(u64, u64)> = [], props: Vec<u64> = [] }
 
 /// A property or box: where its contents are.
 @derive(Copy)
@@ -15,8 +20,24 @@ struct Link { kind: Vec<u8>, from: u64, to: Vec<u64> }
 struct Heif { items: Vec<Item>, props: Vec<Piece>, links: Vec<Link>, main: u64, idat: Piece }
 
 /// A grid: its tiles in rows and columns, the whole size and the size of each tile.
-@derive(Copy)
-struct Grid { on: bool = false, rows: u64 = 0, cols: u64 = 0, w: u64 = 0, h: u64 = 0, tw: u64 = 0, th: u64 = 0 }
+@derive(Copy, Eq)
+struct Grid { rows: u64 = 0, cols: u64 = 0, w: u64 = 0, h: u64 = 0, tw: u64 = 0, th: u64 = 0 }
+
+/// How the main picture is laid out: a film frame, one still item, or a grid of tiles.
+@derive(Copy, Eq)
+enum Shape { Film, Single, Tiled { g: Grid } }
+
+/// Where transparency is stored: nowhere, one item, an auxiliary grid, or one per main tile.
+@derive(Copy, Eq)
+enum Veil { Empty, Single, Tiled { g: Grid }, Shared { g: Grid } }
+
+/// The items chosen for a picture before the pixels are read.
+struct Plan {
+    shape: Shape = Shape.Single
+    alpha: Veil = Veil.Empty
+    main: Vec<u64> = []
+    veil: Vec<u64> = []
+}
 
 pub fn is_heic(d: [u8]) -> bool { !is_avif(d) && branded(d, [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"]) }
 pub fn is_avif(d: [u8]) -> bool { branded(d, [b"avif", b"avis"]) }
@@ -116,7 +137,7 @@ priv fn read_heif(d: [u8]) -> Heif fails { Error } {
                     if version < 2 || e.to < e.from + 12 { continue }
                     let at = e.from + 4
                     let id = heic_number(d, mut at, if version == 2 { 2 } else { 4 })
-                    h.items.push(Item { id, kind: d[at + 2..at + 6].to_vec() })
+                    h.declare(id, d[at + 2..at + 6])
                 }
             }
         }
@@ -142,7 +163,7 @@ priv fn read_heif(d: [u8]) -> Heif fails { Error } {
                         let from = base + heic_number(d, mut at, sizes >> 12)
                         parts.push((from, heic_number(d, mut at, (sizes >> 8) & 15)))
                     }
-                    for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].parts = parts.clone(); h.items[i].idat = way == 1 } }
+                    h.locate(id, if way == 1 { Location.InIdat } else { Location.InFile }, parts)
                 }
             }
             if named(d, b, b"iref") {
@@ -151,7 +172,7 @@ priv fn read_heif(d: [u8]) -> Heif fails { Error } {
                     let p = r.from
                     let link = Link { kind: d[r.from - 4..r.from].to_vec(), from: heic_number(d, mut p, wide), to: [] }
                     for _ in 0..heic_number(d, mut p, 2) { if p >= r.to { break }; link.to.push(heic_number(d, mut p, wide)) }
-                    h.links.push(move link)
+                    h.link(move link)
                 }
             }
             if named(d, b, b"iprp") {
@@ -172,7 +193,7 @@ priv fn read_heif(d: [u8]) -> Heif fails { Error } {
                                 props.push(if long { HIGH.u16(d, p) & 32767 } else { (d[p] & 127).to_u64() })
                                 p += if long { 2 } else { 1 }
                             }
-                            for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].props = props.clone() } }
+                            h.describe(id, props)
                         }
                     }
                 }
@@ -183,22 +204,54 @@ priv fn read_heif(d: [u8]) -> Heif fails { Error } {
     fail heic_bad()
 }
 
+/// The item graph while it is assembled: declarations first, then the boxes that name
+/// items by id attach their bytes, properties and links.
+fn Heif.declare(mut h: Heif, id: u64, kind: [u8]) {
+    h.items.push(Item { id, kind: kind.to_vec() })
+}
+
+fn Heif.locate(mut h: Heif, id: u64, place: Location, parts: Vec<(u64, u64)>) {
+    for i in 0..h.items.len() {
+        if h.items[i].id == id {
+            h.items[i].place = .Some(place)
+            h.items[i].parts = parts.clone()
+        }
+    }
+}
+
+fn Heif.describe(mut h: Heif, id: u64, props: Vec<u64>) {
+    for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].props = props.clone() } }
+}
+
+fn Heif.link(mut h: Heif, move link: Link) { h.links.push(move link) }
+
 priv fn Heif.item(h: Heif, id: u64) -> Option<u64> {
     for i in 0..h.items.len() { if h.items[i].id == id { return .Some(i) } }
     .None
 }
 
+/// A property by its one-based index, if the list has one there.
+priv fn Heif.piece(h: Heif, index: u64) -> Option<Piece> {
+    if index == 0 || index > h.props.len() { return .None }
+    .Some(h.props[index - 1])
+}
+
 /// The first property with this name.
 priv fn Heif.prop(h: Heif, d: [u8], i: u64, name: [u8]) -> Option<Piece> {
-    for p in h.items[i].props { if p > 0 && p <= h.props.len() && named(d, h.props[p - 1], name) { return .Some(h.props[p - 1]) } }
+    for p in h.items[i].props {
+        let .Some(c) = h.piece(p) else { continue }
+        if named(d, c, name) { return .Some(c) }
+    }
     .None
 }
 
 /// Appends the item's bytes to `out`, checking the file's bounds first.
 priv fn Heif.collect(h: Heif, d: [u8], i: u64, mut out: Vec<u8>) fails { Error } {
+    let place = h.items[i].place ?? Location.InFile
+    let in_idat = place == Location.InIdat
     for part in h.items[i].parts {
-        let from = part.0 + (if h.items[i].idat { h.idat.from } else { 0 })
-        let end = if h.items[i].idat { h.idat.to } else { d.len() }
+        let from = part.0 + (if in_idat { h.idat.from } else { 0 })
+        let end = if in_idat { h.idat.to } else { d.len() }
         let to = if part.1 == 0 { end } else { from + part.1 }
         if from > to || to > end || out.len() + (to - from) > d.len() { fail heic_bad() }
         out.push_bytes(d[from..to])
@@ -228,10 +281,10 @@ priv fn Heif.veil_of(h: Heif, d: [u8], id: u64) -> Option<u64> {
     .None
 }
 
-/// The grid's shape, or an off grid for a single picture.
-priv fn Heif.grid_of(h: Heif, d: [u8], i: u64) -> Grid fails { Error } {
+/// The grid's shape, or nothing for a single picture.
+priv fn Heif.grid_of(h: Heif, d: [u8], i: u64) -> Option<Grid> fails { Error } {
     let kind = h.items[i].kind.view_of()
-    if !starts(kind, b"grid") { return Grid {} }
+    if !starts(kind, b"grid") { return .None }
     let g = h.bytes(d, i)?
     if g.len() < 8 { fail heic_bad() }
     let (rows, cols) = (g[2].to_u64() + 1, g[3].to_u64() + 1)
@@ -239,7 +292,7 @@ priv fn Heif.grid_of(h: Heif, d: [u8], i: u64) -> Grid fails { Error } {
     let (w, t) = if wide { (HIGH.u32(g, 4), HIGH.u32(g, 8)) } else { (HIGH.u16(g, 4), HIGH.u16(g, 6)) }
     if w == 0 || t == 0 || w > 65535 || t > 65535 { fail heic_bad() }
     if w * t > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${w} × ${t} pixels)." } }
-    Grid { on: true, rows, cols, w, h: t }
+    .Some(Grid { rows, cols, w, h: t })
 }
 
 /// The items that make up a grid, in row order. With `veil`, each tile's transparency instead.
@@ -258,7 +311,7 @@ priv fn Heif.tile_items(h: Heif, d: [u8], i: u64, veil: bool, g: Grid) -> Vec<u6
 }
 
 /// Decodes one picture item: an HEVC picture or an AV1 one, never a grid.
-priv fn Heif.planes_single(h: Heif, d: [u8], i: u64, pipe: bool) -> Planes needs { std.tasks.Tasks } fails { Error } {
+priv fn Heif.planes_single(h: Heif, d: [u8], i: u64, mode: PipeMode) -> Planes needs { std.tasks.Tasks } fails { Error } {
     let kind = h.items[i].kind.view_of()
     if starts(kind, b"hvc1") || starts(kind, b"hev1") {
         let .Some(c) = h.prop(d, i, b"hvcC") else { fail heic_bad() }
@@ -289,7 +342,7 @@ priv fn Heif.planes_single(h: Heif, d: [u8], i: u64, pipe: bool) -> Planes needs
             nals.push((at, at + long))
             at += long
         }
-        if pipe { return read_hevc_pipe(data, nals)? }
+        if mode == PipeMode.Pipelined { return read_hevc_pipe(data, nals)? }
         return read_hevc(data, nals)?
     }
     if starts(kind, b"av01") {
@@ -317,7 +370,7 @@ fn check_grid(g: Grid, tiles: [Planes]) -> Grid fails { Error } {
     for p in tiles {
         if p.w != tw || p.h != th || p.chroma != chroma || p.depth != depth { fail heic_bad() }
     }
-    Grid { on: true, rows: g.rows, cols: g.cols, w: g.w, h: g.h, tw, th }
+    Grid { rows: g.rows, cols: g.cols, w: g.w, h: g.h, tw, th }
 }
 
 fn meta_of(p: Planes) -> Planes {
@@ -985,86 +1038,144 @@ fn icc_matrix(d: [u8]) -> (Vec<f64>, f64) {
     if same { ([], 0.0) } else { (move out, gamma) }
 }
 
+/// Chooses the main and transparency items for a still picture from its item graph.
+priv fn Heif.plan_still(h: Heif, d: [u8], i: u64) -> Plan fails { Error } {
+    let plan = Plan {}
+    let grid = h.grid_of(d, i)?
+    let alpha = h.veil_of(d, h.main)
+    let shared: Option<Grid> = .None
+    match grid {
+        .Some(g) => {
+            plan.shape = Shape.Tiled { g }
+            plan.main = h.tile_items(d, i, false, g)?
+            let tiles = h.tiles(i)
+            if alpha is .None && tiles.len() > 0 {
+                let every = true
+                for k in tiles { if h.veil_of(d, k) is .None { every = false } }
+                if every { shared = .Some(g) }
+            }
+        }
+        .None => {
+            plan.shape = Shape.Single
+            plan.main.push(i)
+        }
+    }
+    if shared is .Some(g) {
+        // Every tile of the main grid carries its own transparency.
+        plan.alpha = Veil.Shared { g }
+        plan.veil = h.tile_items(d, i, true, g)?
+    } else if alpha is .Some(v) {
+        let at = h.item(v) ?? i
+        match h.grid_of(d, at)? {
+            .Some(g) => {
+                plan.alpha = Veil.Tiled { g }
+                plan.veil = h.tile_items(d, at, false, g)?
+            }
+            .None => {
+                plan.alpha = Veil.Single
+                plan.veil.push(at)
+            }
+        }
+    }
+    plan
+}
+
+/// The pending orientation while the item's properties are applied in listed order.
+@derive(Copy)
+struct Transform { way: u32 = 1 }
+
+fn Transform.turn(mut t: Transform, quarter: u64) {
+    t.way = wire.combine(t.way, [1u32, 8, 3, 6][quarter])
+}
+
+fn Transform.mirror(mut t: Transform, flip: u64) {
+    t.way = wire.combine(t.way, if flip == 1 { 2u32 } else { 4u32 })
+}
+
+/// Applies one property: turns and mirrors compose into the orientation, and a clean
+/// aperture cuts the visible pixels using the orientation so far.
+fn Transform.apply(mut t: Transform, d: [u8], c: Piece, move out: image.Image) -> image.Image {
+    if c.from >= c.to { return out }
+    if named(d, c, b"irot") {
+        t.turn((d[c.from] & 3).to_u64())
+        return out
+    }
+    if named(d, c, b"imir") {
+        t.mirror((d[c.from] & 1).to_u64())
+        return out
+    }
+    if named(d, c, b"clap") && c.to - c.from >= 32 {
+        return clipped(move out, d[c.from..c.to], t.way)
+    }
+    out
+}
+
 fn decode_heic(d: [u8]) -> Photo needs { std.tasks.Tasks } fails { Error } {
     let still = boxed_in(d, 0, d.len(), [b"meta"]) is .Some(_)
     let h = if still { read_heif(d)? } else { Heif { items: [Item { id: 0 }], props: [], links: [], main: 0, idat: Piece { from: 0, to: 0 } } }
     let .Some(i) = h.item(h.main) else { fail heic_bad() }
     let main_tiles: Vec<Planes> = []
     let veil_tiles: Vec<Planes> = []
-    let main_grid = Grid {}
-    let veil_grid = Grid {}
     let meta: Planes = Planes { w: 0, h: 0, chroma: 0, depth: 8, luma: [], cb: [], cr: [], full: true, matrix: 2, primaries: 2 }
     let veil_meta: Planes = meta
-    let has_veil = false
-    if !still {
+    let plan = if !still {
         let p = first_shot(d)?
         meta = meta_of(p)
         main_tiles.push(move p)
+        Plan { shape: Shape.Film }
     } else {
-        main_grid = h.grid_of(d, i)?
-        let veil = h.veil_of(d, h.main)
-        let shared = false
-        if main_grid.on && veil is .None && h.tiles(i).len() > 0 {
-            shared = true
-            for k in h.tiles(i) { if h.veil_of(d, k) is .None { shared = false } }
-        }
-        let main_items: Vec<u64> = []
-        if main_grid.on {
-            let items = h.tile_items(d, i, false, main_grid)?
-            for x in items { main_items.push(x) }
-        } else { main_items.push(i) }
-        let veil_items: Vec<u64> = []
-        if shared {
-            veil_grid = main_grid
-            let items = h.tile_items(d, i, true, main_grid)?
-            for x in items { veil_items.push(x) }
-            has_veil = true
-        } else if veil is .Some(v) {
-            has_veil = true
-            let at = h.item(v) ?? i
-            let vg = h.grid_of(d, at)?
-            veil_grid = vg
-            if vg.on {
-                let items = h.tile_items(d, at, false, vg)?
-                for x in items { veil_items.push(x) }
-            } else { veil_items.push(at) }
-        }
+        let plan = h.plan_still(d, i)?
         let planes: Vec<Planes> = []
-        if !main_grid.on && !has_veil && main_items.len() == 1 {
-            planes.push(h.planes_single(d, main_items[0], true)?)
+        if plan.shape is .Single && plan.alpha is .Empty && plan.main.len() == 1 {
+            planes.push(h.planes_single(d, plan.main[0], PipeMode.Pipelined)?)
         } else {
-            let jobs: Vec<u64> = Vec.with_capacity<u64>(main_items.len() + veil_items.len())
-            for x in main_items { jobs.push(x) }
-            for x in veil_items { jobs.push(x) }
+            let jobs: Vec<u64> = Vec.with_capacity<u64>(plan.main.len() + plan.veil.len())
+            for x in plan.main { jobs.push(x) }
+            for x in plan.veil { jobs.push(x) }
             let maxc = std.num.max<u64>(std.num.min<u64>(std.tasks.Tasks.width(), jobs.len()), 1)
-            let decoded = std.tasks.all_n(jobs.len(), maxc, |k| try h.planes_single(d, jobs[k], false))
+            let decoded = std.tasks.all_n(jobs.len(), maxc, |k| try h.planes_single(d, jobs[k], PipeMode.Inline))
             planes = match move decoded { .Ok(v) => v, .Err(e) => fail e }
         }
         let k: u64 = 0
         for p in move planes {
-            if k < main_items.len() { main_tiles.push(move p) } else { veil_tiles.push(move p) }
+            if k < plan.main.len() { main_tiles.push(move p) } else { veil_tiles.push(move p) }
             k += 1
         }
-        if main_grid.on {
-            main_grid = check_grid(main_grid, main_tiles.view_of())?
-            meta = meta_grid(main_grid, main_tiles[0])
-        } else {
-            meta = meta_of(main_tiles[0])
-        }
-        if has_veil {
-            if veil_grid.on {
-                veil_grid = check_grid(veil_grid, veil_tiles.view_of())?
-                veil_meta = meta_grid(veil_grid, veil_tiles[0])
-            } else {
-                veil_meta = meta_of(veil_tiles[0])
+        let shape = plan.shape
+        match shape {
+            .Tiled { g } => {
+                let checked = check_grid(g, main_tiles.view_of())?
+                plan.shape = Shape.Tiled { g: checked }
+                meta = meta_grid(checked, main_tiles[0])
+            }
+            _ => {
+                meta = meta_of(main_tiles[0])
             }
         }
+        let alpha = plan.alpha
+        match alpha {
+            .Shared { g } => {
+                let checked = check_grid(g, veil_tiles.view_of())?
+                plan.alpha = Veil.Shared { g: checked }
+                veil_meta = meta_grid(checked, veil_tiles[0])
+            }
+            .Tiled { g } => {
+                let checked = check_grid(g, veil_tiles.view_of())?
+                plan.alpha = Veil.Tiled { g: checked }
+                veil_meta = meta_grid(checked, veil_tiles[0])
+            }
+            .Single => {
+                veil_meta = meta_of(veil_tiles[0])
+            }
+            .Empty => {}
+        }
+        plan
     }
     let matrix: Vec<f64> = []
     let gamma: f64 = 0.0
     for k in h.items[i].props {
-        if k == 0 || k > h.props.len() || !named(d, h.props[k - 1], b"colr") { continue }
-        let c = h.props[k - 1]
+        let .Some(c) = h.piece(k) else { continue }
+        if !named(d, c, b"colr") { continue }
         if starts(d[c.from..c.to], b"nclx") && c.to >= c.from + 11 {
             meta.primaries = HIGH.u16(d, c.from + 4)
             meta.transfer = HIGH.u16(d, c.from + 6)
@@ -1095,36 +1206,47 @@ fn decode_heic(d: [u8]) -> Photo needs { std.tasks.Tasks } fails { Error } {
     let (w, hh) = (meta.w, meta.h)
     let pixels: Vec<u8> = []
     if deep {
-        let bright = if main_grid.on { bright_grid(main_tiles.view_of(), main_grid, pt)? } else { bright_single(main_tiles[0], pt)? }
+        let bright = match plan.shape {
+            .Tiled { g } => bright_grid(main_tiles.view_of(), g, pt)?,
+            _ => bright_single(main_tiles[0], pt)?
+        }
         main_tiles.clear()
         pixels = dimmed(bright, matrix, meta.transfer)
     } else {
         pixels = Vec.filled(w * hh * 4, 255u8)
-        if main_grid.on { paint_grid(mut pixels, main_tiles.view_of(), main_grid, pt, tab)? }
-        else { paint_single(mut pixels, main_tiles[0], pt, tab)? }
+        match plan.shape {
+            .Tiled { g } => paint_grid(mut pixels, main_tiles.view_of(), g, pt, tab)?,
+            _ => paint_single(mut pixels, main_tiles[0], pt, tab)?
+        }
         main_tiles.clear()
     }
     // Transparency is a second picture, in greys. A grid can have one per tile.
-    if has_veil && veil_meta.w == meta.w && veil_meta.h == meta.h {
-        if veil_grid.on { alpha_grid(mut pixels, veil_tiles.view_of(), veil_grid, veil_meta.depth) }
-        else { alpha_single(mut pixels, veil_tiles[0].luma, veil_meta.w, veil_meta.h, veil_meta.depth) }
-        // Some pictures are stored as if laid over black.
-        for m in h.links { if starts(m.kind, b"prem") && m.from == h.main { uncover(mut pixels) } }
+    let alpha_sheet: Option<Grid> = match plan.alpha {
+        .Shared { g } => .Some(g),
+        .Tiled { g } => .Some(g),
+        _ => .None
+    }
+    match plan.alpha {
+        .Empty => {}
+        _ => {
+            if veil_meta.w == meta.w && veil_meta.h == meta.h {
+                match alpha_sheet {
+                    .Some(g) => alpha_grid(mut pixels, veil_tiles.view_of(), g, veil_meta.depth),
+                    .None => alpha_single(mut pixels, veil_tiles[0].luma, veil_meta.w, veil_meta.h, veil_meta.depth)
+                }
+                // Some pictures are stored as if laid over black.
+                for m in h.links { if starts(m.kind, b"prem") && m.from == h.main { uncover(mut pixels) } }
+            }
+        }
     }
     veil_tiles.clear()
     let out = image.Image { w: w.to_u32(), h: hh.to_u32(), pixels: move pixels }
     // Preserve property order, but never materialize a rotated intermediate image.
-    let way = 1u32
+    let transform = Transform {}
     for k in h.items[i].props {
-        if k == 0 || k > h.props.len() { continue }
-        let c = h.props[k - 1]
-        if c.from >= c.to { continue }
-        if named(d, c, b"irot") { way = wire.combine(way, [1u32, 8, 3, 6][(d[c.from] & 3).to_u64()]) }
-        else if named(d, c, b"imir") { way = wire.combine(way, if (d[c.from] & 1) == 1 { 2 } else { 4 }) }
-        else if named(d, c, b"clap") && c.to - c.from >= 32 {
-            let t = clipped(move out, d[c.from..c.to], way)
-            out = move t
-        }
+        let .Some(c) = h.piece(k) else { continue }
+        let next = transform.apply(d, c, move out)
+        out = move next
     }
-    Photo { raster: move out, orientation: way }
+    Photo { raster: move out, orientation: transform.way }
 }

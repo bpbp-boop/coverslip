@@ -5,10 +5,9 @@ namespace coverslip_codec
 
 @derive(Copy)
 priv struct TurnSlot {
-    found: bool = false
-    at: u64 = 0
-    kind: u16 = 0
-    count: u32 = 0
+    at: u64,
+    kind: u16,
+    count: u32,
 }
 
 priv fn turn_read16(data: [u8], at: u64, little: bool) -> u16 {
@@ -59,43 +58,34 @@ priv fn turn_type_size(kind: u16) -> u64 {
     }
 }
 
-priv fn turn_locate_value(data: [u8], tiff: u64, end: u64, entry: u64, little: bool,
-                          mut slot: TurnSlot) -> bool {
-    if entry + 12 > end { return false }
+priv fn turn_locate_value(data: [u8], tiff: u64, end: u64, entry: u64, little: bool) -> Option<TurnSlot> {
+    if entry + 12 > end { return .None }
     let kind = turn_read16(data, entry + 2, little)
     let count = turn_read32(data, entry + 4, little)
     let unit = turn_type_size(kind)
-    if unit == 0 || count == 0 || count.to_u64() > (end - tiff) / unit { return false }
+    if unit == 0 || count == 0 || count.to_u64() > (end - tiff) / unit { return .None }
     let total = unit * count.to_u64()
     let at = entry + 8
     if total > 4 {
         let offset = turn_read32(data, entry + 8, little).to_u64()
-        if offset < 8 || offset > end - tiff { return false }
+        if offset < 8 || offset > end - tiff { return .None }
         at = tiff + offset
     }
-    if at + total > end { return false }
-    slot.found = true
-    slot.at = at
-    slot.kind = kind
-    slot.count = count
-    true
+    if at + total > end { return .None }
+    .Some(TurnSlot { at, kind, count })
 }
 
-priv fn turn_read_slot(data: [u8], slot: TurnSlot, little: bool, mut value: u32) -> bool {
-    if !slot.found { return false }
+priv fn turn_read_slot(data: [u8], slot: TurnSlot, little: bool) -> Option<u32> {
     if slot.kind == 3 {
-        value = turn_read16(data, slot.at, little).to_u32()
-        return true
+        return .Some(turn_read16(data, slot.at, little).to_u32())
     }
     if slot.kind == 4 {
-        value = turn_read32(data, slot.at, little)
-        return true
+        return .Some(turn_read32(data, slot.at, little))
     }
     if slot.kind == 1 {
-        value = data[slot.at].to_u32()
-        return true
+        return .Some(data[slot.at].to_u32())
     }
-    false
+    .None
 }
 
 priv fn turn_write_slot(mut data: Vec<u8>, slot: TurnSlot, little: bool, value: u32) {
@@ -108,51 +98,60 @@ priv fn turn_write_slot(mut data: Vec<u8>, slot: TurnSlot, little: bool, value: 
     }
 }
 
-priv fn turn_process_ifd(mut data: Vec<u8>, tiff: u64, end: u64, little: bool, ifd: u64, zero_next: bool,
-                         swap_dims: bool, ifd0: u64, mut exif_ifd: u64) {
-    if ifd + 2 > end { return }
+@derive(Copy, Eq)
+priv enum IfdRole { Primary, Exif }
+
+priv fn turn_process_ifd(mut data: Vec<u8>, tiff: u64, end: u64, little: bool, ifd: u64,
+                         role: IfdRole, swap_dims: bool) -> Option<u64> {
+    if ifd + 2 > end { return .None }
     let count = turn_read16(data.view_of(), ifd, little).to_u64()
-    if count * 12 + 6 > end - ifd { return }
-    let dim_x = TurnSlot {}
-    let dim_y = TurnSlot {}
+    if count * 12 + 6 > end - ifd { return .None }
+    let dim_x: Option<TurnSlot> = .None
+    let dim_y: Option<TurnSlot> = .None
+    let exif_ifd: Option<u64> = .None
     let i: u64 = 0
     while i < count {
         let entry = ifd + 2 + i * 12
         let tag = turn_read16(data.view_of(), entry, little)
         if tag == 0x0112 {
-            let slot = TurnSlot {}
-            if turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot) && slot.count >= 1 {
-                turn_write_slot(mut data, slot, little, 1)
+            if turn_locate_value(data.view_of(), tiff, end, entry, little) is .Some(slot) {
+                if slot.count >= 1 {
+                    turn_write_slot(mut data, slot, little, 1)
+                }
             }
-        } else if tag == 0x8769 && ifd == ifd0 {
-            let slot = TurnSlot {}
-            let offset: u32 = 0
-            if turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot)
-                && turn_read_slot(data.view_of(), slot, little, mut offset)
-                && offset.to_u64() >= 8 && offset.to_u64() < end - tiff {
-                exif_ifd = tiff + offset.to_u64()
+        } else if tag == 0x8769 {
+            if role is .Primary {
+                if turn_locate_value(data.view_of(), tiff, end, entry, little) is .Some(slot) {
+                    if turn_read_slot(data.view_of(), slot, little) is .Some(offset) {
+                        if offset.to_u64() >= 8 && offset.to_u64() < end - tiff {
+                            exif_ifd = .Some(tiff + offset.to_u64())
+                        }
+                    }
+                }
             }
         } else if tag == 0xA002 {
-            let slot = TurnSlot {}
-            let _ = turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot)
-            dim_x = slot
+            dim_x = turn_locate_value(data.view_of(), tiff, end, entry, little)
         } else if tag == 0xA003 {
-            let slot = TurnSlot {}
-            let _ = turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot)
-            dim_y = slot
+            dim_y = turn_locate_value(data.view_of(), tiff, end, entry, little)
         }
         i += 1
     }
-    if swap_dims && dim_x.found && dim_y.found {
-        let x: u32 = 0
-        let y: u32 = 0
-        if turn_read_slot(data.view_of(), dim_x, little, mut x)
-            && turn_read_slot(data.view_of(), dim_y, little, mut y) {
-            turn_write_slot(mut data, dim_x, little, y)
-            turn_write_slot(mut data, dim_y, little, x)
+    if swap_dims {
+        if dim_x is .Some(dx) {
+            if dim_y is .Some(dy) {
+                if turn_read_slot(data.view_of(), dx, little) is .Some(x) {
+                    if turn_read_slot(data.view_of(), dy, little) is .Some(y) {
+                        turn_write_slot(mut data, dx, little, y)
+                        turn_write_slot(mut data, dy, little, x)
+                    }
+                }
+            }
         }
     }
-    if zero_next { turn_write32(mut data, ifd + 2 + count * 12, 0, little) }
+    if role is .Primary {
+        turn_write32(mut data, ifd + 2 + count * 12, 0, little)
+    }
+    exif_ifd
 }
 
 priv fn turn_patch_exif_segment(mut data: Vec<u8>, payload: u64, end: u64, swap_dims: bool) {
@@ -176,42 +175,121 @@ priv fn turn_patch_exif_segment(mut data: Vec<u8>, payload: u64, end: u64, swap_
     let ifd0_count = turn_read16(data.view_of(), ifd0, little).to_u64()
     if ifd0_count * 12 + 6 > end - ifd0 { return }
 
-    let exif_ifd: u64 = 0
-    turn_process_ifd(mut data, tiff, end, little, ifd0, true, swap_dims, ifd0, mut exif_ifd)
-    if exif_ifd != 0 && exif_ifd != ifd0 {
-        turn_process_ifd(mut data, tiff, end, little, exif_ifd, false, swap_dims, ifd0, mut exif_ifd)
+    let exif = turn_process_ifd(mut data, tiff, end, little, ifd0, IfdRole.Primary, swap_dims)
+    if exif is .Some(offset) {
+        if offset != ifd0 {
+            let _ = turn_process_ifd(mut data, tiff, end, little, offset, IfdRole.Exif, swap_dims)
+        }
     }
+}
+
+@derive(Copy)
+priv struct SegmentCursor {
+    at: u64,
+}
+
+@derive(Copy, Eq)
+priv enum SegmentStep {
+    Exif { payload: u64, end: u64 },
+    Advance { next: u64 },
+    Stop,
+}
+
+priv fn SegmentCursor.advance(cursor: SegmentCursor, data: [u8]) -> SegmentStep {
+    let size = data.len()
+    if cursor.at + 4 > size { return .Stop }
+    if data[cursor.at] != 0xFFu8 { return .Stop }
+    let at = cursor.at
+    while at < size && data[at] == 0xFFu8 { at += 1 }
+    if at >= size { return .Stop }
+    let marker = data[at]
+    let after = at + 1
+    if marker == 0xD9u8 || marker == 0xDAu8 { return .Stop }
+    if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+        return .Advance { next: after }
+    }
+    if after + 2 > size { return .Stop }
+    let len = data[after].to_u64() * 256u64 + data[after + 1].to_u64()
+    if len < 2 || after + len > size { return .Stop }
+    let payload = after + 2
+    let end = after + len
+    if marker == 0xE1u8 && end >= payload + 6 && std.bytes.eq(data[payload..payload + 6], b"Exif\0\0") {
+        return .Exif { payload, end }
+    }
+    .Advance { next: end }
 }
 
 priv fn turn_patch_exif(mut jpeg: Vec<u8>, swap_dims: bool) {
     if jpeg.len() < 4 { return }
-    let at: u64 = 2
-    while at + 4 <= jpeg.len() {
-        if jpeg[at] != 0xFFu8 { return }
-        while at < jpeg.len() && jpeg[at] == 0xFFu8 { at += 1 }
-        if at >= jpeg.len() { return }
-        let marker = jpeg[at]
-        at += 1
-        if marker == 0xD9u8 || marker == 0xDAu8 { return }
-        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
-        if at + 2 > jpeg.len() { return }
-        let len = (jpeg[at].to_u64() * 256u64 + jpeg[at + 1].to_u64())
-        if len < 2 || at + len > jpeg.len() { return }
-        let payload = at + 2
-        let end = at + len
-        if marker == 0xE1u8 && end >= payload + 6 && std.bytes.eq(jpeg[payload..payload + 6], b"Exif\0\0") {
-            turn_patch_exif_segment(mut jpeg, payload, end, swap_dims)
+    let cursor = SegmentCursor { at: 2u64 }
+    loop {
+        let step = cursor.advance(jpeg.view_of())
+        match step {
+            .Stop => return,
+            .Advance { next } => {
+                cursor = SegmentCursor { at: next }
+            },
+            .Exif { payload, end } => {
+                turn_patch_exif_segment(mut jpeg, payload, end, swap_dims)
+                cursor = SegmentCursor { at: end }
+            },
         }
-        at = end
     }
+}
+
+@derive(Copy, Eq)
+priv enum MarkerProgress {
+    Start,
+    Framed,
+    Scanned,
+    FramedScanned,
+}
+
+priv fn MarkerProgress.after_sof(progress: MarkerProgress) -> MarkerProgress {
+    match progress {
+        .Start | .Framed => .Framed,
+        .Scanned | .FramedScanned => .FramedScanned,
+    }
+}
+
+priv fn MarkerProgress.after_sos(progress: MarkerProgress) -> MarkerProgress {
+    match progress {
+        .Start | .Scanned => .Scanned,
+        .Framed | .FramedScanned => .FramedScanned,
+    }
+}
+
+priv fn MarkerProgress.closes(progress: MarkerProgress) -> bool {
+    match progress {
+        .FramedScanned => true,
+        .Start | .Framed | .Scanned => false,
+    }
+}
+
+priv fn turn_next_scan_marker(data: [u8], start: u64) -> Option<u64> {
+    let p = start
+    while p + 1 < data.len() {
+        if data[p] != 0xFFu8 {
+            p += 1
+            continue
+        }
+        let q = p + 1
+        while q < data.len() && data[q] == 0xFFu8 { q += 1 }
+        if q >= data.len() { return .None }
+        let code = data[q]
+        if code == 0u8 || (code >= 0xD0u8 && code <= 0xD7u8) {
+            p = q + 1
+            continue
+        }
+        return .Some(p)
+    }
+    .None
 }
 
 priv fn turn_valid_jpeg(data: [u8]) -> bool {
     if data.len() < 4 || data[0] != 0xFFu8 || data[1] != 0xD8u8 { return false }
     let at: u64 = 2
-    let saw_sof = false
-    let saw_sos = false
-    let saw_eoi = false
+    let progress = MarkerProgress.Start
     while at + 1 < data.len() {
         if data[at] != 0xFFu8 { return false }
         while at < data.len() && data[at] == 0xFFu8 { at += 1 }
@@ -220,8 +298,7 @@ priv fn turn_valid_jpeg(data: [u8]) -> bool {
         at += 1
         if marker == 0u8 { return false }
         if marker == 0xD9u8 {
-            saw_eoi = true
-            break
+            return progress.closes()
         }
         if marker == 0xD8u8 { continue }
         if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { return false }
@@ -233,35 +310,22 @@ priv fn turn_valid_jpeg(data: [u8]) -> bool {
             if data[at + 2] != 8u8 { return false }
             let comps = data[at + 7]
             if comps != 1u8 && comps != 3u8 { return false }
-            saw_sof = true
+            let next_progress = progress.after_sof()
+            progress = next_progress
         }
         if marker == 0xDAu8 {
-            saw_sos = true
-            let p = at + len
-            let found = false
-            while p + 1 < data.len() {
-                if data[p] != 0xFFu8 {
-                    p += 1
-                    continue
-                }
-                let q = p + 1
-                while q < data.len() && data[q] == 0xFFu8 { q += 1 }
-                if q >= data.len() { return false }
-                let code = data[q]
-                if code == 0u8 || (code >= 0xD0u8 && code <= 0xD7u8) {
-                    p = q + 1
-                    continue
-                }
-                at = p
-                found = true
-                break
+            let next_progress = progress.after_sos()
+            progress = next_progress
+            if turn_next_scan_marker(data, at + len) is .Some(marker_at) {
+                at = marker_at
+            } else {
+                return false
             }
-            if !found { return false }
             continue
         }
         at += len
     }
-    saw_eoi && saw_sof && saw_sos
+    false
 }
 
 priv fn turn_write_all(file: u64, bytes: [u8]) -> bool needs { EncodeApi } {

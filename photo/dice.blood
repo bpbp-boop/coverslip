@@ -1,8 +1,12 @@
 // AV1 arithmetic decoder adapted from Transfuse (MIT); see THIRD-PARTY-NOTICES.txt.
 namespace transfuse
 
+/// Whether the arithmetic decoder learns the chances as it reads.
+@derive(Copy, Eq)
+enum DiceLearning { Adaptive, Frozen }
+
 /// Reads answers with chances. `v` has 15 bits in use and `have` more behind them, all of them flipped.
-struct Dice { d: Vec<u8> = [], at: u64 = 0, end: u64 = 0, v: u64 = 0, have: u64 = 0, range: u64 = 32768, odds: Vec<u16> = [], learn: bool = true }
+struct Dice { d: Vec<u8> = [], at: u64 = 0, end: u64 = 0, v: u64 = 0, have: u64 = 0, range: u64 = 32768, odds: Vec<u16> = [], learn: DiceLearning = DiceLearning.Adaptive }
 
 @overflow(wrap)
 fn Dice.start(mut b: Dice, at: u64, end: u64) {
@@ -67,7 +71,7 @@ priv fn dice2(mut b: Dice, at: u64) -> u64 {
     b.have = have
     b.range = width << up
     b.at = pos
-    if b.learn {
+    if b.learn == DiceLearning.Adaptive {
         let rate = 4u16 + (o1 >> 4)
         let u0 = o0 + ((32768u16 - o0) >> rate)
         let d0 = o0 - (o0 >> rate)
@@ -112,7 +116,7 @@ priv fn dice3(mut b: Dice, at: u64) -> u64 {
     b.have = have
     b.range = width << up
     b.at = pos
-    if b.learn {
+    if b.learn == DiceLearning.Adaptive {
         let rate = 4u16 + (o2 >> 4)
         let u0 = o0 + ((32768u16 - o0) >> rate)
         let d0 = o0 - (o0 >> rate)
@@ -163,7 +167,7 @@ priv fn dice4(mut b: Dice, at: u64) -> u64 {
     b.have = have
     b.range = width << up
     b.at = pos
-    if b.learn {
+    if b.learn == DiceLearning.Adaptive {
         let rate = 5u16 + (o3 >> 4)
         let u0 = o0 + ((32768u16 - o0) >> rate)
         let d0 = o0 - (o0 >> rate)
@@ -214,7 +218,7 @@ priv fn dice_gen(mut b: Dice, at: u64, n: u64) -> u64 {
     b.have = have
     b.range = width << up
     b.at = pos
-    if b.learn {
+    if b.learn == DiceLearning.Adaptive {
         let used = o[n - 1]
         let rate = 4u16 + (used >> 4) + (if n > 3 { 1u16 } else { 0u16 })
         for i in 0..n - 1 {
@@ -356,14 +360,28 @@ fn Dice.share(b: Dice, at: u64, k: u64, n: u64) -> u64 { (if k == 0 { 32768 } el
 
 // --- A copy of the reader state kept in locals, for the coefficient loops ---
 
-@derive(Copy)
+/// The arithmetic decoder's running state: register `v` holds `have` bits,
+/// the current `range`, and the next input byte is at `at`. Coefficient loops
+/// keep this in locals while `Dice` holds the same registers beside its model.
+@derive(Copy, Eq)
 struct Arc { v: u64 = 0, have: u64 = 0, range: u64 = 0, at: u64 = 0 }
 
+/// Copies the decoder registers out of `b` for a coefficient loop.
+@inline(always)
+fn Arc.of(b: Dice) -> Arc { Arc { v: b.v, have: b.have, range: b.range, at: b.at } }
+
+/// Writes a coefficient loop's registers back into `b`.
+@inline(always)
+fn Dice.store(mut b: Dice, a: Arc) {
+    b.v = a.v
+    b.have = a.have
+    b.range = a.range
+    b.at = a.at
+}
+
+/// Pulls bytes until at least 16 bits are waiting, or the input is exhausted.
 @inline(always) @overflow(wrap)
-priv fn av1_arc_norm(mut a: Arc, rng: u64, bytes: [u8]) {
-    let up = rng.leading_zeros() - 48
-    a.range = rng << up
-    a.have -= up
+fn Arc.refill(mut a: Arc, bytes: [u8]) {
     if a.have < 16 {
         while a.have <= 40 {
             let nb = if a.at < bytes.len() { (bytes[a.at] ^ 255).to_u64() } else { 255 }
@@ -374,8 +392,17 @@ priv fn av1_arc_norm(mut a: Arc, rng: u64, bytes: [u8]) {
     }
 }
 
+/// Renormalizes the range after a choice, then refills if needed.
 @inline(always) @overflow(wrap)
-priv fn av1_arc2_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool) -> u64 {
+fn Arc.normalize(mut a: Arc, rng: u64, bytes: [u8]) {
+    let up = rng.leading_zeros() - 48
+    a.range = rng << up
+    a.have -= up
+    a.refill(bytes)
+}
+
+@inline(always) @overflow(wrap)
+fn Arc.choose2(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: DiceLearning) -> u64 {
     let (o0, o1) = (o[oi], o[oi + 1])
     let range = a.range
     let have0 = a.have
@@ -387,8 +414,8 @@ priv fn av1_arc2_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool)
     if v0 < c0 { cur = 0; last = c0 }
     let width = last - cur
     a.v -= cur << have0
-    av1_arc_norm(mut a, width, bytes)
-    if learn {
+    a.normalize(width, bytes)
+    if learn == DiceLearning.Adaptive {
         let rate = 4u16 + (o1 >> 4)
         let u0 = o0 + ((32768u16 - o0) >> rate)
         let d0 = o0 - (o0 >> rate)
@@ -399,7 +426,7 @@ priv fn av1_arc2_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool)
 }
 
 @inline(always) @overflow(wrap)
-priv fn av1_arc3_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool) -> u64 {
+fn Arc.choose3(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: DiceLearning) -> u64 {
     let (o0, o1, o2) = (o[oi], o[oi + 1], o[oi + 2])
     let range = a.range
     let have0 = a.have
@@ -415,8 +442,8 @@ priv fn av1_arc3_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool)
     if v0 < c1 { cur = 0; last = c1 }
     let width = last - cur
     a.v -= cur << have0
-    av1_arc_norm(mut a, width, bytes)
-    if learn {
+    a.normalize(width, bytes)
+    if learn == DiceLearning.Adaptive {
         let rate = 4u16 + (o2 >> 4)
         let u0 = o0 + ((32768u16 - o0) >> rate)
         let d0 = o0 - (o0 >> rate)
@@ -430,7 +457,7 @@ priv fn av1_arc3_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool)
 }
 
 @inline(always) @overflow(wrap)
-priv fn av1_arc4_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool) -> u64 {
+fn Arc.choose4(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: DiceLearning) -> u64 {
     let (o0, o1, o2, o3) = (o[oi], o[oi + 1], o[oi + 2], o[oi + 3])
     let range = a.range
     let have0 = a.have
@@ -449,8 +476,8 @@ priv fn av1_arc4_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool)
     if v0 < c2 { cur = 0; last = c2 }
     let width = last - cur
     a.v -= cur << have0
-    av1_arc_norm(mut a, width, bytes)
-    if learn {
+    a.normalize(width, bytes)
+    if learn == DiceLearning.Adaptive {
         let rate = 5u16 + (o3 >> 4)
         let u0 = o0 + ((32768u16 - o0) >> rate)
         let d0 = o0 - (o0 >> rate)
@@ -467,7 +494,7 @@ priv fn av1_arc4_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool)
 }
 
 @inline(always) @overflow(wrap)
-priv fn av1_arc_pick(mut a: Arc, mut o: [u16], bytes: [u8], n: u64, learn: bool) -> u64 {
+fn Arc.choose(mut a: Arc, mut o: [u16], bytes: [u8], n: u64, learn: DiceLearning) -> u64 {
     let r = a.range >> 8
     let vv = a.v >> a.have
     let cur = a.range
@@ -481,8 +508,8 @@ priv fn av1_arc_pick(mut a: Arc, mut o: [u16], bytes: [u8], n: u64, learn: bool)
         k += 1
     }
     a.v -= cur << a.have
-    av1_arc_norm(mut a, last - cur, bytes)
-    if learn {
+    a.normalize(last - cur, bytes)
+    if learn == DiceLearning.Adaptive {
         let used = o[n - 1]
         let rate = 4u16 + (used >> 4) + (if n > 3 { 1u16 } else { 0u16 })
         for i in 0..k { let old = o[i]; o[i] = old + ((32768u16 - old) >> rate) }
@@ -493,7 +520,7 @@ priv fn av1_arc_pick(mut a: Arc, mut o: [u16], bytes: [u8], n: u64, learn: bool)
 }
 
 @inline(always) @overflow(wrap)
-priv fn av1_arc_bit(mut a: Arc, bytes: [u8]) -> u64 {
+fn Arc.bit(mut a: Arc, bytes: [u8]) -> u64 {
     let range = a.range
     let have0 = a.have
     let cur = (((range >> 8) * 256u64) >> 1) + 4
@@ -502,13 +529,13 @@ priv fn av1_arc_bit(mut a: Arc, bytes: [u8]) -> u64 {
     let v = a.v - (1 - wb) * line
     let width = wb * cur + (1 - wb) * (range - cur)
     a.v = v
-    av1_arc_norm(mut a, width, bytes)
+    a.normalize(width, bytes)
     wb
 }
 
 @inline(always) @overflow(wrap)
-priv fn av1_arc_even(mut a: Arc, bytes: [u8], n: u64) -> u64 {
+fn Arc.even(mut a: Arc, bytes: [u8], n: u64) -> u64 {
     let v: u64 = 0
-    for _ in 0..n { v = (v << 1) | av1_arc_bit(mut a, bytes) }
+    for _ in 0..n { v = (v << 1) | a.bit(bytes) }
     v
 }

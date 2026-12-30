@@ -1,0 +1,120 @@
+namespace coverslip
+
+test "batch name pattern parser expands literals and every token form" {
+    assert (batch_pattern_eval("photo_{name}_{n:3}", "img", 7u64, "") ?? "") == "photo_img_007"
+    assert (batch_pattern_eval("{n}-{name}-{n:2}", "raw", 9u64, "") ?? "") == "9-raw-09"
+    assert (batch_pattern_eval("plain", "img", 1u64, "") ?? "") == "plain"
+    assert (batch_pattern_eval("{date}", "img", 1u64, "2024-01-02") ?? "") == "2024-01-02"
+    assert (batch_pattern_eval("a{date}b{date}c", "img", 1u64, "2024-01-02") ?? "") ==
+           "a2024-01-02b2024-01-02c"
+    let wide = batch_pattern_eval("{n:255}", "img", 7u64, "") ?? ""
+    assert wide.len() == 255u64
+}
+
+test "batch name pattern parser rejects malformed tokens without panicking" {
+    assert batch_pattern_eval("{name", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("name}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{nickname}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{n:}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{n:0}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{n:000}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{n:256}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{n:3x}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{n:03", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{{name}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{name}}", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{name}{", "img", 1u64, "").is_none()
+    assert batch_pattern_eval("{date}", "img", 1u64, "").is_none()
+}
+
+test "batch run cancels and closes through explicit phases" {
+    assert batch_run_phase_cancel(BatchRunPhase.Idle, false) == BatchRunPhase.Idle
+    assert batch_run_phase_cancel(BatchRunPhase.Idle, true) == BatchRunPhase.Idle
+    assert batch_run_phase_cancel(BatchRunPhase.Running, false) == BatchRunPhase.Cancelling
+    assert batch_run_phase_cancel(BatchRunPhase.Running, true) == BatchRunPhase.Closing
+    assert batch_run_phase_cancel(BatchRunPhase.Cancelling, false) == BatchRunPhase.Cancelling
+    assert batch_run_phase_cancel(BatchRunPhase.Cancelling, true) == BatchRunPhase.Closing
+    assert batch_run_phase_cancel(BatchRunPhase.Closing, false) == BatchRunPhase.Closing
+    assert batch_run_phase_cancel(BatchRunPhase.Closing, true) == BatchRunPhase.Closing
+}
+
+test "batch format combo indexes round-trip" {
+    let i = 0u32
+    while i <= 5u32 {
+        assert batch_format_index(batch_format_from_index(i)) == i
+        i += 1u32
+    }
+    assert batch_format_from_index(6u32) == BatchFormat.Original
+    assert batch_format_index(BatchFormat.Original) == 0u32
+}
+
+test "batch target format keeps known source extensions and resolves explicit formats" {
+    let options = BatchOptions {}
+    let kept = batch_target_format(".PNG", options)
+    assert kept.format == BatchFormat.Png
+    assert kept.extension == ".PNG"
+    let fallback = batch_target_format(".gif", options)
+    assert fallback.format == BatchFormat.Jpeg
+    assert fallback.extension == ".jpg"
+    options.format = BatchFormat.Webp
+    let chosen = batch_target_format(".png", options)
+    assert chosen.format == BatchFormat.Webp
+    assert chosen.extension == ".webp"
+}
+
+test "batch result kinds keep skip precedence and require a target for success" {
+    assert batch_result_kind(BatchResult { from: "a", to: "b" }) == BatchResultKind.Converted
+    assert batch_result_kind(BatchResult { from: "a", to: "b", error: "x" }) == BatchResultKind.Failed
+    assert batch_result_kind(BatchResult { from: "a" }) == BatchResultKind.Failed
+    assert batch_result_kind(BatchResult { from: "a", skipped: true, error: "x" }) == BatchResultKind.Skipped
+    assert batch_result_kind(BatchResult { from: "a", to: "b", skipped: true }) == BatchResultKind.Skipped
+}
+
+test "batch rename planner starts stationary for settled sources and moving for candidates" {
+    let sources: Vec<BatchRenameSource> = []
+    sources.push(BatchRenameSource { key: "a", folder: "", raw: "", base: BatchRenameBase.Invalid })
+    sources.push(BatchRenameSource { key: "b", folder: "", raw: "b", base: BatchRenameBase.Unchanged })
+    sources.push(BatchRenameSource { key: "c", folder: "", raw: "c", base: BatchRenameBase.Candidate })
+    let holds = batch_rename_initial_holds(sources)
+    assert holds.len() == 3u64
+    assert holds[0] == BatchRenameHold.Stationary
+    assert holds[1] == BatchRenameHold.Stationary
+    assert holds[2] == BatchRenameHold.Moving
+}
+
+test "batch rename rollback reports the failing root move before put-back failures" {
+    let ops: Vec<BatchMoveOp> = []
+    ops.push(BatchMoveOp {
+        index: 0u64,
+        source: "a",
+        target: "b",
+        temp: .None,
+        state: BatchMoveState.Lost,
+    })
+    ops.push(BatchMoveOp {
+        index: 1u64,
+        source: "c",
+        target: "d",
+        temp: .None,
+        state: BatchMoveState.Lost,
+    })
+    ops.push(BatchMoveOp {
+        index: 2u64,
+        source: "e",
+        target: "f",
+        temp: .None,
+        state: BatchMoveState.Pending,
+    })
+    let results: Vec<BatchResult> = []
+    results.push(BatchResult { from: "a", to: "b" })
+    results.push(BatchResult { from: "c", to: "d" })
+    results.push(BatchResult { from: "e", to: "f" })
+    batch_rename_fail(mut results, ops, 0u64)
+    assert results[0].error == BATCH_ERR_CANT_RENAME
+    assert results[0].to.is_empty()
+    assert results[1].error == BATCH_ERR_CANT_PUT_BACK
+    assert results[1].to.is_empty()
+    assert results[2].error == BATCH_ERR_CANT_FINISH_RENAME
+    assert results[2].to.is_empty()
+}

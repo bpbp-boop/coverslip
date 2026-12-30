@@ -1,35 +1,73 @@
 namespace coverslip_codec
 
-// WIC streams borrow their input. Keep the mapping or the owned bytes alive until the last
+// WIC streams borrow their input. Keep the mapping or the owned snapshot alive until the last
 // decoder/frame has been released. A stream per worker gives each scaler its own seek position.
-priv fn dc_read_file(handle: u64, mut s: DcSource) -> bool needs { DecodeApi, std.Unsafe } {
+
+priv fn dc_input_bytes(s: DcSource) -> [u8] {
+    match s.input {
+        .Snapshot(bytes) => bytes.view_of(),
+        .Empty => [],
+        .Mapped(_) => [],
+    }
+}
+
+priv fn dc_input_is_snapshot(s: DcSource) -> bool {
+    match s.input {
+        .Snapshot(_) => true,
+        .Empty => false,
+        .Mapped(_) => false,
+    }
+}
+
+priv fn dc_input_is_mapped(s: DcSource) -> bool {
+    match s.input {
+        .Mapped(_) => true,
+        .Empty => false,
+        .Snapshot(_) => false,
+    }
+}
+
+priv fn dc_input_release(mut input: DcInput) needs { DecodeApi, std.Unsafe } {
+    match input {
+        .Mapped(mapping) => dc_unmap(mapping.addr),
+        .Snapshot(_) => {},
+        .Empty => {},
+    }
+    input = DcInput.Empty
+}
+
+priv fn dc_input_clear(mut s: DcSource) needs { DecodeApi, std.Unsafe } {
+    dc_input_release(mut s.input)
+}
+
+priv fn dc_read_file(handle: u64) -> Option<DcInput> needs { DecodeApi, std.Unsafe } {
     defer { let _ = DecodeApi.close_handle(handle) }
     let size = 0i64
-    if DecodeApi.get_file_size_ex(handle, mut size) == 0 || size <= 0 || size > 0xffffffff { return false }
+    if DecodeApi.get_file_size_ex(handle, mut size) == 0 || size <= 0 || size > 0xffffffff { return .None }
     let n = size.to_u64()
     let got = 0u32
     if n > DC_COPY_FILE_BYTES {
         // Only map ordinary large TIFF/BMP rasters. A camera RAW can also have a TIFF header;
         // inspect its first directories before handing off to the Windows raster path.
         let prefix = Vec.filled(65536, 0u8)
-        if DecodeApi.read_file(handle, mut prefix.view_of_mut(), 65536, mut got, 0) == 0 || got != 65536 { return false }
+        if DecodeApi.read_file(handle, mut prefix.view_of_mut(), 65536, mut got, 0) == 0 || got != 65536 { return .None }
         let tiff = prefix[0..4] == b"II*\0" || prefix[0..4] == b"MM\0*"
         if prefix[0..2] == b"BM" || (tiff && !transfuse.is_raw(prefix)) {
             let mapping = DecodeApi.create_file_mapping_w(handle, 0, 2, 0, 0, 0) // PAGE_READONLY
-            if mapping == 0 { return false }
-            s.mapped = DecodeApi.map_view_of_file(mapping, 4, 0, 0, n) // FILE_MAP_READ
+            if mapping == 0 { return .None }
+            let addr = DecodeApi.map_view_of_file(mapping, 4, 0, 0, n) // FILE_MAP_READ
             let _ = DecodeApi.close_handle(mapping)
-            if s.mapped == 0 { return false }
-            s.mapped_size = n.to_u32()
-            s.loaded = true
-            return true
+            if addr == 0 { return .None }
+            return .Some(DcInput.Mapped(DcMapping { addr, size: n.to_u32() }))
         }
-        if DecodeApi.set_file_pointer_ex(handle, 0, 0, 0) == 0 { return false }
+        if DecodeApi.set_file_pointer_ex(handle, 0, 0, 0) == 0 { return .None }
     }
     // Small files can still have an active writer. Decode from an immutable snapshot instead.
-    s.bytes = Vec.filled(n, 0u8)
-    s.loaded = DecodeApi.read_file(handle, mut s.bytes.view_of_mut(), n.to_u32(), mut got, 0) != 0 && got.to_u64() == n
-    s.loaded
+    let bytes = Vec.filled(n, 0u8)
+    if DecodeApi.read_file(handle, mut bytes.view_of_mut(), n.to_u32(), mut got, 0) == 0 || got.to_u64() != n {
+        return .None
+    }
+    .Some(DcInput.Snapshot(move bytes))
 }
 
 priv fn dc_open_frame(wic: u64, s: DcSource) -> (i32, u64, u64) needs { DecodeApi, std.Unsafe } {
@@ -37,17 +75,17 @@ priv fn dc_open_frame(wic: u64, s: DcSource) -> (i32, u64, u64) needs { DecodeAp
     let hr = wic_factory_create_stream(wic, mut stream)
     if hr < 0 { return (hr, 0, 0) }
     defer wic_release(stream)
-    hr = if s.mapped != 0 {
-        DecodeApi.i_stream_init_mapping(wic_slot(stream, 16), stream, s.mapped, s.mapped_size)
-    } else {
-        wic_stream_init_memory(stream, s.bytes, s.bytes.len().to_u32())
+    let init_hr = match s.input {
+        .Mapped(mapping) => DecodeApi.i_stream_init_mapping(wic_slot(stream, 16), stream, mapping.addr, mapping.size),
+        .Snapshot(bytes) => wic_stream_init_memory(stream, bytes.view_of(), bytes.len().to_u32()),
+        .Empty => wic_stream_init_memory(stream, [], 0u32),
     }
-    if hr < 0 { return (hr, 0, 0) }
+    if init_hr < 0 { return (init_hr, 0, 0) }
     let decoder = 0u64
-    hr = wic_factory_decoder_from_stream(wic, stream, 0, WIC_DECODE_ON_DEMAND, mut decoder)
-    if hr < 0 { return (hr, 0, 0) }
+    let dhr = wic_factory_decoder_from_stream(wic, stream, 0, WIC_DECODE_ON_DEMAND, mut decoder)
+    if dhr < 0 { return (dhr, 0, 0) }
     let frame = 0u64
-    hr = wic_decoder_get_frame(decoder, 0, mut frame)
-    if hr < 0 { wic_release(decoder); return (hr, 0, 0) }
-    (hr, decoder, frame)
+    let fhr = wic_decoder_get_frame(decoder, 0, mut frame)
+    if fhr < 0 { wic_release(decoder); return (fhr, 0, 0) }
+    (fhr, decoder, frame)
 }

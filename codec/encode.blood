@@ -1,5 +1,30 @@
 namespace coverslip_codec
 
+/// Owns the encoded bytes behind a WebP handle obtained from `pic_webp_encode`.
+pub struct WebPImage {
+    id: u64 = 0u64
+}
+
+/// Wraps a handle as an owned WebP image; a zero handle stays invalid.
+pub fn WebPImage.from_handle(handle: u64) -> WebPImage {
+    WebPImage { id: handle }
+}
+
+/// Size in bytes of the WebP behind `image`, or 0 when the handle is invalid.
+pub fn WebPImage.size(image: WebPImage) -> u64 {
+    pic_webp_size(image.id)
+}
+
+/// Copies the encoded WebP into `out`, which must be exactly `image.size()` bytes.
+pub fn WebPImage.copy_into(image: WebPImage, mut out: [u8]) -> i32 {
+    pic_webp_copy(image.id, mut out)
+}
+
+/// Closes the WebP handle; the image must not be used again.
+pub fn WebPImage.release(move image: WebPImage) {
+    pic_webp_close(image.id)
+}
+
 /// Losslessly encodes `pixels` (straight RGBA, exactly w * h * 4 bytes) as WebP and returns an opaque handle
 /// to the encoded bytes, or 0 on failure.
 pub fn pic_webp_encode(w: u32, h: u32, pixels: [u8]) -> u64 {

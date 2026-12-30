@@ -45,10 +45,10 @@ priv fn label(id: u32) -> str {
 }
 
 priv fn checked(s: Viewer, id: u32) -> bool {
-    if id == FULL { return s.fullscreen }
-    if id == SLIDES { return s.slideshow }
-    if id == FIT { return s.v.width != 0 && s.v.fit }
-    if id == ACTUAL { return s.v.width != 0 && !s.v.fit && s.v.zoom == 1.0 }
+    if id == FULL { return s.mode is .Fullscreen(_) }
+    if id == SLIDES { return s.slides != .Off }
+    if id == FIT { return s.phase is .Ready && s.v.zoom is .Fit }
+    if id == ACTUAL { return s.phase is .Ready && s.v.zoom is .Actual }
     false
 }
 

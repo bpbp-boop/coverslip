@@ -47,3 +47,25 @@ test "trackpad fractions cancel or accumulate and large jumps clamp before narro
     scroll_sample(mut s, 0x80000000)
     assert s.scroll_y == 2147483147
 }
+
+test "duplicate-char echo suppression is one shot and time bounded" {
+    let ta = ThumbsTypeahead {}
+    thumbs_typeahead_arm_echo(mut ta, 97u16, 1000u64)
+    assert thumbs_typeahead_consume_echo(mut ta, 98u16, 1001u64) == false
+    assert thumbs_typeahead_consume_echo(mut ta, 97u16, 1002u64) == false
+    thumbs_typeahead_arm_echo(mut ta, 97u16, 1000u64)
+    assert thumbs_typeahead_consume_echo(mut ta, 65u16, 1299u64)
+    assert thumbs_typeahead_consume_echo(mut ta, 65u16, 1300u64) == false
+    thumbs_typeahead_arm_echo(mut ta, 97u16, 1000u64)
+    assert thumbs_typeahead_consume_echo(mut ta, 97u16, 1300u64) == false
+}
+
+test "result inbox posts only while idle and keeps queued results" {
+    let inbox = ThumbsInbox {}
+    let first = ThumbsResult {}
+    let second = ThumbsResult {}
+    assert thumbs_inbox_push(mut inbox, move first)
+    assert inbox.notify == ThumbsNotify.Posted
+    assert thumbs_inbox_push(mut inbox, move second) == false
+    assert inbox.results.len() == 2u64
+}
