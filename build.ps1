@@ -30,6 +30,9 @@ foreach ($member in 'shared', 'app', 'codec', 'photo', 'tools\bench', 'tools\com
 }
 Push-Location $src
 try {
+    # Frozen builds never populate Blood's package cache on a fresh checkout.
+    & $compiler pkg fetch
+    if ($LASTEXITCODE) { throw 'Fetching locked Blood dependencies failed.' }
     & $compiler build coverslip.main --release --frozen -o "$out\coverslip.exe"
     if ($LASTEXITCODE) { throw 'Building the viewer failed.' }
     & $compiler build coverslip_codec.main --release --frozen -o "$out\coverslip-decoder.exe"
