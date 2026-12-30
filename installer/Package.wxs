@@ -18,6 +18,10 @@
     </Property>
     <Launch Condition="Installed OR WINDOWSBUILD &gt;= 22000" Message="[ProductName] needs Windows 11." />
 
+    <!-- An upgrade asks an open viewer to close, and ends its decoder, which has no window to ask. Without this it would
+         do neither, and the old viewer would go on with the new decoder. -->
+    <Property Id="MSIRMSHUTDOWN" Value="1" />
+
     <Icon Id="Coverslip.ico" SourceFile="..\app\coverslip.ico" />
     <Property Id="ARPPRODUCTICON" Value="Coverslip.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/bpbp-boop/coverslip" />
