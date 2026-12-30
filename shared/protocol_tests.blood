@@ -1,0 +1,68 @@
+namespace wire
+
+// Independent pixel reference: first reflect, then apply 0..3 clockwise rotations.
+priv fn pixel(x: u32, y: u32, w: u32, h: u32, code: u32) -> Region {
+    let p = Region { x, y, w: 1, h: 1 }
+    if code == 2 || code == 4 || code == 5 || code == 7 { p.x = w - 1 - x }
+    let turns = [0u32, 0, 2, 2, 3, 1, 1, 3]
+    for i in 0..turns[code.to_u64() - 1] {
+        let height = if i % 2 == 0 { h } else { w }
+        p = Region { x: height - 1 - p.y, y: p.x, w: 1, h: 1 }
+    }
+    p
+}
+
+test "a turn after a crop keeps the same original pixels, for all EXIF orientations" {
+    for a in 1u32..=8u32 {
+        for b in 1u32..=8u32 {
+            let t = turned(unedited(7, 5), 7, 5, a)
+            let r = Region { x: 1, y: 2, w: t.width - 2, h: t.height - 2 }
+            let e = turned(cropped(t, r), 7, 5, b)
+            assert valid_edit(e, 7, 5)
+            for y in 0u32..5u32 {
+                for x in 0u32..7u32 {
+                    let p = pixel(x, y, 7, 5, a)
+                    let q = pixel(p.x, p.y, t.width, t.height, b)
+                    assert q == pixel(x, y, 7, 5, e.orientation)
+                    if p.x >= r.x && p.x < r.x + r.w && p.y >= r.y {
+                        let local = pixel(p.x - r.x, p.y - r.y, r.w, r.h, b)
+                        assert q.x == e.crop.x + local.x && q.y == e.crop.y + local.y
+                        assert local.x < e.width && local.y < e.height
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn draw(mut n: u32, limit: u32) -> u32 {
+    n = n * 1664525 + 1013904223
+    (n >> 8) % limit
+}
+
+test "a crop after repeated resizing never rounds to an empty or out-of-bounds region" {
+    let seed = 1u32
+    for _ in 0..200000 {
+        let w = 1u32 + draw(mut seed, 5000)
+        let h = 1u32 + draw(mut seed, 5000)
+        let e = unedited(w, h)
+        for _ in 0..6 {
+            match draw(mut seed, 3) {
+                0 => { e = turned(e, w, h, 1 + draw(mut seed, 8)) },
+                1 => {
+                    let rw = 1u32 + draw(mut seed, 9000)
+                    e = resized(e, rw, 1 + draw(mut seed, 9000))
+                },
+                _ => {
+                    let x = draw(mut seed, e.width)
+                    let y = draw(mut seed, e.height)
+                    let rw = 1u32 + draw(mut seed, e.width - x)
+                    let rh = 1u32 + draw(mut seed, e.height - y)
+                    e = cropped(e, Region { x, y, w: rw, h: rh })
+                },
+            }
+            assert valid_edit(e, w, h)
+        }
+    }
+}

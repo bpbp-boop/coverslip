@@ -1,5 +1,5 @@
-# Opens each file in build\coverslip.exe and reports time to painted image, memory and decoder sandbox state.
-param([string[]]$Files, [int]$Runs = 5, [string]$Shot)
+# Time to the image title (use tools/bench for visible pixels), private commit and working set.
+param([string[]]$Files, [int]$Runs = 5, [string]$Shot, [int]$SampleMs = 700)
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -31,9 +31,10 @@ foreach ($file in $Files) {
       $p.Refresh(); if ($p.MainWindowTitle.EndsWith('- Coverslip')) { break }; Start-Sleep -Milliseconds 1
     }
     $ms = $sw.Elapsed.TotalMilliseconds
-    Start-Sleep -Milliseconds 700
+    Start-Sleep -Milliseconds $SampleMs
     $p.Refresh()
-    $d = Get-Process coverslip-decoder -ErrorAction SilentlyContinue | Select-Object -First 1
+    $d = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='coverslip-decoder.exe'" |
+      ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } | Select-Object -First 1
     [pscustomobject]@{
       Ms = $ms; Title = $p.MainWindowTitle; App = $p.PrivateMemorySize64 / 1MB; AppWs = $p.WorkingSet64 / 1MB
       Dec = $d.PrivateMemorySize64 / 1MB; DecWs = $d.WorkingSet64 / 1MB; DecPeak = $d.PeakPagedMemorySize64 / 1MB
@@ -46,10 +47,13 @@ foreach ($file in $Files) {
       $bmp.Save((Join-Path $Shot "$name.png")); $g.Dispose(); $bmp.Dispose()
     }
     if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+    if ($d) {
+      if (-not $d.WaitForExit(2000)) { throw 'Decoder outlived the app' }
+      $d.Dispose()
+    }
+    $p.Dispose()
   }
   $m = ($rows | Sort-Object Ms)[[math]::Floor(@($rows).Count / 2)]
-  '{0,6:n0} ms | app {1,5:n1} MB private, {2,5:n1} WS | decoder {3,5:n1} private, {4,5:n1} WS, {5,6:n1} peak | {6} | {7}' -f `
+  '{0,6:n0} ms | app {1,5:n1} MiB private, {2,5:n1} WS | decoder {3,5:n1} private, {4,5:n1} WS, {5,6:n1} peak | {6} | {7}' -f `
     $m.Ms, $m.App, $m.AppWs, $m.Dec, $m.DecWs, $m.DecPeak, $m.Token, $m.Title
 }
-Start-Sleep -Milliseconds 500  # Windows ends the decoder's job just after the app
-if (Get-Process coverslip-decoder -ErrorAction SilentlyContinue) { 'LEAK: decoder outlived the app' }

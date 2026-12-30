@@ -1,0 +1,369 @@
+namespace bench
+
+// Time from starting a viewer until its picture is on screen, for comparing viewers fairly. A window title or an
+// empty window doesn't count: this records the window's own pixels until they settle, then finds when they first
+// looked like the final picture. A rough preview counts; a window still hidden by a cloak doesn't.
+// Usage: bench RUNS IMAGE VIEWER.EXE [VIEWER.EXE ...]      Runs are interleaved, and the first round is discarded.
+
+const GRID: i32 = 24i32                      // samples a grid across the middle half of the window
+const SAMPLE_BYTES: u64 = 2304u64
+const SETTLE_MS: f64 = 2500.0
+const SIMILAR: f64 = 24.0                    // mean difference per channel, of 255
+const MIN_WINDOW: i32 = 200i32
+
+@repr(C) @derive(Copy)
+struct BenchRect {
+    left: i32 = 0i32
+    top: i32 = 0i32
+    right: i32 = 0i32
+    bottom: i32 = 0i32
+}
+
+// STARTUPINFOW, 104 bytes on x64 with its natural padding.
+@repr(C) @derive(Copy)
+struct BenchStartupInfoW {
+    cb: u32 = 0u32
+    pad0: u32 = 0u32
+    reserved: u64 = 0u64
+    desktop: u64 = 0u64
+    title: u64 = 0u64
+    x: u32 = 0u32
+    y: u32 = 0u32
+    x_size: u32 = 0u32
+    y_size: u32 = 0u32
+    x_count_chars: u32 = 0u32
+    y_count_chars: u32 = 0u32
+    fill_attribute: u32 = 0u32
+    flags: u32 = 0u32
+    show_window: u16 = 0u16
+    reserved2: u16 = 0u16
+    pad1: u32 = 0u32
+    reserved2_ptr: u64 = 0u64
+    std_input: u64 = 0u64
+    std_output: u64 = 0u64
+    std_error: u64 = 0u64
+}
+
+@repr(C) @derive(Copy)
+struct BenchProcessInformation {
+    process: u64 = 0u64
+    thread: u64 = 0u64
+    process_id: u32 = 0u32
+    thread_id: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+struct BenchSearch {
+    process: u32 = 0u32
+    pad: u32 = 0u32
+    window: u64 = 0u64
+}
+
+@repr(C) @derive(Copy)
+struct BenchBitmapInfoHeader {
+    size: u32 = 40u32
+    width: i32 = 0i32
+    height: i32 = 0i32
+    planes: u16 = 0u16
+    bit_count: u16 = 0u16
+    compression: u32 = 0u32
+    size_image: u32 = 0u32
+    x_pels: i32 = 0i32
+    y_pels: i32 = 0i32
+    clr_used: u32 = 0u32
+    clr_important: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+struct BenchBitmapInfo {
+    header: BenchBitmapInfoHeader = BenchBitmapInfoHeader {}
+    colors: [u32; 1] = [0u32; 1]
+}
+
+extern service BenchApi {
+    // kernel32
+    fn query_performance_frequency(mut frequency: i64) -> i32 = "QueryPerformanceFrequency"
+    fn query_performance_counter(mut counter: i64) -> i32 = "QueryPerformanceCounter"
+    fn create_process_w(@ptr application: [u16], @ptr mut command: [u16], process_attrs: u64,
+                        thread_attrs: u64, inherit: i32, flags: u32, env: u64, cwd: u64,
+                        startup: BenchStartupInfoW, mut info: BenchProcessInformation) -> i32 = "CreateProcessW"
+    fn terminate_process(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn wait_for_single_object(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn sleep(milliseconds: u32) = "Sleep"
+    fn rtl_move_memory(@ptr mut dst: [u8], src: u64, count: u64) = "RtlMoveMemory"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, memory: u64) -> i32 = "HeapFree"
+    // user32
+    fn enum_windows(callback: u64, lparam: i64) -> i32 = "EnumWindows"
+    @c_symbol("bench_enum_window")
+    fn enum_window_sym() -> std.ffi.CFn<fn(u64, i64) -> i32>
+    fn get_window_thread_process_id(hwnd: u64, mut process_id: u32) -> u32 = "GetWindowThreadProcessId"
+    fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn get_client_rect(hwnd: u64, mut rect: BenchRect) -> i32 = "GetClientRect"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    // gdi32
+    fn create_compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn create_dib_section(dc: u64, info: BenchBitmapInfo, usage: u32, mut bits: u64,
+                          section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn select_object(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn set_stretch_blt_mode(dc: u64, mode: i32) -> i32 = "SetStretchBltMode"
+    fn stretch_blt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32,
+                   sw: i32, sh: i32, rop: u32) -> i32 = "StretchBlt"
+    fn gdi_flush() -> i32 = "GdiFlush"
+    // dwmapi
+    fn dwm_get_window_attribute(hwnd: u64, attribute: u32, mut value: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
+}
+
+priv fn emit(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+priv fn shown_window(process: u32) -> u64 needs { BenchApi, std.Unsafe } {
+    let heap = BenchApi.get_process_heap()
+    let ptr = BenchApi.heap_alloc(heap, 0u32, 16u64)
+    if ptr == 0u64 { return 0u64 }
+    let _ = std.ffi.MutPtr<BenchSearch>.from_raw(ptr).write(BenchSearch { process: process, window: 0u64 })
+    let callback = std.ffi.CFn.raw(BenchApi.enum_window_sym())
+    let _ = BenchApi.enum_windows(callback, ptr.to_i64())
+    let found = std.ffi.MutPtr<BenchSearch>.from_raw(ptr).read()
+    let _ = BenchApi.heap_free(heap, 0u32, ptr)
+    found.window
+}
+
+@c_fn("bench_enum_window")
+fn bench_enum_window(hwnd: u64, lparam: i64) -> i32 {
+    provide { std.Unsafe } {
+        provide { BenchApi } {
+            bench_search_window(hwnd, lparam)
+        }
+    }
+}
+
+priv fn bench_search_window(hwnd: u64, lparam: i64) -> i32 needs { BenchApi, std.Unsafe } {
+    let search_ptr = std.ffi.MutPtr<BenchSearch>.from_raw(lparam.to_u64())
+    let search = search_ptr.read()
+    let owner: u32 = 0u32
+    let _ = BenchApi.get_window_thread_process_id(hwnd, mut owner)
+    if owner != search.process || BenchApi.is_window_visible(hwnd) == 0i32 { return 1i32 }
+    let r = BenchRect {}
+    if BenchApi.get_client_rect(hwnd, mut r) == 0i32 || r.right < MIN_WINDOW || r.bottom < MIN_WINDOW {
+        return 1i32
+    }
+    let cloaked: u32 = 0u32
+    let _ = BenchApi.dwm_get_window_attribute(hwnd, 14u32, mut cloaked, 4u32)
+    if cloaked != 0u32 { return 1i32 }
+    search_ptr.write(BenchSearch { process: search.process, window: hwnd })
+    0i32
+}
+
+priv fn sample(window: u64) -> Vec<u8> needs { BenchApi } {
+    let r = BenchRect {}
+    let _ = BenchApi.get_client_rect(window, mut r)
+    let from = BenchApi.get_dc(window)
+    let to = BenchApi.create_compatible_dc(from)
+    let info = BenchBitmapInfo {
+        header: BenchBitmapInfoHeader { size: 40u32, width: GRID, height: -GRID, planes: 1u16, bit_count: 32u16 },
+    }
+    let bits = 0u64
+    let bitmap = BenchApi.create_dib_section(from, info, 0u32, mut bits, 0u64, 0u32)
+    let old = BenchApi.select_object(to, bitmap)
+    let _ = BenchApi.set_stretch_blt_mode(to, 3i32)
+    let _ = BenchApi.stretch_blt(to, 0i32, 0i32, GRID, GRID, from,
+                                 r.right / 4i32, r.bottom / 4i32, r.right / 2i32, r.bottom / 2i32, 0x00CC0020u32)
+    let _ = BenchApi.gdi_flush()
+    let result = Vec.zeroed_u8(SAMPLE_BYTES)
+    BenchApi.rtl_move_memory(mut result.slice_mut(0u64, SAMPLE_BYTES), bits, SAMPLE_BYTES)
+    let _ = BenchApi.select_object(to, old)
+    let _ = BenchApi.delete_object(bitmap)
+    let _ = BenchApi.delete_dc(to)
+    let _ = BenchApi.release_dc(window, from)
+    result
+}
+
+priv fn differs(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return true }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn similar(a: [u8], b: [u8]) -> bool {
+    let total = 0.0
+    let i = 0u64
+    while i < a.len() {
+        if i % 4u64 != 3u64 {
+            let diff = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+            total += diff.to_f64()
+        }
+        i += 1u64
+    }
+    total / (24.0 * 24.0 * 3.0) < SIMILAR
+}
+
+priv fn one_decimal(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 1u64)
+}
+
+priv fn pad7(x: f64) -> str {
+    let value = one_decimal(x)
+    let out = ""
+    let i = value.len()
+    while i < 7u64 {
+        out.push(" ")
+        i += 1u64
+    }
+    out.push(value)
+    out
+}
+
+priv fn format_result(median: f64, low: f64, high: f64, count: u64,
+                      width: i32, height: i32, viewer: str) -> str {
+    let out = ""
+    out.push(pad7(median))
+    out.push(" ms median  (")
+    out.push(one_decimal(low))
+    out.push(" to ")
+    out.push(one_decimal(high))
+    out.push(", ")
+    std.text.push_u64(mut out, count)
+    out.push(" runs)  ")
+    std.text.push_i64(mut out, width.to_i64())
+    out.push("x")
+    std.text.push_i64(mut out, height.to_i64())
+    out.push(" window  ")
+    out.push(viewer)
+    out.push("\n")
+    out
+}
+
+priv fn run() -> u8 needs { BenchApi, std.Unsafe, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 3u64 {
+        emit("usage: bench RUNS IMAGE VIEWER.EXE [VIEWER.EXE ...]\n")?
+        return 2u8
+    }
+    let runs = std.num.parse_i32(args[0]) ?? 0i32
+    if runs < 1 { emit("RUNS must be a positive integer\n")?; return 2u8 }
+    let image = args[1]
+    let viewers = args.len() - 2u64
+    let times = Vec.new<Vec<f64>>()
+    let sizes = Vec.new<BenchRect>()
+    let v = 0u64
+    while v < viewers {
+        times.push(Vec.new<f64>())
+        sizes.push(BenchRect {})
+        v += 1u64
+    }
+    let frequency = 0i64
+    let _ = BenchApi.query_performance_frequency(mut frequency)
+
+    for run in 0..=runs {
+        for vi in 0..viewers {
+            let viewer = args[vi + 2u64]
+            let command = ""
+            command.push("\"")
+            command.push(viewer)
+            command.push("\" \"")
+            command.push(image)
+            command.push("\"")
+            let viewer_wide = std.sys.utf8_to_utf16_nul(viewer)
+            let command_wide = std.sys.utf8_to_utf16_nul(command)
+            let cmd_len = command_wide.len()
+            let startup = BenchStartupInfoW { cb: 104u32 }
+            let info = BenchProcessInformation {}
+            let start = 0i64
+            let _ = BenchApi.query_performance_counter(mut start)
+            let started = BenchApi.create_process_w(viewer_wide.view_of(),
+                                                    mut command_wide.slice_mut(0u64, cmd_len),
+                                                    0u64, 0u64, 0i32, 0u32, 0u64, 0u64, startup, mut info)
+            if started == 0i32 {
+                let msg = ""
+                msg.push("can't start ")
+                msg.push(viewer)
+                msg.push("\n")
+                emit(msg)?
+                return 1u8
+            }
+            let history = Vec.new<(f64, Vec<u8>)>()
+            let last_seen = Vec.new<u8>()
+            let window = 0u64
+            let ms = 0.0
+            while ms < SETTLE_MS {
+                if window == 0u64 { window = shown_window(info.process_id) }
+                let seen = if window != 0u64 { sample(window) } else { Vec.new<u8>() }
+                let now = 0i64
+                let _ = BenchApi.query_performance_counter(mut now)
+                ms = (now - start).to_f64() * 1000.0 / frequency.to_f64()
+                if window != 0u64 {
+                    let changed = history.is_empty() || differs(last_seen.view_of(), seen.view_of())
+                    if changed {
+                        last_seen.clear()
+                        last_seen.push_bytes(seen.view_of())
+                        history.push((ms, move seen))
+                    }
+                }
+                let _ = BenchApi.sleep(0u32)
+            }
+            if history.is_empty() {
+                let _ = BenchApi.terminate_process(info.process, 0u32)
+                let _ = BenchApi.wait_for_single_object(info.process, 3000u32)
+                let _ = BenchApi.close_handle(info.process)
+                let _ = BenchApi.close_handle(info.thread)
+                let msg = ""
+                msg.push(viewer)
+                msg.push(" showed no window\n")
+                emit(msg)?
+                return 1u8
+            }
+            // The start of the last unbroken stretch that looks like the end result.
+            let first = history.len() - 1u64
+            while first > 0u64 {
+                let previous = history[first - 1u64].1
+                if !similar(previous.view_of(), last_seen.view_of()) { break }
+                first -= 1u64
+            }
+            let size = BenchRect {}
+            let _ = BenchApi.get_client_rect(window, mut size)
+            sizes[vi] = size
+            if run != 0i32 {
+                let elapsed = history[first].0
+                times[vi].push(elapsed)
+            }
+            let _ = BenchApi.terminate_process(info.process, 0u32)
+            let _ = BenchApi.wait_for_single_object(info.process, 3000u32)
+            let _ = BenchApi.close_handle(info.process)
+            let _ = BenchApi.close_handle(info.thread)
+            let _ = BenchApi.sleep(200u32)
+        }
+    }
+
+    for vi in 0..viewers {
+        let sorted = times.get(vi) ?? Vec.new<f64>()
+        std.perf.stats.sort_f64(mut sorted)
+        let count = sorted.len()
+        let median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2.0
+        let low = sorted[0]
+        let high = sorted[count - 1]
+        let size = sizes.get(vi) ?? BenchRect {}
+        let viewer = args[vi + 2u64]
+        emit(format_result(median, low, high, count, size.right, size.bottom, viewer))?
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.Unsafe } {
+        provide { BenchApi } {
+            run()?
+        }
+    }
+}

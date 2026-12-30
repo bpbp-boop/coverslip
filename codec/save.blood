@@ -1,0 +1,1315 @@
+namespace coverslip_codec
+
+// Saves the upright PBGRA image as JPEG, PNG, WebP, TIFF or BMP, keeping
+// EXIF/XMP/IPTC metadata where the format allows. WIC is used for everything but WebP, which uses the
+// codec's own encoder in encode.blood. WIC objects are raw COM interface pointers passed as u64.
+
+priv const ENC_MAX_WEBP_SIDE: u32 = 16384u32
+priv const ENC_MAX_WEBP_PIXELS: u64 = 67_108_864u64
+priv const ENC_MAX_METADATA_BYTES: u64 = 67_108_864u64
+priv const ENC_MAX_DWORD: u64 = 0xffffffffu64
+priv const ENC_MAX_PIXELS: u64 = 1_073_741_823u64  // keeps 4 * pixels within a UINT buffer size
+priv const ENC_MAX_PROFILE_BYTES: u32 = 67_108_864u32
+
+priv const ENC_S_OK: i32 = 0i32
+priv const ENC_S_FALSE: i32 = 1i32
+priv const ENC_E_FAIL: i32 = -2147467259i32  // 0x80004005
+priv const ENC_E_POINTER: i32 = -2147467261i32  // 0x80004003
+priv const ENC_E_INVALIDARG: i32 = -2147024809i32  // 0x80070057
+priv const ENC_E_NOINTERFACE: i32 = -2147467262i32  // 0x80004002
+priv const ENC_E_NOTIMPL: i32 = -2147467263i32  // 0x80004001
+priv const ENC_E_OUTOFMEMORY: i32 = -2147024882i32  // 0x8007000E
+priv const ENC_ERR_IMAGESIZEOUTOFRANGE: i32 = -2003292335i32  // 0x88982F51
+priv const ENC_ERR_UNSUPPORTEDPIXELFORMAT: i32 = -2003292288i32  // 0x88982F80
+
+priv const ENC_VT_EMPTY: u16 = 0u16
+priv const ENC_VT_R4: u16 = 4u16
+priv const ENC_VT_UNKNOWN: u16 = 13u16
+priv const ENC_VT_UI1: u16 = 17u16
+priv const ENC_VT_UI2: u16 = 18u16
+priv const ENC_VT_UI4: u16 = 19u16
+priv const ENC_VT_BLOB: u16 = 65u16
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct EncGuid {
+    pub a: u32 = 0u32
+    pub b: u16 = 0u16
+    pub c: u16 = 0u16
+    pub d0: u32 = 0u32
+    pub d1: u32 = 0u32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct EncRect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: i32 = 0i32
+    pub h: i32 = 0i32
+}
+
+// x64 PROPVARIANT / VARIANT (24 bytes): vt/reserved at offset 0, 16-byte union at offset 8.
+@repr(C)
+@derive(Copy)
+priv struct EncVariant {
+    pub vt: u16 = 0u16
+    pub r1: u16 = 0u16
+    pub r2: u16 = 0u16
+    pub r3: u16 = 0u16
+    pub d0: u64 = 0u64
+    pub d1: u64 = 0u64
+}
+
+// PROPBAG2 (40 bytes on x64).
+@repr(C)
+@derive(Copy)
+priv struct EncPropBag2 {
+    pub kind: u32 = 0u32
+    pub vt: u16 = 0u16
+    pub cf_type: u16 = 0u16
+    pub hint: u32 = 0u32
+    pub pad: u32 = 0u32
+    pub name: u64 = 0u64
+    pub clsid0: u64 = 0u64
+    pub clsid1: u64 = 0u64
+}
+
+// STATSTG (80 bytes on x64).
+@repr(C)
+@derive(Copy)
+priv struct EncStatStg {
+    pub name: u64 = 0u64
+    pub kind: u32 = 0u32
+    pub pad: u32 = 0u32
+    pub size: u64 = 0u64
+    pub mtime: u64 = 0u64
+    pub ctime: u64 = 0u64
+    pub atime: u64 = 0u64
+    pub mode: u32 = 0u32
+    pub locks: u32 = 0u32
+    pub clsid0: u64 = 0u64
+    pub clsid1: u64 = 0u64
+    pub state: u32 = 0u32
+    pub reserved: u32 = 0u32
+}
+
+// ---- GUIDs ----
+
+priv const ENC_IID_UNKNOWN: EncGuid = EncGuid {
+    a: 0u32, b: 0u16, c: 0u16, d0: 0x000000c0u32, d1: 0x46000000u32,
+}
+priv const ENC_IID_METADATA_BLOCK_READER: EncGuid = EncGuid {
+    a: 0xfeaa2a8du32, b: 0xb3f3u16, c: 0x43e4u16, d0: 0xded15cb2u32, d1: 0xe11a0a99u32,
+}
+priv const ENC_IID_METADATA_BLOCK_WRITER: EncGuid = EncGuid {
+    a: 0x08fb9676u32, b: 0xb444u16, c: 0x41e8u16, d0: 0x536abe8du32, d1: 0xf1bf42a5u32,
+}
+priv const ENC_IID_METADATA_READER: EncGuid = EncGuid {
+    a: 0x9204fe99u32, b: 0xd8fcu16, c: 0x4fd5u16, d0: 0x369501a0u32, d1: 0x99a867b0u32,
+}
+priv const ENC_IID_METADATA_QUERY_READER: EncGuid = EncGuid {
+    a: 0x30989668u32, b: 0xe1c9u16, c: 0x4597u16, d0: 0x8e4595b3u32, d1: 0xdf08b8edu32,
+}
+priv const ENC_IID_PERSIST_STREAM: EncGuid = EncGuid {
+    a: 0x00675040u32, b: 0x6908u16, c: 0x45f8u16, d0: 0xc749a386u32, d1: 0xadd9d6dfu32,
+}
+priv const ENC_IID_COMPONENT_FACTORY: EncGuid = EncGuid {
+    a: 0x412d0c3au32, b: 0x9650u16, c: 0x44fau16, d0: 0x2add5bafu32, d1: 0xfbe8c806u32,
+}
+
+priv const ENC_CONTAINER_BMP: EncGuid = EncGuid {
+    a: 0x0af1d87eu32, b: 0xfcfeu16, c: 0x4188u16, d0: 0x90a7ebbdu32, d1: 0xe3cb7164u32,
+}
+priv const ENC_CONTAINER_PNG: EncGuid = EncGuid {
+    a: 0x1b7cfaf4u32, b: 0x713fu16, c: 0x473cu16, d0: 0x3761cdbbu32, d1: 0xafae5f42u32,
+}
+priv const ENC_CONTAINER_JPEG: EncGuid = EncGuid {
+    a: 0x19e4a5aau32, b: 0x5662u16, c: 0x4fc5u16, d0: 0x5817c0a0u32, d1: 0x57108e02u32,
+}
+priv const ENC_CONTAINER_TIFF: EncGuid = EncGuid {
+    a: 0x163bcc30u32, b: 0xe2e9u16, c: 0x4f0bu16, d0: 0xe9a31d96u32, d1: 0xa388b7fdu32,
+}
+
+priv const ENC_PIXEL_32BGRA: EncGuid = EncGuid {
+    a: 0x6fddc324u32, b: 0x4e03u16, c: 0x4bfeu16, d0: 0x773d85b1u32, d1: 0x0fc98d76u32,
+}
+priv const ENC_PIXEL_24BGR: EncGuid = EncGuid {
+    a: 0x6fddc324u32, b: 0x4e03u16, c: 0x4bfeu16, d0: 0x773d85b1u32, d1: 0x0cc98d76u32,
+}
+
+priv const ENC_META_XMP: EncGuid = EncGuid {
+    a: 0xbb5acc38u32, b: 0xf216u16, c: 0x4cecu16, d0: 0x6e5fc5a6u32, d1: 0xa9639773u32,
+}
+priv const ENC_META_IPTC: EncGuid = EncGuid {
+    a: 0x4fab0914u32, b: 0xe129u16, c: 0x4087u16, d0: 0x81bcd1a1u32, d1: 0xb5a7452du32,
+}
+priv const ENC_META_APP13: EncGuid = EncGuid {
+    a: 0x326556a2u32, b: 0xf502u16, c: 0x4354u16, d0: 0x3f8ec09cu32, d1: 0xb5f6ea48u32,
+}
+
+priv const ENC_GUID_NULL: EncGuid = EncGuid {}
+
+// ---- FFI service ----
+
+extern service EncodeApi {
+    // COM vtable calls (first argument is the function pointer, the rest cross in COM order).
+    @indirect fn v_qi(fp: u64, obj: u64, riid: EncGuid, mut out: u64) -> i32
+    @indirect fn v_add_ref(fp: u64, obj: u64) -> u32
+    @indirect fn v_release(fp: u64, obj: u64) -> u32
+    @indirect fn v_create_encoder(fp: u64, obj: u64, container: EncGuid, vendor: u64, mut out: u64) -> i32
+    @indirect fn v_encoder_initialize(fp: u64, obj: u64, stream: u64, option: u32) -> i32
+    @indirect fn v_encoder_create_frame(fp: u64, obj: u64, mut frame: u64, mut props: u64) -> i32
+    @indirect fn v_encoder_commit(fp: u64, obj: u64) -> i32
+    @indirect fn v_frame_initialize(fp: u64, obj: u64, props: u64) -> i32
+    @indirect fn v_frame_set_size(fp: u64, obj: u64, w: u32, h: u32) -> i32
+    @indirect fn v_frame_set_resolution(fp: u64, obj: u64, x: f64, y: f64) -> i32
+    @indirect fn v_frame_set_pixel_format(fp: u64, obj: u64, mut format: EncGuid) -> i32
+    @indirect fn v_frame_set_color_contexts(fp: u64, obj: u64, count: u32, @ptr contexts: [u64]) -> i32
+    @indirect fn v_frame_write_source(fp: u64, obj: u64, source: u64, rect: u64) -> i32
+    @indirect fn v_frame_commit(fp: u64, obj: u64) -> i32
+    @indirect fn v_frame_get_metadata_writer(fp: u64, obj: u64, mut out: u64) -> i32
+    @indirect fn v_frame_decode_get_metadata_reader(fp: u64, obj: u64, mut out: u64) -> i32
+    @indirect fn v_source_get_size(fp: u64, obj: u64, mut w: u32, mut h: u32) -> i32
+    @indirect fn v_source_get_resolution(fp: u64, obj: u64, mut x: f64, mut y: f64) -> i32
+    @indirect fn v_copy_pixels_all(fp: u64, obj: u64, rect: u64, stride: u32, bytes: u32,
+                                  @ptr mut buf: [u8]) -> i32
+    @indirect fn v_copy_pixels_rect(fp: u64, obj: u64, rect: EncRect, stride: u32, bytes: u32,
+                                   @ptr mut buf: [u8]) -> i32
+    @indirect fn v_factory_create_bitmap(fp: u64, obj: u64, w: u32, h: u32, format: EncGuid, cache: u32,
+                                         mut out: u64) -> i32
+    @indirect fn v_bitmap_lock(fp: u64, obj: u64, rect: EncRect, flags: u32, mut out: u64) -> i32
+    @indirect fn v_lock_get_stride(fp: u64, obj: u64, mut stride: u32) -> i32
+    @indirect fn v_lock_get_data(fp: u64, obj: u64, mut size: u32, mut data: u64) -> i32
+    @indirect fn v_stream_read(fp: u64, obj: u64, @ptr mut buf: [u8], n: u32, mut got: u32) -> i32
+    @indirect fn v_stream_seek(fp: u64, obj: u64, distance: i64, origin: u32, mut newpos: i64) -> i32
+    @indirect fn v_stream_stat(fp: u64, obj: u64, mut stat: EncStatStg, flags: u32) -> i32
+    @indirect fn v_persist_save_ex(fp: u64, obj: u64, stream: u64, options: u32, reserved: u32) -> i32
+    @indirect fn v_propbag_write(fp: u64, obj: u64, count: u32, option: EncPropBag2, value: EncVariant) -> i32
+    @indirect fn v_blocks_get_container(fp: u64, obj: u64, mut g: EncGuid) -> i32
+    @indirect fn v_blocks_get_count(fp: u64, obj: u64, mut count: u32) -> i32
+    @indirect fn v_blocks_get_reader(fp: u64, obj: u64, index: u32, mut out: u64) -> i32
+    @indirect fn v_block_writer_init(fp: u64, obj: u64, reader: u64) -> i32
+    @indirect fn v_block_writer_add(fp: u64, obj: u64, writer: u64) -> i32
+    @indirect fn v_meta_reader_format(fp: u64, obj: u64, mut g: EncGuid) -> i32
+    @indirect fn v_meta_reader_count(fp: u64, obj: u64, mut count: u32) -> i32
+    @indirect fn v_meta_reader_get_index(fp: u64, obj: u64, index: u32, schema: u64,
+                                         @ptr mut id: [EncVariant], @ptr mut value: [EncVariant]) -> i32
+    @indirect fn v_component_create_reader(fp: u64, obj: u64, format: EncGuid, vendor: u64, options: u32,
+                                           stream: u64, mut out: u64) -> i32
+    @indirect fn v_component_create_writer(fp: u64, obj: u64, reader: u64, vendor: u64, mut out: u64) -> i32
+    @indirect fn v_query_get(fp: u64, obj: u64, @ptr path: [u16], @ptr mut value: [EncVariant]) -> i32
+    @indirect fn v_query_get_enumerator(fp: u64, obj: u64, mut out: u64) -> i32
+    @indirect fn v_query_set(fp: u64, obj: u64, @ptr path: [u16], value: EncVariant) -> i32
+    @indirect fn v_query_remove(fp: u64, obj: u64, @ptr path: [u16]) -> i32
+    @indirect fn v_enum_next(fp: u64, obj: u64, count: u32, mut out: u64, fetched: u64) -> i32
+
+    // OLE / Win32.
+    fn create_stream_on_hglobal(mem: u64, delete_on_release: i32, mut out: u64) -> i32 = "CreateStreamOnHGlobal"
+    fn co_task_mem_alloc(n: u64) -> u64 = "CoTaskMemAlloc"
+    fn co_task_mem_free(p: u64) = "CoTaskMemFree"
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(mem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(mem: u64) -> i32 = "GlobalUnlock"
+    fn global_free(mem: u64) -> u64 = "GlobalFree"
+    fn prop_variant_clear(mut v: EncVariant) -> i32 = "PropVariantClear"
+    fn rtl_copy_to_raw(dst: u64, @ptr src: [u8], n: u64) = "RtlMoveMemory"
+    fn rtl_copy_wide_to_raw(dst: u64, @ptr src: [u16], n: u64) = "RtlMoveMemory"
+    fn write_file(h: u64, @ptr buf: [u8], n: u32, mut put: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn set_file_pointer_ex(h: u64, dist: i64, newpos: u64, method: u32) -> i32 = "SetFilePointerEx"
+    fn set_end_of_file(h: u64) -> i32 = "SetEndOfFile"
+    fn get_last_error() -> u32 = "GetLastError"
+}
+
+// ---- GUID / COM helpers ----
+
+priv fn enc_guid_eq(a: EncGuid, b: EncGuid) -> bool {
+    a.a == b.a && a.b == b.b && a.c == b.c && a.d0 == b.d0 && a.d1 == b.d1
+}
+
+priv fn enc_slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let vtable = std.ffi.Ptr<u64>.from_raw(obj).read()
+    std.ffi.Ptr<u64>.from_raw(vtable).read_at(index)
+}
+
+priv fn enc_addref(obj: u64) needs { EncodeApi, std.Unsafe } {
+    if obj != 0u64 { let _ = EncodeApi.v_add_ref(enc_slot(obj, 1u64), obj) }
+}
+
+priv fn enc_release(obj: u64) needs { EncodeApi, std.Unsafe } {
+    if obj != 0u64 { let _ = EncodeApi.v_release(enc_slot(obj, 2u64), obj) }
+}
+
+priv fn enc_qi(obj: u64, iid: EncGuid, mut out: u64) -> i32 needs { EncodeApi, std.Unsafe } {
+    out = 0u64
+    if obj == 0u64 { return ENC_E_INVALIDARG }
+    EncodeApi.v_qi(enc_slot(obj, 0u64), obj, iid, mut out)
+}
+
+priv fn enc_qi_ptr(obj: u64, iid: EncGuid) -> u64 needs { EncodeApi, std.Unsafe } {
+    let out = 0u64
+    let hr = enc_qi(obj, iid, mut out)
+    if hr >= 0i32 { out } else { 0u64 }
+}
+
+priv fn enc_win32_hresult(err: u32) -> i32 {
+    if err == 0u32 { ENC_E_FAIL } else { (0x80070000u32 | (err & 0xffffu32)).to_i32() }
+}
+
+// ---- wide strings ----
+
+priv fn enc_w_ascii(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..text.len() { out.push(text.byte(i).to_u16()) }
+    out.push(0u16)
+    out
+}
+
+priv fn enc_w_len(v: [u16]) -> u64 {
+    if v.len() > 0u64 && v[v.len() - 1u64] == 0u16 { v.len() - 1u64 } else { v.len() }
+}
+
+priv fn enc_w_concat(a: [u16], b: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let al = enc_w_len(a)
+    let bl = enc_w_len(b)
+    let i = 0u64
+    while i < al {
+        out.push(a[i])
+        i += 1u64
+    }
+    let j = 0u64
+    while j < bl {
+        out.push(b[j])
+        j += 1u64
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn enc_w_from_ptr(ptr: u64) -> Vec<u16> needs { std.Unsafe } {
+    let out: Vec<u16> = []
+    if ptr != 0u64 {
+        let base = std.ffi.Ptr<u16>.from_raw(ptr)
+        let i = 0u64
+        let running = true
+        while running {
+            let ch = base.read_at(i)
+            if ch == 0u16 {
+                running = false
+            } else {
+                out.push(ch)
+                i += 1u64
+            }
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+// ---- colour conversion ----
+
+@inline
+priv fn enc_unpremultiply(value: u8, alpha: u8) -> u8 {
+    if alpha == 0u8 { return 0u8 }
+    if alpha == 255u8 { return value }
+    let result = (value.to_u32() * 255u32 + alpha.to_u32() / 2u32) / alpha.to_u32()
+    if result > 255u32 { 255u8 } else { result.to_u8() }
+}
+
+@inline
+priv fn enc_add_white(value: u8, white: u8) -> u8 {
+    let result = value.to_u32() + white.to_u32()
+    if result > 255u32 { 255u8 } else { result.to_u8() }
+}
+
+priv fn enc_premultiplied_bgra_to_straight_rgba(mut pixels: [u8]) {
+    let n = pixels.len() / 4u64
+    let i = 0u64
+    while i < n {
+        let at = i * 4u64
+        let b = pixels[at]
+        let g = pixels[at + 1u64]
+        let r = pixels[at + 2u64]
+        let a = pixels[at + 3u64]
+        pixels[at] = enc_unpremultiply(r, a)
+        pixels[at + 1u64] = enc_unpremultiply(g, a)
+        pixels[at + 2u64] = enc_unpremultiply(b, a)
+        pixels[at + 3u64] = a
+        i += 1u64
+    }
+}
+
+priv fn enc_write_straight_row(src: [u8], dst: u64, count: u32) needs { std.Unsafe } {
+    let out = std.ffi.MutPtr<u8>.from_raw(dst)
+    let n = count.to_u64()
+    let i = 0u64
+    while i < n {
+        let at = i * 4u64
+        let b = src[at]
+        let g = src[at + 1u64]
+        let r = src[at + 2u64]
+        let a = src[at + 3u64]
+        out.write_at(at, enc_unpremultiply(b, a))
+        out.write_at(at + 1u64, enc_unpremultiply(g, a))
+        out.write_at(at + 2u64, enc_unpremultiply(r, a))
+        out.write_at(at + 3u64, a)
+        i += 1u64
+    }
+}
+
+priv fn enc_write_flatten_row(src: [u8], dst: u64, count: u32) needs { std.Unsafe } {
+    let out = std.ffi.MutPtr<u8>.from_raw(dst)
+    let n = count.to_u64()
+    let i = 0u64
+    while i < n {
+        let at = i * 4u64
+        let to = i * 3u64
+        let white = (255u32 - src[at + 3u64].to_u32()).to_u8()
+        out.write_at(to, enc_add_white(src[at], white))
+        out.write_at(to + 1u64, enc_add_white(src[at + 1u64], white))
+        out.write_at(to + 2u64, enc_add_white(src[at + 2u64], white))
+        i += 1u64
+    }
+}
+
+// ---- file writing ----
+
+priv fn enc_write_fragment(file: u64, bytes: [u8]) -> i32 needs { EncodeApi } {
+    let total = 0u64
+    while total < bytes.len() {
+        let left = bytes.len() - total
+        let chunk = if left > 1073741824u64 { 1073741824u64 } else { left }
+        let put = 0u32
+        if EncodeApi.write_file(file, bytes[total..total + chunk], chunk.to_u32(), mut put, 0u64) == 0i32 {
+            return enc_win32_hresult(EncodeApi.get_last_error())
+        }
+        if put == 0u32 { return ENC_E_FAIL }
+        total += put.to_u64()
+    }
+    ENC_S_OK
+}
+
+// Writes from the start of `file`. `file` is owned by the caller and never closed here.
+priv fn enc_write_all(file: u64, bytes: [u8]) -> i32 needs { EncodeApi } {
+    if EncodeApi.set_file_pointer_ex(file, 0i64, 0u64, 0u32) == 0i32 {
+        return enc_win32_hresult(EncodeApi.get_last_error())
+    }
+    enc_write_fragment(file, bytes)
+}
+
+// ---- WebP ----
+
+priv fn enc_encode_webp(wic: u64, pixels: u64, profile: u64, file: u64) -> i32
+        needs { EncodeApi, TransformApi, std.Unsafe } {
+    let converted = 0u64
+    let hr_disp = to_display(wic, pixels, 1u32, profile, mut converted)
+    if hr_disp < 0i32 {
+        enc_release(converted)
+        return hr_disp
+    }
+    let width = 0u32
+    let height = 0u32
+    let hr_size = EncodeApi.v_source_get_size(enc_slot(converted, 3u64), converted, mut width, mut height)
+    if hr_size < 0i32 {
+        enc_release(converted)
+        return hr_size
+    }
+    if width == 0u32 || height == 0u32 || width > ENC_MAX_WEBP_SIDE || height > ENC_MAX_WEBP_SIDE {
+        enc_release(converted)
+        return ENC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let count = width.to_u64() * height.to_u64()
+    if count > ENC_MAX_WEBP_PIXELS || count * 4u64 > ENC_MAX_DWORD {
+        enc_release(converted)
+        return ENC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let stride = width * 4u32
+    let rgba: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    let hr_copy = EncodeApi.v_copy_pixels_all(enc_slot(converted, 7u64), converted, 0u64, stride,
+                                              (count * 4u64).to_u32(), mut rgba.view_of_mut())
+    enc_release(converted)
+    if hr_copy < 0i32 { return hr_copy }
+    enc_premultiplied_bgra_to_straight_rgba(mut rgba.view_of_mut())
+
+    let handle = pic_webp_encode(width, height, rgba)
+    if handle == 0u64 { return ENC_E_FAIL }
+    let size = pic_webp_size(handle)
+    if size == 0u64 {
+        pic_webp_close(handle)
+        return ENC_E_FAIL
+    }
+    let encoded: Vec<u8> = Vec.filled(size, 0u8)
+    let copied = pic_webp_copy(handle, mut encoded.view_of_mut())
+    pic_webp_close(handle)
+    if copied != 1i32 { return ENC_E_FAIL }
+    enc_write_all(file, encoded.view_of())
+}
+
+// ---- DPI and transparency ----
+
+priv fn enc_read_dpi(original: u64, pixels: u64) -> (f64, f64) needs { EncodeApi, std.Unsafe } {
+    let dpi_x = 96.0f64
+    let dpi_y = 96.0f64
+    let candidates: [u64; 2] = [original, pixels]
+    let i = 0u64
+    let running = true
+    while running {
+        if i >= 2u64 {
+            running = false
+        } else {
+            let candidate = candidates[i]
+            if candidate != 0u64 {
+                let x = 0.0f64
+                let y = 0.0f64
+                let hr = EncodeApi.v_source_get_resolution(enc_slot(candidate, 5u64), candidate, mut x, mut y)
+                if hr >= 0i32 && std.f64.is_finite(x) && std.f64.is_finite(y) && x > 0.0f64 && y > 0.0f64
+                    && x <= 1000000.0f64 && y <= 1000000.0f64 {
+                    dpi_x = x
+                    dpi_y = y
+                    running = false
+                }
+            }
+            if running { i += 1u64 }
+        }
+    }
+    (dpi_x, dpi_y)
+}
+
+priv fn enc_source_has_transparency(source: u64, transparent: bool) -> (i32, bool)
+        needs { EncodeApi, std.Unsafe } {
+    let width = 0u32
+    let height = 0u32
+    let hr = EncodeApi.v_source_get_size(enc_slot(source, 3u64), source, mut width, mut height)
+    if hr < 0i32 { return (hr, false) }
+    if width == 0u32 || height == 0u32 || width > 0x3fffffffu32 || height > 0x7fffffffu32 {
+        return (ENC_ERR_IMAGESIZEOUTOFRANGE, false)
+    }
+    let row_bytes = width * 4u32
+    let row: Vec<u8> = Vec.filled(row_bytes.to_u64(), 0u8)
+    let fp = enc_slot(source, 7u64)
+    let y = 0u32
+    while y < height {
+        let rect = EncRect { x: 0i32, y: y.to_i32(), w: width.to_i32(), h: 1i32 }
+        let hr_row = EncodeApi.v_copy_pixels_rect(fp, source, rect, row_bytes, row_bytes, mut row.view_of_mut())
+        if hr_row < 0i32 { return (hr_row, false) }
+        let x = 0u32
+        while x < width {
+            if row[x.to_u64() * 4u64 + 3u64] != 255u8 { return (ENC_S_OK, true) }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    (ENC_S_OK, transparent)
+}
+
+// ---- encoder property bag ----
+
+priv fn enc_set_option_r4(props: u64, name: str, value: f32) -> i32 needs { EncodeApi, std.Unsafe } {
+    let wname = enc_w_ascii(name)
+    let bytes = wname.len() * 2u64
+    let ptr = EncodeApi.co_task_mem_alloc(bytes)
+    if ptr == 0u64 { return ENC_E_OUTOFMEMORY }
+    EncodeApi.rtl_copy_wide_to_raw(ptr, wname.view_of(), bytes)
+    let option = EncPropBag2 { name: ptr }
+    let variant = EncVariant { vt: ENC_VT_R4, d0: std.f32.to_bits(value).to_u64() }
+    let hr = EncodeApi.v_propbag_write(enc_slot(props, 4u64), props, 1u32, option, variant)
+    EncodeApi.co_task_mem_free(ptr)
+    hr
+}
+
+priv fn enc_set_option_byte(props: u64, name: str, value: u8) -> i32 needs { EncodeApi, std.Unsafe } {
+    let wname = enc_w_ascii(name)
+    let bytes = wname.len() * 2u64
+    let ptr = EncodeApi.co_task_mem_alloc(bytes)
+    if ptr == 0u64 { return ENC_E_OUTOFMEMORY }
+    EncodeApi.rtl_copy_wide_to_raw(ptr, wname.view_of(), bytes)
+    let option = EncPropBag2 { name: ptr }
+    let variant = EncVariant { vt: ENC_VT_UI1, d0: value.to_u64() }
+    let hr = EncodeApi.v_propbag_write(enc_slot(props, 4u64), props, 1u32, option, variant)
+    EncodeApi.co_task_mem_free(ptr)
+    hr
+}
+
+// ---- metadata ----
+
+priv fn enc_clear_variant(value: EncVariant) needs { EncodeApi } {
+    let copy = value
+    let _ = EncodeApi.prop_variant_clear(mut copy)
+}
+
+priv fn enc_query_get(reader: u64, path: [u16]) -> (i32, EncVariant) needs { EncodeApi, std.Unsafe } {
+    let vals: [EncVariant; 1] = [EncVariant {}]
+    let hr = EncodeApi.v_query_get(enc_slot(reader, 5u64), reader, path, mut vals[0..1])
+    (hr, vals[0])
+}
+
+priv fn enc_query_get_enumerator(reader: u64) -> (i32, u64) needs { EncodeApi, std.Unsafe } {
+    let out = 0u64
+    let hr = EncodeApi.v_query_get_enumerator(enc_slot(reader, 6u64), reader, mut out)
+    (hr, out)
+}
+
+priv fn enc_query_set(writer: u64, path: [u16], value: EncVariant) -> i32 needs { EncodeApi, std.Unsafe } {
+    EncodeApi.v_query_set(enc_slot(writer, 7u64), writer, path, value)
+}
+
+priv fn enc_query_remove(writer: u64, path: [u16]) -> i32 needs { EncodeApi, std.Unsafe } {
+    EncodeApi.v_query_remove(enc_slot(writer, 8u64), writer, path)
+}
+
+priv fn enc_enum_next(en: u64) -> (i32, u64) needs { EncodeApi, std.Unsafe } {
+    let out = 0u64
+    let hr = EncodeApi.v_enum_next(enc_slot(en, 3u64), en, 1u32, mut out, 0u64)
+    (hr, out)
+}
+
+priv fn enc_meta_reader_get_index(reader: u64, index: u32) -> (i32, EncVariant, EncVariant)
+        needs { EncodeApi, std.Unsafe } {
+    let ids: [EncVariant; 1] = [EncVariant {}]
+    let vals: [EncVariant; 1] = [EncVariant {}]
+    let hr = EncodeApi.v_meta_reader_get_index(enc_slot(reader, 6u64), reader, index, 0u64,
+                                               mut ids[0..1], mut vals[0..1])
+    (hr, ids[0], vals[0])
+}
+
+priv fn enc_frame_get_metadata_writer(frame: u64) -> (i32, u64) needs { EncodeApi, std.Unsafe } {
+    let out = 0u64
+    let hr = EncodeApi.v_frame_get_metadata_writer(enc_slot(frame, 13u64), frame, mut out)
+    (hr, out)
+}
+
+priv fn enc_frame_decode_metadata_reader(frame: u64) -> (i32, u64) needs { EncodeApi, std.Unsafe } {
+    let out = 0u64
+    let hr = EncodeApi.v_frame_decode_get_metadata_reader(enc_slot(frame, 8u64), frame, mut out)
+    (hr, out)
+}
+
+priv fn enc_metadata_present(writer: u64, path: [u16]) -> bool needs { EncodeApi, std.Unsafe } {
+    let (hr, value) = enc_query_get(writer, path)
+    let present = hr >= 0i32 && value.vt != ENC_VT_EMPTY
+    enc_clear_variant(value)
+    present
+}
+
+priv fn enc_wrap_iptc_in_app13(iptc: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let photoshop: [u8; 14] = [80u8, 104u8, 111u8, 116u8, 111u8, 115u8, 104u8, 111u8, 112u8, 32u8, 51u8, 46u8, 48u8, 0u8]
+    for i in 0..14u64 { out.push(photoshop[i]) }
+    out.push(56u8)  // '8'
+    out.push(66u8)  // 'B'
+    out.push(73u8)  // 'I'
+    out.push(77u8)  // 'M'
+    out.push(4u8)
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0u8)
+    let size = iptc.len().to_u32()
+    out.push((size >> 24u32).to_u8())
+    out.push((size >> 16u32).to_u8())
+    out.push((size >> 8u32).to_u8())
+    out.push(size.to_u8())
+    for i in 0..iptc.len() { out.push(iptc[i]) }
+    if (iptc.len() & 1u64) != 0u64 { out.push(0u8) }
+    out
+}
+
+priv fn enc_set_blob_metadata(writer: u64, path: [u16], bytes: [u8]) -> i32 needs { EncodeApi, std.Unsafe } {
+    if bytes.len() == 0u64 || bytes.len() > ENC_MAX_DWORD { return ENC_E_INVALIDARG }
+    let ptr = EncodeApi.co_task_mem_alloc(bytes.len())
+    if ptr == 0u64 { return ENC_E_OUTOFMEMORY }
+    EncodeApi.rtl_copy_to_raw(ptr, bytes, bytes.len())
+    let value = EncVariant { vt: ENC_VT_BLOB, d0: bytes.len(), d1: ptr }
+    let hr = enc_query_set(writer, path, value)
+    EncodeApi.co_task_mem_free(ptr)
+    hr
+}
+
+priv fn enc_read_metadata_block(reader: u64) -> (i32, Vec<u8>) needs { EncodeApi, std.Unsafe } {
+    let persist = 0u64
+    let hr_qi = enc_qi(reader, ENC_IID_PERSIST_STREAM, mut persist)
+    if hr_qi < 0i32 || persist == 0u64 { return (hr_qi, []) }
+    let stream = 0u64
+    let hr_stream = EncodeApi.create_stream_on_hglobal(0u64, 1i32, mut stream)
+    if hr_stream < 0i32 || stream == 0u64 {
+        enc_release(persist)
+        return (hr_stream, [])
+    }
+    let hr_save = EncodeApi.v_persist_save_ex(enc_slot(persist, 9u64), persist, stream, 0u32, 0u32)
+    if hr_save < 0i32 {
+        enc_release(stream)
+        enc_release(persist)
+        return (hr_save, [])
+    }
+    let stat = EncStatStg {}
+    let hr_stat = EncodeApi.v_stream_stat(enc_slot(stream, 12u64), stream, mut stat, 1u32)
+    if hr_stat < 0i32 || stat.size == 0u64 || stat.size > ENC_MAX_METADATA_BYTES {
+        enc_release(stream)
+        enc_release(persist)
+        return (ENC_E_FAIL, [])
+    }
+    let bytes: Vec<u8> = Vec.filled(stat.size, 0u8)
+    let newpos = 0i64
+    let hr_seek = EncodeApi.v_stream_seek(enc_slot(stream, 5u64), stream, 0i64, 0u32, mut newpos)
+    if hr_seek < 0i32 {
+        enc_release(stream)
+        enc_release(persist)
+        return (hr_seek, [])
+    }
+    let got = 0u32
+    let hr_read = EncodeApi.v_stream_read(enc_slot(stream, 3u64), stream, mut bytes.view_of_mut(),
+                                          stat.size.to_u32(), mut got)
+    enc_release(stream)
+    enc_release(persist)
+    if hr_read < 0i32 || got.to_u64() != stat.size { return (ENC_E_FAIL, []) }
+    (ENC_S_OK, bytes)
+}
+
+priv fn enc_attach_raw_metadata(wic: u64, frame: u64, bytes: [u8], format: EncGuid, has_path: bool,
+                                path: [u16], mut keep: Vec<u64>) -> i32
+        needs { EncodeApi, std.Unsafe } {
+    if bytes.len() == 0u64 || bytes.len() > ENC_MAX_DWORD { return ENC_E_INVALIDARG }
+    let block = EncodeApi.global_alloc(2u32, bytes.len())
+    if block == 0u64 { return ENC_E_OUTOFMEMORY }
+    let ptr = EncodeApi.global_lock(block)
+    if ptr == 0u64 {
+        let _ = EncodeApi.global_free(block)
+        return ENC_E_OUTOFMEMORY
+    }
+    EncodeApi.rtl_copy_to_raw(ptr, bytes, bytes.len())
+    let _ = EncodeApi.global_unlock(block)
+    let stream = 0u64
+    let hr_stream = EncodeApi.create_stream_on_hglobal(block, 1i32, mut stream)
+    if hr_stream < 0i32 || stream == 0u64 {
+        let _ = EncodeApi.global_free(block)
+        return hr_stream
+    }
+    keep.push(stream)
+
+    let factory = enc_qi_ptr(wic, ENC_IID_COMPONENT_FACTORY)
+    if factory == 0u64 { return ENC_E_NOINTERFACE }
+    let reader = 0u64
+    let hr_reader = EncodeApi.v_component_create_reader(enc_slot(factory, 28u64), factory, format, 0u64, 0u32,
+                                                        stream, mut reader)
+    if hr_reader < 0i32 || reader == 0u64 {
+        enc_release(factory)
+        return hr_reader
+    }
+    keep.push(reader)
+    let writer = 0u64
+    let hr_writer = EncodeApi.v_component_create_writer(enc_slot(factory, 31u64), factory, reader, 0u64,
+                                                        mut writer)
+    enc_release(factory)
+    if hr_writer < 0i32 || writer == 0u64 { return hr_writer }
+    keep.push(writer)
+
+    if has_path {
+        let (hr_qw, query_writer) = enc_frame_get_metadata_writer(frame)
+        if hr_qw >= 0i32 && query_writer != 0u64 {
+            enc_addref(writer)
+            let value = EncVariant { vt: ENC_VT_UNKNOWN, d0: writer }
+            let hr_set = enc_query_set(query_writer, path, value)
+            enc_release(writer)  // PropVariantClear's reference
+            enc_release(query_writer)
+            if hr_set >= 0i32 { return ENC_S_OK }
+        }
+    }
+
+    let block_writer = enc_qi_ptr(frame, ENC_IID_METADATA_BLOCK_WRITER)
+    if block_writer == 0u64 { return ENC_E_NOINTERFACE }
+    let hr_add = EncodeApi.v_block_writer_add(enc_slot(block_writer, 9u64), block_writer, writer)
+    enc_release(block_writer)
+    hr_add
+}
+
+priv fn enc_skip_ifd_tag(tag: u16) -> bool {
+    match tag {
+        254 | 255 | 256 | 257 | 258 | 259 | 262 | 266 | 273 | 277 | 278 | 279 | 284 | 317 | 320 | 322
+        | 323 | 324 | 325 | 330 | 338 | 339 | 347 | 513 | 514 | 515 | 517 | 519 | 520 | 521 | 530 | 531
+        | 532 | 700 | 33723 | 34377 | 34675 => true,
+        _ => false,
+    }
+}
+
+priv fn enc_ifd_sub_path(tag: u16) -> u8 {
+    if tag == 34665u16 { 1u8 } else if tag == 34853u16 { 2u8 } else if tag == 40965u16 { 3u8 } else { 0u8 }
+}
+
+priv fn enc_w_sub_path(kind: u8) -> Vec<u16> {
+    if kind == 1u8 { enc_w_ascii("/exif") }
+    else if kind == 2u8 { enc_w_ascii("/gps") }
+    else { enc_w_ascii("/interop") }
+}
+
+priv fn enc_parse_ifd_tag(name: [u16]) -> (bool, u16) {
+    let n = enc_w_len(name)
+    if n < 11u64 { return (false, 0u16) }
+    let prefix: [u8; 9] = [47u8, 123u8, 117u8, 115u8, 104u8, 111u8, 114u8, 116u8, 61u8]
+    let i = 0u64
+    while i < 9u64 {
+        if name[i] != prefix[i].to_u16() { return (false, 0u16) }
+        i += 1u64
+    }
+    let at = 9u64
+    let value = 0u32
+    let digits = 0u64
+    let running = true
+    while running && at < n {
+        let ch = name[at]
+        if ch < 48u16 || ch > 57u16 {
+            running = false
+        } else {
+            value = value * 10u32 + (ch - 48u16).to_u32()
+            if value > 65535u32 { return (false, 0u16) }
+            digits += 1u64
+            at += 1u64
+        }
+    }
+    if digits == 0u64 || at >= n || name[at] != 125u16 { return (false, 0u16) }
+    (true, value.to_u16())
+}
+
+priv fn enc_copy_ifd(source: u64, dest: u64, dest_base: [u16], root: bool)
+        needs { EncodeApi, std.Unsafe } {
+    let (hr_enum, names) = enc_query_get_enumerator(source)
+    if hr_enum < 0i32 || names == 0u64 { return }
+    let running = true
+    while running {
+        let (hr_next, raw) = enc_enum_next(names)
+        if hr_next != ENC_S_OK {
+            running = false
+        } else {
+            let name = enc_w_from_ptr(raw)
+            EncodeApi.co_task_mem_free(raw)
+            let norm: Vec<u16> = []
+            if name.len() <= 1u64 || name[0] != 47u16 { norm.push(47u16) }
+            let nl = enc_w_len(name.view_of())
+            let i = 0u64
+            while i < nl {
+                norm.push(name[i])
+                i += 1u64
+            }
+            norm.push(0u16)
+
+            let (has_tag, tag) = enc_parse_ifd_tag(norm.view_of())
+            let skip = root && has_tag && enc_skip_ifd_tag(tag)
+            if !skip {
+                let (hr_get, value) = enc_query_get(source, norm.view_of())
+                if hr_get >= 0i32 {
+                    if value.vt == ENC_VT_UNKNOWN && value.d0 != 0u64 {
+                        let nested = enc_qi_ptr(value.d0, ENC_IID_METADATA_QUERY_READER)
+                        if nested != 0u64 {
+                            if has_tag {
+                                let kind = enc_ifd_sub_path(tag)
+                                if kind != 0u8 {
+                                    let sub = enc_w_sub_path(kind)
+                                    let path = enc_w_concat(dest_base, sub.view_of())
+                                    enc_copy_ifd(nested, dest, path.view_of(), false)
+                                }
+                            }
+                            enc_release(nested)
+                        }
+                    } else if value.vt != ENC_VT_EMPTY {
+                        let path = enc_w_concat(dest_base, norm.view_of())
+                        let _ = enc_query_set(dest, path.view_of(), value)
+                    }
+                }
+                enc_clear_variant(value)
+            }
+        }
+    }
+    enc_release(names)
+}
+
+priv fn enc_find_nested_reader(reader: u64, format: EncGuid, mut out: u64, depth: u32)
+        needs { EncodeApi, std.Unsafe } {
+    if reader == 0u64 || out != 0u64 || depth > 4u32 { return }
+    let current = EncGuid {}
+    let hr_fmt = EncodeApi.v_meta_reader_format(enc_slot(reader, 3u64), reader, mut current)
+    if hr_fmt < 0i32 { return }
+    if enc_guid_eq(current, format) {
+        enc_addref(reader)
+        out = reader
+        return
+    }
+    let count = 0u32
+    if EncodeApi.v_meta_reader_count(enc_slot(reader, 5u64), reader, mut count) < 0i32 { return }
+    let i = 0u32
+    while i < count && out == 0u64 {
+        let (hr_val, id, value) = enc_meta_reader_get_index(reader, i)
+        if hr_val >= 0i32 && value.vt == ENC_VT_UNKNOWN && value.d0 != 0u64 {
+            let nested = enc_qi_ptr(value.d0, ENC_IID_METADATA_READER)
+            if nested != 0u64 {
+                enc_find_nested_reader(nested, format, mut out, depth + 1u32)
+                enc_release(nested)
+            }
+        }
+        enc_clear_variant(id)
+        enc_clear_variant(value)
+        i += 1u32
+    }
+}
+
+priv fn enc_find_frame_block(frame: u64, format: EncGuid, mut out: u64)
+        needs { EncodeApi, std.Unsafe } {
+    out = 0u64
+    let blocks = enc_qi_ptr(frame, ENC_IID_METADATA_BLOCK_READER)
+    if blocks == 0u64 { return }
+    let count = 0u32
+    if EncodeApi.v_blocks_get_count(enc_slot(blocks, 4u64), blocks, mut count) < 0i32 {
+        enc_release(blocks)
+        return
+    }
+    let i = 0u32
+    while i < count && out == 0u64 {
+        let reader = 0u64
+        let hr = EncodeApi.v_blocks_get_reader(enc_slot(blocks, 5u64), blocks, i, mut reader)
+        if hr >= 0i32 && reader != 0u64 {
+            enc_find_nested_reader(reader, format, mut out, 0u32)
+            enc_release(reader)
+        }
+        i += 1u32
+    }
+    enc_release(blocks)
+}
+
+priv fn enc_copy_raw_xmp(wic: u64, original: u64, frame: u64, format: u32, mut keep: Vec<u64>)
+        needs { EncodeApi, std.Unsafe } {
+    let reader = 0u64
+    enc_find_frame_block(original, ENC_META_XMP, mut reader)
+    if reader == 0u64 { return }
+    let (hr_read, bytes) = enc_read_metadata_block(reader)
+    enc_release(reader)
+    if hr_read < 0i32 { return }
+    if format == 4u32 {
+        let (hr_w, writer) = enc_frame_get_metadata_writer(frame)
+        if hr_w >= 0i32 && writer != 0u64 {
+            let path = enc_w_ascii("/ifd/{ushort=700}")
+            let _ = enc_set_blob_metadata(writer, path.view_of(), bytes.view_of())
+            enc_release(writer)
+        }
+    } else {
+        let path = enc_w_ascii("/xmp")
+        let _ = enc_attach_raw_metadata(wic, frame, bytes.view_of(), ENC_META_XMP, true, path.view_of(), mut keep)
+    }
+}
+
+priv fn enc_copy_raw_iptc(wic: u64, original: u64, frame: u64, format: u32, mut keep: Vec<u64>)
+        needs { EncodeApi, std.Unsafe } {
+    if format != 1u32 && format != 4u32 { return }
+    let reader = 0u64
+    enc_find_frame_block(original, ENC_META_IPTC, mut reader)
+    if reader == 0u64 { return }
+    let (hr_read, bytes) = enc_read_metadata_block(reader)
+    enc_release(reader)
+    if hr_read < 0i32 { return }
+    if format == 4u32 {
+        let (hr_w, writer) = enc_frame_get_metadata_writer(frame)
+        if hr_w >= 0i32 && writer != 0u64 {
+            let path = enc_w_ascii("/ifd/{ushort=33723}")
+            let _ = enc_set_blob_metadata(writer, path.view_of(), bytes.view_of())
+            enc_release(writer)
+        }
+    } else {
+        let app13 = enc_wrap_iptc_in_app13(bytes.view_of())
+        let path = enc_w_ascii("")
+        let _ = enc_attach_raw_metadata(wic, frame, app13.view_of(), ENC_META_APP13, false, path.view_of(),
+                                        mut keep)
+    }
+}
+
+priv fn enc_copy_same_container(original: u64, frame: u64) -> () needs { EncodeApi, std.Unsafe } {
+    let reader = enc_qi_ptr(original, ENC_IID_METADATA_BLOCK_READER)
+    let writer = enc_qi_ptr(frame, ENC_IID_METADATA_BLOCK_WRITER)
+    if reader != 0u64 && writer != 0u64 {
+        let _ = EncodeApi.v_block_writer_init(enc_slot(writer, 7u64), writer, reader)
+    }
+    enc_release(writer)
+    enc_release(reader)
+}
+
+priv fn enc_copy_exif_ifd(original: u64, frame: u64, source_path: [u16], dest_base: [u16])
+        needs { EncodeApi, std.Unsafe } {
+    let (hr_root, root) = enc_frame_decode_metadata_reader(original)
+    if hr_root < 0i32 || root == 0u64 { return }
+    let (hr_get, value) = enc_query_get(root, source_path)
+    let source = 0u64
+    if hr_get >= 0i32 && value.vt == ENC_VT_UNKNOWN && value.d0 != 0u64 {
+        let hr_q = enc_qi(value.d0, ENC_IID_METADATA_QUERY_READER, mut source)
+        if hr_q < 0i32 { source = 0u64 }
+    }
+    enc_clear_variant(value)
+    if source == 0u64 {
+        enc_release(root)
+        return
+    }
+    let (hr_w, writer) = enc_frame_get_metadata_writer(frame)
+    if hr_w < 0i32 || writer == 0u64 {
+        enc_release(source)
+        enc_release(root)
+        return
+    }
+    enc_copy_ifd(source, writer, dest_base, true)
+    enc_release(writer)
+    enc_release(source)
+    enc_release(root)
+}
+
+priv fn enc_remove_path(writer: u64, text: str) -> () needs { EncodeApi, std.Unsafe } {
+    let path = enc_w_ascii(text)
+    let _ = enc_query_remove(writer, path.view_of())
+}
+
+priv fn enc_fix_exif_metadata(frame: u64, format: u32, width: u32, height: u32)
+        needs { EncodeApi, std.Unsafe } {
+    let (hr_w, writer) = enc_frame_get_metadata_writer(frame)
+    if hr_w < 0i32 || writer == 0u64 { return }
+    let base = if format == 1u32 { enc_w_ascii("/app1/ifd") } else { enc_w_ascii("/ifd") }
+
+    let orient = enc_w_concat(base.view_of(), enc_w_ascii("/{ushort=274}").view_of())
+    let _ = enc_query_set(writer, orient.view_of(), EncVariant { vt: ENC_VT_UI2, d0: 1u64 })
+
+    let dim_x = enc_w_concat(base.view_of(), enc_w_ascii("/exif/{ushort=40962}").view_of())
+    if enc_metadata_present(writer, dim_x.view_of()) {
+        let _ = enc_query_set(writer, dim_x.view_of(), EncVariant { vt: ENC_VT_UI4, d0: width.to_u64() })
+    }
+    let dim_y = enc_w_concat(base.view_of(), enc_w_ascii("/exif/{ushort=40963}").view_of())
+    if enc_metadata_present(writer, dim_y.view_of()) {
+        let _ = enc_query_set(writer, dim_y.view_of(), EncVariant { vt: ENC_VT_UI4, d0: height.to_u64() })
+    }
+
+    if format == 1u32 {
+        enc_remove_path(writer, "/app1/{ushort=1}")
+        enc_remove_path(writer, "/app1/thumbnail")
+        enc_remove_path(writer, "/app1/ifd/thumbnail")
+        enc_remove_path(writer, "/app1/ifd/{ushort=1}")
+        enc_remove_path(writer, "/app1/ifd/{ushort=513}")
+        enc_remove_path(writer, "/app1/ifd/{ushort=514}")
+    } else {
+        enc_remove_path(writer, "/ifd/thumb")
+        enc_remove_path(writer, "/ifd/thumbnail")
+        enc_remove_path(writer, "/ifd/{ushort=330}")
+        enc_remove_path(writer, "/ifd/{ushort=513}")
+        enc_remove_path(writer, "/ifd/{ushort=514}")
+    }
+    enc_release(writer)
+}
+
+priv fn enc_apply_metadata(wic: u64, frame: u64, original: u64, source_container: EncGuid,
+                           format: u32, width: u32, height: u32, mut keep: Vec<u64>)
+        needs { EncodeApi, std.Unsafe } {
+    let source_jpeg = enc_guid_eq(source_container, ENC_CONTAINER_JPEG)
+    let source_tiff = enc_guid_eq(source_container, ENC_CONTAINER_TIFF)
+    if format == 1u32 {
+        if source_jpeg {
+            enc_copy_same_container(original, frame)
+            enc_fix_exif_metadata(frame, format, width, height)
+        } else if source_tiff {
+            let src = enc_w_ascii("/ifd")
+            let dst = enc_w_ascii("/app1/ifd")
+            enc_copy_exif_ifd(original, frame, src.view_of(), dst.view_of())
+            enc_copy_raw_xmp(wic, original, frame, format, mut keep)
+            enc_copy_raw_iptc(wic, original, frame, format, mut keep)
+            enc_fix_exif_metadata(frame, format, width, height)
+        }
+    } else if format == 4u32 {
+        if source_tiff {
+            enc_copy_same_container(original, frame)
+            enc_fix_exif_metadata(frame, format, width, height)
+        } else if source_jpeg {
+            let src = enc_w_ascii("/app1/ifd")
+            let dst = enc_w_ascii("/ifd")
+            enc_copy_exif_ifd(original, frame, src.view_of(), dst.view_of())
+            enc_copy_raw_xmp(wic, original, frame, format, mut keep)
+            enc_copy_raw_iptc(wic, original, frame, format, mut keep)
+            enc_fix_exif_metadata(frame, format, width, height)
+        }
+    } else if format == 2u32 {
+        if source_jpeg || source_tiff {
+            enc_copy_raw_xmp(wic, original, frame, format, mut keep)
+        }
+    }
+}
+
+// ---- WIC encoding ----
+
+priv struct EncCtx {
+    pub wic: u64 = 0u64
+    pub pixels: u64 = 0u64
+    pub profile: u64 = 0u64
+    pub original: u64 = 0u64
+    pub source_container: EncGuid = EncGuid {}
+    pub format: u32 = 0u32
+    pub quality: u32 = 0u32
+    pub straight: bool = false
+    pub with_metadata: bool = false
+    pub dpi_x: f64 = 96.0f64
+    pub dpi_y: f64 = 96.0f64
+    pub encoder: u64 = 0u64
+    pub frame: u64 = 0u64
+    pub props: u64 = 0u64
+    pub bitmap: u64 = 0u64
+    pub lock: u64 = 0u64
+    pub keep: Vec<u64> = []
+}
+
+priv fn enc_cleanup_ctx(mut ctx: EncCtx) needs { EncodeApi, std.Unsafe } {
+    if ctx.lock != 0u64 {
+        enc_release(ctx.lock)
+        ctx.lock = 0u64
+    }
+    if ctx.bitmap != 0u64 {
+        enc_release(ctx.bitmap)
+        ctx.bitmap = 0u64
+    }
+    let i = 0u64
+    while i < ctx.keep.len() {
+        enc_release(ctx.keep[i])
+        i += 1u64
+    }
+    ctx.keep.clear()
+    if ctx.props != 0u64 {
+        enc_release(ctx.props)
+        ctx.props = 0u64
+    }
+    if ctx.frame != 0u64 {
+        enc_release(ctx.frame)
+        ctx.frame = 0u64
+    }
+    if ctx.encoder != 0u64 {
+        enc_release(ctx.encoder)
+        ctx.encoder = 0u64
+    }
+}
+
+priv fn enc_encode_wic_core(mut ctx: EncCtx, stream: u64) -> i32 needs { EncodeApi, std.Unsafe } {
+    let container = EncGuid {}
+    if ctx.format == 1u32 { container = ENC_CONTAINER_JPEG }
+    else if ctx.format == 2u32 { container = ENC_CONTAINER_PNG }
+    else if ctx.format == 4u32 { container = ENC_CONTAINER_TIFF }
+    else if ctx.format == 5u32 { container = ENC_CONTAINER_BMP }
+    else { return ENC_E_INVALIDARG }
+
+    let width = 0u32
+    let height = 0u32
+    let hr_size = EncodeApi.v_source_get_size(enc_slot(ctx.pixels, 3u64), ctx.pixels, mut width, mut height)
+    if hr_size < 0i32 { return hr_size }
+    if width == 0u32 || height == 0u32 || width > 0x7fffffffu32 || height > 0x7fffffffu32 {
+        return ENC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > ENC_MAX_PIXELS { return ENC_ERR_IMAGESIZEOUTOFRANGE }
+
+    let encoder = 0u64
+    let hr_enc = EncodeApi.v_create_encoder(enc_slot(ctx.wic, 8u64), ctx.wic, container, 0u64, mut encoder)
+    ctx.encoder = encoder
+    if hr_enc < 0i32 || encoder == 0u64 { return hr_enc }
+    let hr_init = EncodeApi.v_encoder_initialize(enc_slot(encoder, 3u64), encoder, stream, 2u32)
+    if hr_init < 0i32 { return hr_init }
+
+    let frame = 0u64
+    let props = 0u64
+    let hr_frame = EncodeApi.v_encoder_create_frame(enc_slot(encoder, 10u64), encoder, mut frame, mut props)
+    ctx.frame = frame
+    ctx.props = props
+    if hr_frame < 0i32 || frame == 0u64 { return hr_frame }
+
+    if ctx.format == 1u32 {
+        let q = ctx.quality
+        if q < 1u32 { q = 1u32 } else if q > 100u32 { q = 100u32 }
+        let hr_r4 = enc_set_option_r4(props, "ImageQuality", q.to_f32() / 100.0f32)
+        if hr_r4 < 0i32 { return hr_r4 }
+        let sub = if q >= 90u32 { 3u8 } else { 1u8 }
+        let hr_sub = enc_set_option_byte(props, "JpegYCrCbSubsampling", sub)
+        if hr_sub < 0i32 { return hr_sub }
+    } else if ctx.format == 4u32 {
+        let hr_tiff = enc_set_option_byte(props, "TiffCompressionMethod", 4u8)
+        if hr_tiff < 0i32 { return hr_tiff }
+    }
+
+    let hr_fi = EncodeApi.v_frame_initialize(enc_slot(frame, 3u64), frame, props)
+    if hr_fi < 0i32 { return hr_fi }
+    let hr_fs = EncodeApi.v_frame_set_size(enc_slot(frame, 4u64), frame, width, height)
+    if hr_fs < 0i32 { return hr_fs }
+    let hr_res = EncodeApi.v_frame_set_resolution(enc_slot(frame, 5u64), frame, ctx.dpi_x, ctx.dpi_y)
+    if hr_res < 0i32 { return hr_res }
+    let target = if ctx.straight { ENC_PIXEL_32BGRA } else { ENC_PIXEL_24BGR }
+    let pixel_format = target
+    let hr_pf = EncodeApi.v_frame_set_pixel_format(enc_slot(frame, 6u64), frame, mut pixel_format)
+    if hr_pf < 0i32 { return hr_pf }
+    if !enc_guid_eq(pixel_format, target) { return ENC_ERR_UNSUPPORTEDPIXELFORMAT }
+
+    if ctx.profile != 0u64 && ctx.format != 5u32 {
+        let contexts: [u64; 1] = [ctx.profile]
+        let _ = EncodeApi.v_frame_set_color_contexts(enc_slot(frame, 7u64), frame, 1u32, contexts[0..1])
+    }
+
+    if ctx.with_metadata && ctx.original != 0u64 {
+        enc_apply_metadata(ctx.wic, frame, ctx.original, ctx.source_container, ctx.format, width, height,
+                           mut ctx.keep)
+    }
+
+    let bitmap = 0u64
+    let hr_bm = EncodeApi.v_factory_create_bitmap(enc_slot(ctx.wic, 17u64), ctx.wic, width, height, target, 2u32,
+                                                  mut bitmap)
+    ctx.bitmap = bitmap
+    if hr_bm < 0i32 || bitmap == 0u64 { return hr_bm }
+
+    let rect = EncRect { x: 0i32, y: 0i32, w: width.to_i32(), h: height.to_i32() }
+    let lock = 0u64
+    let hr_lock = EncodeApi.v_bitmap_lock(enc_slot(bitmap, 8u64), bitmap, rect, 3u32, mut lock)
+    ctx.lock = lock
+    if hr_lock < 0i32 || lock == 0u64 { return hr_lock }
+
+    let stride = 0u32
+    let hr_stride = EncodeApi.v_lock_get_stride(enc_slot(lock, 4u64), lock, mut stride)
+    if hr_stride < 0i32 { return hr_stride }
+    let data_size = 0u32
+    let data = 0u64
+    let hr_data = EncodeApi.v_lock_get_data(enc_slot(lock, 5u64), lock, mut data_size, mut data)
+    if hr_data < 0i32 { return hr_data }
+
+    let row_bytes = width * 4u32
+    let row: Vec<u8> = Vec.filled(row_bytes.to_u64(), 0u8)
+    let src_fp = enc_slot(ctx.pixels, 7u64)
+    let y = 0u32
+    while y < height {
+        let row_rect = EncRect { x: 0i32, y: y.to_i32(), w: width.to_i32(), h: 1i32 }
+        let hr_row = EncodeApi.v_copy_pixels_rect(src_fp, ctx.pixels, row_rect, row_bytes, row_bytes,
+                                                  mut row.view_of_mut())
+        if hr_row < 0i32 { return hr_row }
+        let dst = data + y.to_u64() * stride.to_u64()
+        if ctx.straight {
+            enc_write_straight_row(row.view_of(), dst, width)
+        } else {
+            enc_write_flatten_row(row.view_of(), dst, width)
+        }
+        y += 1u32
+    }
+    enc_release(ctx.lock)
+    ctx.lock = 0u64
+
+    let hr_ws = EncodeApi.v_frame_write_source(enc_slot(frame, 11u64), frame, bitmap, 0u64)
+    if hr_ws < 0i32 { return hr_ws }
+    let hr_fc = EncodeApi.v_frame_commit(enc_slot(frame, 12u64), frame)
+    if hr_fc < 0i32 { return hr_fc }
+    EncodeApi.v_encoder_commit(enc_slot(encoder, 11u64), encoder)
+}
+
+priv fn enc_encode_wic(wic: u64, pixels: u64, profile: u64, original: u64, source_container: EncGuid,
+                       format: u32, quality: u32, dpi_x: f64, dpi_y: f64, straight: bool,
+                       with_metadata: bool, stream: u64) -> i32
+        needs { EncodeApi, std.Unsafe } {
+    let ctx = EncCtx {
+        wic, pixels, profile, original, source_container, format, quality, straight, with_metadata, dpi_x, dpi_y,
+    }
+    let hr = enc_encode_wic_core(mut ctx, stream)
+    enc_cleanup_ctx(mut ctx)
+    hr
+}
+
+priv fn enc_encode_to_file(wic: u64, pixels: u64, profile: u64, original: u64, source_container: EncGuid,
+                           format: u32, quality: u32, dpi_x: f64, dpi_y: f64, straight: bool,
+                           with_metadata: bool, file: u64) -> i32
+        needs { EncodeApi, std.Unsafe } {
+    let stream = 0u64
+    let hr_stream = EncodeApi.create_stream_on_hglobal(0u64, 1i32, mut stream)
+    if hr_stream < 0i32 || stream == 0u64 { return hr_stream }
+    let hr_encode = enc_encode_wic(wic, pixels, profile, original, source_container, format, quality,
+                                   dpi_x, dpi_y, straight, with_metadata, stream)
+    let hr = hr_encode
+    if hr >= 0i32 {
+        let newpos = 0i64
+        let hr_seek = EncodeApi.v_stream_seek(enc_slot(stream, 5u64), stream, 0i64, 0u32, mut newpos)
+        if hr_seek < 0i32 {
+            hr = hr_seek
+        } else if EncodeApi.set_file_pointer_ex(file, 0i64, 0u64, 0u32) == 0i32 {
+            hr = enc_win32_hresult(EncodeApi.get_last_error())
+        } else {
+            let chunk_size = 65536u64
+            let chunk: Vec<u8> = Vec.filled(chunk_size, 0u8)
+            let read_fp = enc_slot(stream, 3u64)
+            let running = true
+            while running {
+                let got = 0u32
+                let hr_read = EncodeApi.v_stream_read(read_fp, stream, mut chunk.view_of_mut(),
+                                                      chunk_size.to_u32(), mut got)
+                if hr_read < 0i32 {
+                    hr = hr_read
+                    running = false
+                } else if got == 0u32 {
+                    running = false
+                } else {
+                    let hr_write = enc_write_fragment(file, chunk.view_of()[0..got.to_u64()])
+                    if hr_write < 0i32 {
+                        hr = hr_write
+                        running = false
+                    }
+                }
+            }
+        }
+    }
+    enc_release(stream)
+    hr
+}
+
+// ---- entry points ----
+
+/// Encodes `pixels` (32bpp PBGRA upright, in the colour space of `profile`, or sRGB if null) into
+/// `file`, an empty file open for writing. `original` is the frame the picture came from, or null.
+/// Returns an HRESULT; the caller owns `file` and closes it.
+pub fn encode_image(wic: u64, pixels: u64, profile: u64, original: u64, format: u32, quality: u32,
+                    file: u64) -> i32 needs { EncodeApi, TransformApi, std.Unsafe } {
+    if wic == 0u64 || pixels == 0u64 || file == 0u64 || file == 0xffffffffffffffffu64 {
+        return ENC_E_INVALIDARG
+    }
+    if format < 1u32 || format > 5u32 { return ENC_E_INVALIDARG }
+    if format == 3u32 { return enc_encode_webp(wic, pixels, profile, file) }
+
+    let working = pixels
+    let display = 0u64
+    if format == 5u32 {
+        let hr_disp = to_display(wic, pixels, 1u32, profile, mut display)
+        if hr_disp < 0i32 {
+            enc_release(display)
+            return hr_disp
+        }
+        working = display
+    }
+
+    let straight = false
+    if format == 2u32 || format == 4u32 {
+        let (hr_trans, transparent) = enc_source_has_transparency(working, false)
+        if hr_trans < 0i32 {
+            enc_release(display)
+            return hr_trans
+        }
+        straight = transparent
+    }
+
+    let container = EncGuid {}
+    let carryable = false
+    if original != 0u64 {
+        let blocks = enc_qi_ptr(original, ENC_IID_METADATA_BLOCK_READER)
+        if blocks != 0u64 {
+            let hr_c = EncodeApi.v_blocks_get_container(enc_slot(blocks, 3u64), blocks, mut container)
+            enc_release(blocks)
+            if hr_c >= 0i32
+                && (enc_guid_eq(container, ENC_CONTAINER_JPEG) || enc_guid_eq(container, ENC_CONTAINER_TIFF)) {
+                carryable = true
+            }
+        }
+    }
+    let with_metadata = original != 0u64 && carryable
+        && (format == 1u32 || format == 4u32 || format == 2u32)
+    let (dpi_x, dpi_y) = enc_read_dpi(original, pixels)
+
+    let hr = enc_encode_to_file(wic, working, profile, original, container, format, quality,
+                                    dpi_x, dpi_y, straight, with_metadata, file)
+    if hr < 0i32 && with_metadata {
+        hr = enc_encode_to_file(wic, working, profile, original, container, format, quality,
+                                dpi_x, dpi_y, straight, false, file)
+    }
+    enc_release(display)
+    hr
+}

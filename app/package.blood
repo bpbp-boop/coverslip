@@ -1,0 +1,21 @@
+Package {
+    name: "coverslip"
+    version: "0.1.0"
+    entry: "coverslip.main"
+    caps: [.Env]
+    deps: [Dep { name: "wire" }]
+    windows: Windows {
+        icon: "coverslip.ico"
+        product: "Coverslip"
+        description: "Coverslip image viewer"
+        company: "Coverslip"
+        copyright: "Copyright (c) 2026 Boden Garman"
+    }
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        windows: Link {
+            libs: ["kernel32", "user32", "gdi32", "advapi32", "shell32", "shlwapi", "ole32", "userenv", "dwmapi", "comctl32", "comdlg32", "uxtheme"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/DELAYLOAD:comdlg32.dll", "-Wl,/DELAYLOAD:comctl32.dll", "-Wl,/DELAYLOAD:shell32.dll", "-Wl,/DELAYLOAD:shlwapi.dll", "-Wl,/DELAYLOAD:ole32.dll", "-Wl,/DELAYLOAD:userenv.dll", "-Wl,/DELAYLOAD:dwmapi.dll", "-Wl,/DELAYLOAD:uxtheme.dll"]
+        }
+    }
+}

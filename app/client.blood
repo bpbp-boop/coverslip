@@ -1,0 +1,885 @@
+namespace coverslip
+
+// Sandboxed decoder process and IPC.
+// The child (coverslip-decoder.exe) runs in an AppContainer inside a kill-on-close job
+// with UI restrictions (no clipboard), child-process blocking, mitigations and a 2 GiB
+// memory cap. Messages are fixed 80/16-byte structs over two anonymous pipes.
+
+const CLIENT_BACKGROUND: u32 = 28u32
+const CLIENT_COPY_FILE_BYTES: u64 = 64u64 << 20u64
+const CLIENT_MAX_SIDE: u32 = 1u32 << 28u32
+const CLIENT_MEMORY_LIMIT: u64 = 2u64 << 30u64
+const CLIENT_CALL_LIMIT_MS: u64 = 60000u64
+
+const CLIENT_OK: u32 = 0u32
+const CLIENT_UNSUPPORTED: u32 = 1u32
+const CLIENT_MALFORMED: u32 = 2u32
+const CLIENT_TOO_LARGE: u32 = 3u32
+const CLIENT_IO: u32 = 4u32
+const CLIENT_CRASHED: u32 = 5u32
+
+const CLIENT_OP_OPEN: u32 = 1u32
+const CLIENT_OP_RENDER: u32 = 2u32
+const CLIENT_OP_NEXT: u32 = 3u32
+const CLIENT_OP_CLOSE: u32 = 4u32
+const CLIENT_OP_EDIT: u32 = 5u32
+const CLIENT_OP_SAVE: u32 = 6u32
+
+const CLIENT_MITIGATIONS: u64 = 0x0110001100000000u64
+const CLIENT_JOB_LIMIT_FLAGS: u32 = 0x2108u32
+const CLIENT_UI_LIMIT_ALL: u32 = 0x3ffu32
+const CLIENT_ATTR_HANDLE_LIST: u64 = 0x20002u64
+const CLIENT_ATTR_MITIGATION_POLICY: u64 = 0x20007u64
+const CLIENT_ATTR_SECURITY_CAPABILITIES: u64 = 0x20009u64
+const CLIENT_ATTR_JOB_LIST: u64 = 0x2000du64
+const CLIENT_ATTR_CHILD_PROCESS_POLICY: u64 = 0x2000eu64
+const CLIENT_CREATE_FLAGS: u32 = 0x08080000u32
+const CLIENT_FILE_GENERIC_READ: u32 = 0x120089u32
+const CLIENT_FILE_GENERIC_WRITE: u32 = 0x120116u32
+const CLIENT_FILE_GENERIC_EXECUTE: u32 = 0x1200a0u32
+const CLIENT_GENERIC_READ_EXECUTE: u32 = 0xa0000000u32
+const CLIENT_INVALID_HANDLE: u64 = 0xffffffffffffffffu64
+const CLIENT_CURRENT_PROCESS: u64 = 0xffffffffffffffffu64
+const CLIENT_HEAP_ZERO: u32 = 8u32
+
+// ClientData sits at offset 0 of the shared state block (64 bytes); the SRWLOCK
+// guarding it sits right after at offset 64 (8 bytes), so the block is 72 bytes.
+@repr(C)
+@derive(Copy)
+struct ClientData {
+    process: u64 = 0u64
+    job: u64 = 0u64
+    requests: u64 = 0u64
+    replies: u64 = 0u64
+    timer: u64 = 0u64
+    call_since: u64 = 0u64
+    interrupted: u32 = 0u32
+    abandoned: u32 = 0u32
+    due: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientAnchor {
+    ptr: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientPipe {
+    read: u64 = 0u64
+    write: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientSecurityCapabilities {
+    sid: u64 = 0u64
+    capabilities: u64 = 0u64
+    count: u32 = 0u32
+    reserved: u32 = 0u32
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientJobExtendedLimit {
+    per_process_user_time: i64 = 0i64
+    per_job_user_time: i64 = 0i64
+    limit_flags: u32 = 0u32
+    pad0: u32 = 0u32
+    minimum_working_set: u64 = 0u64
+    maximum_working_set: u64 = 0u64
+    active_process_limit: u32 = 0u32
+    pad1: u32 = 0u32
+    affinity: u64 = 0u64
+    priority_class: u32 = 0u32
+    scheduling_class: u32 = 0u32
+    io_read_operations: u64 = 0u64
+    io_write_operations: u64 = 0u64
+    io_other_operations: u64 = 0u64
+    io_read_bytes: u64 = 0u64
+    io_write_bytes: u64 = 0u64
+    io_other_bytes: u64 = 0u64
+    process_memory_limit: u64 = 0u64
+    job_memory_limit: u64 = 0u64
+    peak_process_memory_used: u64 = 0u64
+    peak_job_memory_used: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientJobUiRestrictions {
+    restrictions: u32 = 0u32
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientTrusteeW {
+    multiple_trustee: u64 = 0u64
+    multiple_operation: u32 = 0u32
+    trustee_form: u32 = 0u32
+    trustee_type: u32 = 0u32
+    pad0: u32 = 0u32
+    name: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientExplicitAccessW {
+    access_permissions: u32 = 0u32
+    access_mode: u32 = 0u32
+    inheritance: u32 = 0u32
+    pad0: u32 = 0u32
+    trustee: ClientTrusteeW = ClientTrusteeW {}
+}
+
+// STARTUPINFOW (104 bytes) with its natural x64 padding, then lpAttributeList.
+@repr(C)
+@derive(Copy)
+struct ClientStartupInfoW {
+    cb: u32 = 0u32
+    pad0: u32 = 0u32
+    reserved: u64 = 0u64
+    desktop: u64 = 0u64
+    title: u64 = 0u64
+    x: u32 = 0u32
+    y: u32 = 0u32
+    x_size: u32 = 0u32
+    y_size: u32 = 0u32
+    x_count_chars: u32 = 0u32
+    y_count_chars: u32 = 0u32
+    fill_attribute: u32 = 0u32
+    flags: u32 = 0u32
+    show_window: u16 = 0u16
+    reserved2: u16 = 0u16
+    pad1: u32 = 0u32
+    reserved2_ptr: u64 = 0u64
+    std_input: u64 = 0u64
+    std_output: u64 = 0u64
+    std_error: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientStartupInfoExW {
+    info: ClientStartupInfoW = ClientStartupInfoW {}
+    attr_list: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientProcessInformation {
+    process: u64 = 0u64
+    thread: u64 = 0u64
+    process_id: u32 = 0u32
+    thread_id: u32 = 0u32
+}
+
+@repr(C)
+@derive(Copy)
+struct ClientFileAttributeData {
+    attributes: u32 = 0u32
+    creation_low: u32 = 0u32
+    creation_high: u32 = 0u32
+    access_low: u32 = 0u32
+    access_high: u32 = 0u32
+    write_low: u32 = 0u32
+    write_high: u32 = 0u32
+    size_high: u32 = 0u32
+    size_low: u32 = 0u32
+}
+
+extern service Client {
+    // kernel32
+    fn get_module_file_name_w(module: u64, @ptr mut buf: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
+    fn get_file_attributes_ex_w(@ptr path: [u16], level: u32, mut info: ClientFileAttributeData) -> i32 = "GetFileAttributesExW"
+    fn create_file_w(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn create_file_mapping_w(file: u64, security: u64, protect: u32, size_high: u32, size_low: u32, name: u64) -> u64 = "CreateFileMappingW"
+    fn map_view_of_file(section: u64, access: u32, offset_high: u32, offset_low: u32, bytes: u64) -> u64 = "MapViewOfFile"
+    fn unmap_view_of_file(view: u64) -> i32 = "UnmapViewOfFile"
+    fn create_pipe(mut read: u64, mut write: u64, attributes: u64, size: u32) -> i32 = "CreatePipe"
+    fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn duplicate_handle(source_process: u64, source: u64, target_process: u64, mut target: u64, access: u32, inherit: i32, options: u32) -> i32 = "DuplicateHandle"
+    fn write_file(handle: u64, buf: wire.Request, bytes: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn read_file(handle: u64, mut buf: wire.Reply, bytes: u32, mut read: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn create_job_object_w(attributes: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn set_information_job_object(job: u64, class: u32, info: u64, bytes: u32) -> i32 = "SetInformationJobObject"
+    fn terminate_job_object(job: u64, code: u32) -> i32 = "TerminateJobObject"
+    fn initialize_proc_thread_attribute_list(attrs: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn update_proc_thread_attribute(attrs: u64, flags: u32, key: u64, value: u64, bytes: u64, previous: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn delete_proc_thread_attribute_list(attrs: u64) = "DeleteProcThreadAttributeList"
+    fn create_process_w(@ptr application: [u16], @ptr mut cmd: [u16], process_attrs: u64, thread_attrs: u64, inherit: i32, flags: u32, env: u64, cwd: u64, startup: ClientStartupInfoExW, mut info: ClientProcessInformation) -> i32 = "CreateProcessW"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn set_error_mode(mode: u32) -> u32 = "SetErrorMode"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    fn local_free(mem: u64) -> u64 = "LocalFree"
+    fn acquire_srwlock_exclusive(lock: u64) = "AcquireSRWLockExclusive"
+    fn release_srwlock_exclusive(lock: u64) = "ReleaseSRWLockExclusive"
+    fn create_threadpool_timer(callback: u64, context: u64, environment: u64) -> u64 = "CreateThreadpoolTimer"
+    fn set_threadpool_timer(timer: u64, due: u64, period: u32, window: u32) = "SetThreadpoolTimer"
+    fn switch_to_thread() -> i32 = "SwitchToThread"
+    fn wait_for_threadpool_timer_callbacks(timer: u64, cancel: i32) = "WaitForThreadpoolTimerCallbacks"
+    fn close_threadpool_timer(timer: u64) = "CloseThreadpoolTimer"
+
+    // userenv
+    fn derive_app_container_sid_from_app_container_name(@ptr name: [u16], mut sid: u64) -> i32 = "DeriveAppContainerSidFromAppContainerName"
+    fn create_app_container_profile(@ptr name: [u16], @ptr display: [u16], @ptr description: [u16], capabilities: u64, count: u32, mut sid: u64) -> i32 = "CreateAppContainerProfile"
+    fn free_sid(sid: u64) -> u64 = "FreeSid"
+
+    // advapi32
+    fn convert_string_sid_to_sid_w(@ptr text: [u16], mut sid: u64) -> i32 = "ConvertStringSidToSidW"
+    fn get_named_security_info_w(@ptr name: [u16], kind: u32, info: u32, owner: u64, group: u64, mut dacl: u64, sacl: u64, mut descriptor: u64) -> u32 = "GetNamedSecurityInfoW"
+    fn get_effective_rights_from_acl_w(acl: u64, trustee: ClientTrusteeW, mut allowed: u32) -> u32 = "GetEffectiveRightsFromAclW"
+    fn set_entries_in_acl_w(count: u32, @ptr entries: [ClientExplicitAccessW], old: u64, mut new_acl: u64) -> u32 = "SetEntriesInAclW"
+    fn set_named_security_info_w(@ptr name: [u16], kind: u32, info: u32, owner: u64, group: u64, dacl: u64, sacl: u64) -> u32 = "SetNamedSecurityInfoW"
+
+    @c_symbol("coverslip_dec_timer")
+    fn timer_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Pixels {
+    pub data: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+// A handle to shared decoder state. Copies of this value reach the same block, so an
+// interrupt or abandon from another thread affects the running call. All zero is unstarted.
+@repr(C)
+@derive(Copy)
+pub struct Decoder {
+    pub state: u64 = 0u64
+}
+
+@c_fn("coverslip_dec_timer")
+fn coverslip_dec_timer_cb(instance: u64, context: u64, timer: u64) {
+    provide { std.Unsafe } {
+        provide { Client } {
+            if context != 0u64 {
+                client_interrupt_state(context, CLIENT_CALL_LIMIT_MS)
+            }
+        }
+    }
+}
+
+priv fn client_lock(ptr: u64) needs { Client } {
+    Client.acquire_srwlock_exclusive(ptr + 64u64)
+}
+
+priv fn client_unlock(ptr: u64) needs { Client } {
+    Client.release_srwlock_exclusive(ptr + 64u64)
+}
+
+priv fn client_load(ptr: u64) -> ClientData needs { std.Unsafe } {
+    std.ffi.MutPtr<ClientData>.from_raw(ptr).read()
+}
+
+priv fn client_store(ptr: u64, data: ClientData) needs { std.Unsafe } {
+    let _ = std.ffi.MutPtr<ClientData>.from_raw(ptr).write(data)
+}
+
+priv fn client_state_ptr(d: Decoder) -> Option<u64> needs { Client } {
+    if d.state == 0u64 { return .None }
+    loop {
+        match std.hot.try_box_claim<ClientAnchor>(d.state) {
+            .Claimed { value } => {
+                let ptr = value.ptr
+                match std.hot.try_box_put<ClientAnchor>(d.state, value) {
+                    .None => return if ptr == 0u64 { .None } else { .Some(ptr) },
+                    .Some(_) => return .None,
+                }
+            },
+            .Busy => { let _ = Client.switch_to_thread() },
+            .Invalid => return .None,
+        }
+    }
+}
+
+priv fn client_ensure_ptr(mut d: Decoder) -> Option<u64> needs { Client, std.Unsafe } {
+    if d.state != 0u64 {
+        match client_state_ptr(d) {
+            .Some(ptr) => return .Some(ptr),
+            .None => {
+                let _ = std.hot.try_box_drop<ClientAnchor>(d.state)
+                d.state = 0u64
+            },
+        }
+    }
+    let heap = Client.get_process_heap()
+    let ptr = Client.heap_alloc(heap, CLIENT_HEAP_ZERO, 72u64)
+    if ptr == 0u64 { return .None }
+    match std.hot.try_box_new_shared<ClientAnchor>(ClientAnchor { ptr }) {
+        .Ok(handle) => {
+            d.state = handle
+            .Some(ptr)
+        },
+        .Err(_) => {
+            let _ = Client.heap_free(heap, 0u32, ptr)
+            .None
+        },
+    }
+}
+
+priv fn client_state_process(ptr: u64) -> u64 needs { Client, std.Unsafe } {
+    client_lock(ptr)
+    let d = client_load(ptr)
+    client_unlock(ptr)
+    d.process
+}
+
+priv fn client_state_interrupted(ptr: u64) -> bool needs { Client, std.Unsafe } {
+    client_lock(ptr)
+    let d = client_load(ptr)
+    client_unlock(ptr)
+    d.interrupted != 0u32
+}
+
+priv fn client_stop_state(ptr: u64) needs { Client, std.Unsafe } {
+    client_lock(ptr)
+    let d = client_load(ptr)
+    let requests = d.requests
+    let replies = d.replies
+    let nd = d
+    nd.requests = 0u64
+    nd.replies = 0u64
+    client_store(ptr, nd)
+    client_unlock(ptr)
+    if requests != 0u64 { let _ = Client.close_handle(requests) }
+    if replies != 0u64 { let _ = Client.close_handle(replies) }
+    client_lock(ptr)
+    let d2 = client_load(ptr)
+    let job = d2.job
+    let process = d2.process
+    let nd2 = d2
+    nd2.job = 0u64
+    nd2.process = 0u64
+    client_store(ptr, nd2)
+    if job != 0u64 { let _ = Client.close_handle(job) }
+    if process != 0u64 { let _ = Client.close_handle(process) }
+    client_unlock(ptr)
+}
+
+priv fn client_interrupt_state(ptr: u64, milliseconds: u64) needs { Client, std.Unsafe } {
+    client_lock(ptr)
+    let d = client_load(ptr)
+    if d.call_since != 0u64 && Client.get_tick_count64() - d.call_since >= milliseconds {
+        let nd = d
+        nd.interrupted = 1u32
+        client_store(ptr, nd)
+        if d.job != 0u64 { let _ = Client.terminate_job_object(d.job, 1u32) }
+    }
+    client_unlock(ptr)
+}
+
+priv fn client_abandon_state(ptr: u64) needs { Client, std.Unsafe } {
+    client_lock(ptr)
+    let d = client_load(ptr)
+    let nd = d
+    nd.abandoned = 1u32
+    nd.interrupted = 1u32
+    client_store(ptr, nd)
+    if d.job != 0u64 { let _ = Client.terminate_job_object(d.job, 1u32) }
+    client_unlock(ptr)
+}
+
+priv fn client_program_path(name: str) -> str needs { Client } {
+    let buf = Vec.filled<u16>(32768u64, 0u16)
+    let n = Client.get_module_file_name_w(0u64, mut buf.items.slice_mut(0u64, 32768u64), 32768u32)
+    if n == 0u32 { return name.clone() }
+    let all = buf.view_of()
+    let s = wire.text(all[0u64..n.to_u64()])
+    let cut = -1i64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 92u8 { cut = i.to_i64() }
+        i += 1u64
+    }
+    if cut < 0i64 { return name.clone() }
+    let dir = s[0u64..cut.to_u64() + 1u64].clone()
+    dir.push(name)
+    dir
+}
+
+priv fn client_program_wide(name: str) -> Vec<u16> needs { Client } {
+    wire.wide(client_program_path(name))
+}
+
+priv fn client_let_sandbox_read() -> bool needs { Client } {
+    let sid_text = wire.wide("S-1-15-2-1")
+    let every = 0u64
+    if Client.convert_string_sid_to_sid_w(sid_text.view_of(), mut every) == 0 {
+        return false
+    }
+    let access = ClientExplicitAccessW {
+        access_permissions: CLIENT_GENERIC_READ_EXECUTE,
+        access_mode: 1u32,       // GRANT_ACCESS
+        inheritance: 0u32,       // NO_INHERITANCE
+        trustee: ClientTrusteeW { name: every },  // TRUSTEE_IS_SID == 0, TRUSTEE_IS_UNKNOWN == 0
+    }
+    let entries: [ClientExplicitAccessW; 1] = [access]
+    let names = ["coverslip-decoder.exe", "vcruntime140.dll"]
+    let changed = false
+    for name in names {
+        let path = client_program_wide(name)
+        let before = 0u64
+        let descriptor = 0u64
+        if Client.get_named_security_info_w(path.view_of(), 1u32, 4u32, 0u64, 0u64, mut before, 0u64, mut descriptor) != 0u32 {
+            continue
+        }
+        let allowed = 0u32
+        let trustee = access.trustee
+        let after = 0u64
+        if Client.get_effective_rights_from_acl_w(before, trustee, mut allowed) == 0u32
+            && (allowed & CLIENT_FILE_GENERIC_EXECUTE) != CLIENT_FILE_GENERIC_EXECUTE
+            && Client.set_entries_in_acl_w(1u32, entries[0u64..1u64], before, mut after) == 0u32
+            && Client.set_named_security_info_w(path.view_of(), 1u32, 4u32, 0u64, 0u64, after, 0u64) == 0u32 {
+            changed = true
+        }
+        let _ = Client.local_free(after)
+        let _ = Client.local_free(descriptor)
+    }
+    let _ = Client.local_free(every)
+    changed
+}
+
+priv fn client_make_pipe(child_reads: bool) -> Option<ClientPipe> needs { Client } {
+    let r = 0u64
+    let w = 0u64
+    if Client.create_pipe(mut r, mut w, 0u64, 0u32) == 0 { return .None }
+    let inherit = if child_reads { r } else { w }
+    if Client.set_handle_information(inherit, 1u32, 1u32) == 0 {
+        let _ = Client.close_handle(r)
+        let _ = Client.close_handle(w)
+        return .None
+    }
+    .Some(ClientPipe { read: r, write: w })
+}
+
+priv fn client_launch(exe: [u16], mut cmd: Vec<u16>, startup: ClientStartupInfoExW, mut info: ClientProcessInformation) -> i32 needs { Client } {
+    let len = cmd.len()
+    Client.create_process_w(exe, mut cmd.items.slice_mut(0u64, len), 0u64, 0u64, 1i32, CLIENT_CREATE_FLAGS, 0u64, 0u64, startup, mut info)
+}
+
+priv fn client_start_state(ptr: u64) -> bool needs { Client, std.Unsafe } {
+    client_stop_state(ptr)
+    let name = wire.wide("coverslip.decoder")
+    let raw_sid = 0u64
+    let hr = Client.derive_app_container_sid_from_app_container_name(name.view_of(), mut raw_sid)
+    if hr < 0i32 || raw_sid == 0u64 { return false }
+
+    let p1 = match client_make_pipe(true) {
+        .Some(p) => p,
+        .None => {
+            let _ = Client.free_sid(raw_sid)
+            return false
+        },
+    }
+    let child_in = p1.read
+    let requests = p1.write
+    let p2 = match client_make_pipe(false) {
+        .Some(p) => p,
+        .None => {
+            let _ = Client.close_handle(child_in)
+            let _ = Client.close_handle(requests)
+            let _ = Client.free_sid(raw_sid)
+            return false
+        },
+    }
+    let replies = p2.read
+    let child_out = p2.write
+
+    let heap = Client.get_process_heap()
+    let scratch = Client.heap_alloc(heap, CLIENT_HEAP_ZERO, 256u64)
+    let job = Client.create_job_object_w(0u64, 0u64)
+
+    // Job limits: kill on close, one active process, 2 GiB process memory; all UI
+    // restrictions (including clipboard read/write) blocked.
+    let ok = scratch != 0u64 && job != 0u64
+    if ok {
+        let limits = ClientJobExtendedLimit {
+            limit_flags: CLIENT_JOB_LIMIT_FLAGS,
+            active_process_limit: 1u32,
+            process_memory_limit: CLIENT_MEMORY_LIMIT,
+        }
+        let _ = std.ffi.MutPtr<ClientJobExtendedLimit>.from_raw(scratch).write(limits)
+        let _ = std.ffi.MutPtr<ClientJobUiRestrictions>.from_raw(scratch + 144u64).write(ClientJobUiRestrictions { restrictions: CLIENT_UI_LIMIT_ALL })
+        ok = Client.set_information_job_object(job, 9u32, scratch, 144u32) != 0
+            && Client.set_information_job_object(job, 4u32, scratch + 144u64, 4u32) != 0
+    }
+
+    let attrs = 0u64
+    let attrs_initialized = false
+    let size = 0u64
+    if ok {
+        let _ = Client.initialize_proc_thread_attribute_list(0u64, 5u32, 0u32, mut size)
+        if size == 0u64 { ok = false }
+    }
+    if ok {
+        attrs = Client.heap_alloc(heap, 0u32, size)
+        if attrs == 0u64 || Client.initialize_proc_thread_attribute_list(attrs, 5u32, 0u32, mut size) == 0 {
+            ok = false
+        } else {
+            attrs_initialized = true
+        }
+    }
+    if ok {
+        // Scratch layout after 144: caps @152 (24), handles @176 (16), job @192 (8),
+        // child policy @200 (4), mitigations @208 (8).
+        let caps = ClientSecurityCapabilities { sid: raw_sid }
+        let _ = std.ffi.MutPtr<ClientSecurityCapabilities>.from_raw(scratch + 152u64).write(caps)
+        let _ = std.ffi.MutPtr<u64>.from_raw(scratch + 176u64).write(child_in)
+        let _ = std.ffi.MutPtr<u64>.from_raw(scratch + 184u64).write(child_out)
+        let _ = std.ffi.MutPtr<u64>.from_raw(scratch + 192u64).write(job)
+        let _ = std.ffi.MutPtr<u32>.from_raw(scratch + 200u64).write(1u32)
+        let _ = std.ffi.MutPtr<u64>.from_raw(scratch + 208u64).write(CLIENT_MITIGATIONS)
+        ok = Client.update_proc_thread_attribute(attrs, 0u32, CLIENT_ATTR_SECURITY_CAPABILITIES, scratch + 152u64, 24u64, 0u64, 0u64) != 0
+            && Client.update_proc_thread_attribute(attrs, 0u32, CLIENT_ATTR_HANDLE_LIST, scratch + 176u64, 16u64, 0u64, 0u64) != 0
+            && Client.update_proc_thread_attribute(attrs, 0u32, CLIENT_ATTR_JOB_LIST, scratch + 192u64, 8u64, 0u64, 0u64) != 0
+            && Client.update_proc_thread_attribute(attrs, 0u32, CLIENT_ATTR_CHILD_PROCESS_POLICY, scratch + 200u64, 4u64, 0u64, 0u64) != 0
+            && Client.update_proc_thread_attribute(attrs, 0u32, CLIENT_ATTR_MITIGATION_POLICY, scratch + 208u64, 8u64, 0u64, 0u64) != 0
+    }
+
+    let launched = false
+    let pinfo = ClientProcessInformation {}
+    let exe_str = client_program_path("coverslip-decoder.exe")
+    let exe_wide = wire.wide(exe_str)
+    let command = "\"${exe_str}\" ${child_in} ${child_out}"
+    let cmd_wide = wire.wide(command)
+    let startup = ClientStartupInfoExW {
+        info: ClientStartupInfoW { cb: 112u32 },
+        attr_list: attrs,
+    }
+    if ok {
+        // Inherited: a decoder that cannot load its DLLs must exit instead of waiting
+        // behind an error dialog.
+        let _ = Client.set_error_mode(1u32)
+        let r = client_launch(exe_wide.view_of(), mut cmd_wide, startup, mut pinfo)
+        launched = r != 0
+        if !launched && Client.get_last_error() == 2u32 {
+            // First run: no app-container profile yet.
+            let display = wire.wide("Coverslip decoder")
+            let description = wire.wide("Opens images without access to your files")
+            let created = 0u64
+            let hrc = Client.create_app_container_profile(name.view_of(), display.view_of(), description.view_of(), 0u64, 0u32, mut created)
+            if created != 0u64 { let _ = Client.free_sid(created) }
+            if hrc >= 0i32 {
+                let r2 = client_launch(exe_wide.view_of(), mut cmd_wide, startup, mut pinfo)
+                launched = r2 != 0
+            }
+        }
+    }
+
+    if attrs_initialized { Client.delete_proc_thread_attribute_list(attrs) }
+    if attrs != 0u64 { let _ = Client.heap_free(heap, 0u32, attrs) }
+    if scratch != 0u64 { let _ = Client.heap_free(heap, 0u32, scratch) }
+    let _ = Client.close_handle(child_in)
+    let _ = Client.close_handle(child_out)
+    let _ = Client.free_sid(raw_sid)
+
+    if !launched {
+        if job != 0u64 { let _ = Client.close_handle(job) }
+        let _ = Client.close_handle(requests)
+        let _ = Client.close_handle(replies)
+        return false
+    }
+    let _ = Client.close_handle(pinfo.thread)
+    client_lock(ptr)
+    let d = client_load(ptr)
+    let nd = d
+    nd.process = pinfo.process
+    nd.job = job
+    nd.requests = requests
+    nd.replies = replies
+    client_store(ptr, nd)
+    client_unlock(ptr)
+    true
+}
+
+@overflow(wrap)
+priv fn client_render_bytes(width: u32, height: u32) -> u64 {
+    width.to_u64() * height.to_u64() * 4u64
+}
+
+@overflow(wrap)
+priv fn client_timer_due() -> u64 {
+    0u64 - (CLIENT_CALL_LIMIT_MS + 100u64) * 10000u64
+}
+
+priv fn client_call_io(ptr: u64, mut request: wire.Request, local: u64, access: u32) -> wire.Reply needs { Client, std.Unsafe } {
+    let process = client_state_process(ptr)
+    if process == 0u64 { return wire.Reply { status: CLIENT_CRASHED } }
+    let remote = 0u64
+    if local != 0u64 {
+        if Client.duplicate_handle(CLIENT_CURRENT_PROCESS, local, process, mut remote, access, 0i32, 0u32) == 0 {
+            client_stop_state(ptr)
+            return wire.Reply { status: CLIENT_CRASHED }
+        }
+    }
+    request.handle = remote
+
+    client_lock(ptr)
+    let d = client_load(ptr)
+    let requests = d.requests
+    let replies = d.replies
+    client_unlock(ptr)
+
+    let written = 0u32
+    if Client.write_file(requests, request, 80u32, mut written, 0u64) == 0 || written != 80u32 {
+        client_stop_state(ptr)
+        return wire.Reply { status: CLIENT_CRASHED }
+    }
+    let reply = wire.Reply {}
+    let read = 0u32
+    if Client.read_file(replies, mut reply, 16u32, mut read, 0u64) == 0
+        || read != 16u32 || reply.status > CLIENT_CRASHED {
+        client_stop_state(ptr)
+        return wire.Reply { status: CLIENT_CRASHED }
+    }
+    reply
+}
+
+priv fn client_call(ptr: u64, mut request: wire.Request, local: u64, access: u32) -> wire.Reply needs { Client, std.Unsafe } {
+    if client_state_process(ptr) == 0u64 {
+        if !client_start_state(ptr) { return wire.Reply { status: CLIENT_CRASHED } }
+    }
+
+    client_lock(ptr)
+    let d = client_load(ptr)
+    let timer = d.timer
+    client_unlock(ptr)
+    if timer == 0u64 {
+        let cb = std.ffi.CFn.raw(Client.timer_sym())
+        let created = Client.create_threadpool_timer(cb, ptr, 0u64)
+        if created != 0u64 {
+            client_lock(ptr)
+            let d2 = client_load(ptr)
+            let nd2 = d2
+            nd2.timer = created
+            client_store(ptr, nd2)
+            client_unlock(ptr)
+            timer = created
+        }
+    }
+
+    client_lock(ptr)
+    let d3 = client_load(ptr)
+    if d3.abandoned != 0u32 {
+        client_unlock(ptr)
+        return wire.Reply { status: CLIENT_CRASHED }
+    }
+    let nd3 = d3
+    nd3.interrupted = 0u32
+    nd3.call_since = Client.get_tick_count64()
+    nd3.due = client_timer_due()
+    client_store(ptr, nd3)
+    // Windows copies the deadline synchronously. Keep it locked like the rest of ClientData.
+    if timer != 0u64 { Client.set_threadpool_timer(timer, ptr + 56u64, 0u32, 1000u32) }
+    client_unlock(ptr)
+
+    let reply = client_call_io(ptr, mut request, local, access)
+
+    let timer_now = client_state_timer(ptr)
+    if timer_now != 0u64 {
+        Client.set_threadpool_timer(timer_now, 0u64, 0u32, 0u32)
+    }
+    client_lock(ptr)
+    let d4 = client_load(ptr)
+    let nd4 = d4
+    nd4.call_since = 0u64
+    client_store(ptr, nd4)
+    client_unlock(ptr)
+    reply
+}
+
+priv fn client_state_timer(ptr: u64) -> u64 needs { Client, std.Unsafe } {
+    client_lock(ptr)
+    let d = client_load(ptr)
+    client_unlock(ptr)
+    d.timer
+}
+
+pub fn dec_start(mut d: Decoder) -> bool needs { Client, std.Unsafe } {
+    let ptr = match client_ensure_ptr(mut d) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    client_start_state(ptr)
+}
+
+// Only the owning worker retires an idle process. Leave its synchronized state
+// alive for the UI's interrupt handle; client_call starts the next process lazily.
+fn dec_park(d: Decoder) needs { Client, std.Unsafe } {
+    if client_state_ptr(d) is .Some(ptr) { client_stop_state(ptr) }
+}
+
+pub fn dec_stop(mut d: Decoder) needs { Client, std.Unsafe } {
+    if d.state == 0u64 { return }
+    match client_state_ptr(d) {
+        .Some(ptr) => {
+            client_stop_state(ptr)
+            let timer = client_state_timer(ptr)
+            if timer != 0u64 {
+                Client.set_threadpool_timer(timer, 0u64, 0u32, 0u32)
+                Client.wait_for_threadpool_timer_callbacks(timer, 1i32)
+                Client.close_threadpool_timer(timer)
+                client_lock(ptr)
+                let d2 = client_load(ptr)
+                let nd2 = d2
+                nd2.timer = 0u64
+                client_store(ptr, nd2)
+                client_unlock(ptr)
+            }
+            let _ = Client.heap_free(Client.get_process_heap(), 0u32, ptr)
+        },
+        .None => {},
+    }
+    let _ = std.hot.try_box_drop<ClientAnchor>(d.state)
+    d.state = 0u64
+}
+
+pub fn dec_interrupt(mut d: Decoder, milliseconds: u64) needs { Client, std.Unsafe } {
+    match client_state_ptr(d) {
+        .Some(ptr) => client_interrupt_state(ptr, milliseconds),
+        .None => {},
+    }
+}
+
+pub fn dec_abandon(mut d: Decoder) needs { Client, std.Unsafe } {
+    match client_state_ptr(d) {
+        .Some(ptr) => client_abandon_state(ptr),
+        .None => {},
+    }
+}
+
+pub fn dec_open(mut d: Decoder, path: str) -> wire.Reply needs { Client, std.Unsafe } {
+    let wpath = wire.wide(path)
+    let info = ClientFileAttributeData {}
+    if Client.get_file_attributes_ex_w(wpath.view_of(), 0u32, mut info) == 0 {
+        return wire.Reply { status: CLIENT_IO }
+    }
+    let size = (info.size_high.to_u64() << 32u64) | info.size_low.to_u64()
+    // A virus scanner or browser may still have a new file open for writing, which is
+    // fine if the decoder only copies it.
+    let share = if size <= CLIENT_COPY_FILE_BYTES { 7u32 } else { 5u32 }
+    let file = Client.create_file_w(wpath.view_of(), 0x80000000u32, share, 0u64, 3u32, 0x80u32, 0u64)
+    if file == CLIENT_INVALID_HANDLE { return wire.Reply { status: CLIENT_IO } }
+
+    let ptr = match client_ensure_ptr(mut d) {
+        .Some(p) => p,
+        .None => {
+            let _ = Client.close_handle(file)
+            return wire.Reply { status: CLIENT_CRASHED }
+        },
+    }
+    let reused = client_state_process(ptr) != 0u64
+    let request = wire.Request { op: CLIENT_OP_OPEN }
+    let reply = client_call(ptr, mut request, file, CLIENT_FILE_GENERIC_READ)
+    // The process may have died since the last file. A file that kills a fresh one is
+    // not tried again.
+    if reply.status == CLIENT_CRASHED && reused && !client_state_interrupted(ptr) {
+        reply = client_call(ptr, mut request, file, CLIENT_FILE_GENERIC_READ)
+    }
+    // Or it may not be allowed to read its own files here yet. Checked only after a
+    // failure, to keep starting fast.
+    if reply.status == CLIENT_CRASHED && !client_state_interrupted(ptr) {
+        if client_let_sandbox_read() {
+            reply = client_call(ptr, mut request, file, CLIENT_FILE_GENERIC_READ)
+        }
+    }
+    let _ = Client.close_handle(file)
+    if reply.status == CLIENT_OK && (reply.width == 0u32 || reply.height == 0u32) {
+        return wire.Reply { status: CLIENT_MALFORMED }
+    }
+    if reply.status == CLIENT_OK && std.num.max(reply.width, reply.height) > CLIENT_MAX_SIDE {
+        return wire.Reply { status: CLIENT_TOO_LARGE }
+    }
+    reply
+}
+
+pub fn dec_edit(mut d: Decoder, e: wire.Edit) -> wire.Reply needs { Client, std.Unsafe } {
+    let ptr = match client_ensure_ptr(mut d) {
+        .Some(p) => p,
+        .None => return wire.Reply { status: CLIENT_CRASHED },
+    }
+    let request = wire.Request { op: CLIENT_OP_EDIT, edit: e }
+    client_call(ptr, mut request, 0u64, 0u32)
+}
+
+pub fn dec_next(mut d: Decoder) -> wire.Reply needs { Client, std.Unsafe } {
+    let ptr = match client_ensure_ptr(mut d) {
+        .Some(p) => p,
+        .None => return wire.Reply { status: CLIENT_CRASHED },
+    }
+    let request = wire.Request { op: CLIENT_OP_NEXT }
+    client_call(ptr, mut request, 0u64, 0u32)
+}
+
+pub fn dec_render(mut d: Decoder, width: u32, height: u32, part: wire.Region, draft: bool, background: u32, mut pixels: Pixels) -> wire.Reply needs { Client, std.Unsafe } {
+    let bytes = client_render_bytes(width, height)
+    if bytes == 0u64 || bytes > 0xffffffffu64 { return wire.Reply { status: CLIENT_TOO_LARGE } }
+    let section = Client.create_file_mapping_w(CLIENT_INVALID_HANDLE, 0u64, 4u32, 0u32, bytes.to_u32(), 0u64)
+    if section == 0u64 { return wire.Reply { status: CLIENT_TOO_LARGE } }
+    let ptr = match client_ensure_ptr(mut d) {
+        .Some(p) => p,
+        .None => {
+            let _ = Client.close_handle(section)
+            return wire.Reply { status: CLIENT_CRASHED }
+        },
+    }
+    let request = wire.Request {
+        op: CLIENT_OP_RENDER,
+        width,
+        height,
+        draft: if draft { 1u32 } else { 0u32 },
+        source: part,
+        background,
+    }
+    let reply = client_call(ptr, mut request, section, 2u32)
+    if reply.status != CLIENT_OK {
+        let _ = Client.close_handle(section)
+        return reply
+    }
+    let view = Client.map_view_of_file(section, 4u32, 0u32, 0u32, bytes)
+    let _ = Client.close_handle(section)
+    if view == 0u64 { return wire.Reply { status: CLIENT_TOO_LARGE } }
+    pixels.data = view
+    pixels.width = width
+    pixels.height = height
+    reply
+}
+
+pub fn dec_save(mut d: Decoder, file: u64, part: wire.Region, format: u32, quality: u32) -> wire.Reply needs { Client, std.Unsafe } {
+    let ptr = match client_ensure_ptr(mut d) {
+        .Some(p) => p,
+        .None => return wire.Reply { status: CLIENT_CRASHED },
+    }
+    let request = wire.Request { op: CLIENT_OP_SAVE, source: part, format, quality }
+    client_call(ptr, mut request, file, CLIENT_FILE_GENERIC_WRITE)
+}
+
+pub fn dec_close(mut d: Decoder) needs { Client, std.Unsafe } {
+    match client_state_ptr(d) {
+        .Some(ptr) => {
+            if client_state_process(ptr) != 0u64 {
+                let request = wire.Request { op: CLIENT_OP_CLOSE }
+                let _ = client_call(ptr, mut request, 0u64, 0u32)
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn pixels_free(mut pixels: Pixels) needs { Client, std.Unsafe } {
+    if pixels.data != 0u64 {
+        let _ = Client.unmap_view_of_file(pixels.data)
+    }
+    pixels.data = 0u64
+    pixels.width = 0u32
+    pixels.height = 0u32
+}

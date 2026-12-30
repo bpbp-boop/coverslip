@@ -1,0 +1,6 @@
+// Still-image decoders adapted from Atlesque/Transfuse. See THIRD-PARTY-NOTICES.txt.
+Package {
+    name: "transfuse"
+    caps: [.Scheduler]
+    deps: [Dep { name: "wire" }, Dep { name: "image", source: .Blood }, Dep { name: "color", source: .Blood }]
+}

@@ -1,0 +1,853 @@
+namespace coverslip
+
+// Asynchronous image loader: one worker thread owns the decoder, a shared box carries the requests
+// between it and the UI thread, and a Win32 critical section plus two auto-reset events wake the
+// worker and the caller of a synchronous save or copy.
+
+const LOADER_IDLE_MS: u32 = 2000u32
+const LOADER_DRAFT_PIXELS: u64 = 30000000u64
+const LOADER_WAIT_INFINITE: u32 = 0xFFFFFFFFu32
+const LOADER_WAIT_TIMEOUT: u32 = 258u32
+const LOADER_RESULT_MESSAGE: u32 = 0x8001u32
+const LOADER_INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
+const LOADER_STATUS_OK: u32 = 0u32
+const LOADER_STATUS_IO: u32 = 4u32
+const LOADER_STATUS_CRASHED: u32 = 5u32
+const LOADER_WORK_SAVE: u32 = 1u32
+const LOADER_WORK_COPY: u32 = 2u32
+const LOADER_BACKGROUND: u32 = 28u32
+const LOADER_PNG_FORMAT: u32 = 2u32
+
+@repr(C) @derive(Copy)
+pub struct LoaderRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+extern service LoaderApi {
+    fn create_thread(attrs: u64, stack: u64, start: std.ffi.CFn<fn(u64) -> u32>, param: u64, flags: u32,
+                     mut tid: u32) -> u64 = "CreateThread"
+    fn wait_for_single_object(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn create_event_w(attrs: u64, manual_reset: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(handle: u64) -> i32 = "SetEvent"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    fn initialize_critical_section(cs: u64) = "InitializeCriticalSection"
+    fn enter_critical_section(cs: u64) = "EnterCriticalSection"
+    fn leave_critical_section(cs: u64) = "LeaveCriticalSection"
+    fn delete_critical_section(cs: u64) = "DeleteCriticalSection"
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn get_client_rect(hwnd: u64, mut rect: LoaderRect) -> i32 = "GetClientRect"
+    fn get_temp_path2_w(capacity: u32, @ptr mut buffer: [u16]) -> u32 = "GetTempPath2W"
+    fn get_temp_file_name_w(@ptr folder: [u16], @ptr prefix: [u16], unique: u32, @ptr mut path: [u16]) -> u32 =
+        "GetTempFileNameW"
+    fn create_file_w(@ptr path: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32,
+                     template: u64) -> u64 = "CreateFileW"
+    fn read_file(file: u64, @ptr buffer: Option<[u8]>, count: u32, mut read: u32, overlapped: u64) -> i32 =
+        "ReadFile"
+    fn get_file_size_ex(file: u64, mut size: i64) -> i32 = "GetFileSizeEx"
+    fn set_file_pointer_ex(file: u64, distance: i64, new_position: u64, method: u32) -> i32 = "SetFilePointerEx"
+    @c_symbol("coverslip_loader_thread_proc")
+    fn thread_proc_sym() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+// One result for the UI thread. The caller owns overview/detail and frees unused ones with pixels_free.
+pub struct LoaderResult {
+    pub generation: u64 = 0u64
+    pub opened: bool = false
+    pub edited: bool = false
+    pub status: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub overview: Pixels = Pixels {}
+    pub detail: Pixels = Pixels {}
+    pub r#region: wire.Region = wire.Region {}
+    pub delay_ms: u32 = 0u32
+}
+
+// Empty until loader_start; all fields are handles into state owned by the loader's worker.
+pub struct Loader {
+    state: u64 = 0u64
+    ctx: u64 = 0u64
+    lock: u64 = 0u64
+    jobs_event: u64 = 0u64
+    work_event: u64 = 0u64
+    thread: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct LoaderDetail {
+    pub part: wire.Region = wire.Region {}
+    pub size: wire.Size = wire.Size {}
+}
+
+@derive(std.Default)
+priv struct LoaderJobs {
+    path: Option<str> = .None
+    edit: wire.Edit = wire.Edit {}
+    has_edit: bool = false
+    detail: LoaderDetail = LoaderDetail {}
+    has_detail: bool = false
+    overview: wire.Size = wire.Size {}
+    has_overview: bool = false
+    next_frame: bool = false
+    work: u32 = 0u32
+    work_file: u64 = 0u64
+    work_part: wire.Region = wire.Region {}
+    work_format: u32 = 0u32
+    work_quality: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct LoaderCtx {
+    pub state: u64 = 0u64
+    pub lock: u64 = 0u64
+    pub jobs_event: u64 = 0u64
+    pub work_event: u64 = 0u64
+}
+
+priv struct LoaderState {
+    pub hwnd: u64 = 0u64
+    pub quit: bool = false
+    pub generation: u64 = 0u64
+    pub jobs: LoaderJobs = LoaderJobs {}
+    pub results: std.VecDeque<LoaderResult> = std.VecDeque.new<LoaderResult>()
+    pub decoder: Decoder = Decoder {}
+    pub work_done: bool = false
+    pub work_status: u32 = 0u32
+    pub work_pixels: Pixels = Pixels {}
+    pub work_png: Vec<u8> = []
+}
+
+priv struct LoaderCopy {
+    pub status: u32 = 0u32
+    pub pixels: Pixels = Pixels {}
+    pub png: Vec<u8> = []
+}
+
+priv fn loader_jobs_any(j: LoaderJobs) -> bool {
+    j.path.is_some() || j.has_edit || j.has_detail || j.has_overview || j.next_frame || j.work != 0u32
+}
+
+priv fn loader_decode_hwnd(h: u64, cs: u64) -> u64 needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let r = std.hot.try_with_box<LoaderState, u64>(h) { s => s.hwnd }
+    LoaderApi.leave_critical_section(cs)
+    r ?? 0u64
+}
+
+priv fn loader_state_ready(h: u64, cs: u64) -> (bool, bool) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let r = std.hot.try_with_box<LoaderState, (bool, bool)>(h) { s => (s.quit, loader_jobs_any(s.jobs)) }
+    LoaderApi.leave_critical_section(cs)
+    r ?? (false, false)
+}
+
+priv fn loader_state_ctx(ctx: u64) -> LoaderCtx {
+    std.hot.try_with_box<LoaderCtx, LoaderCtx>(ctx) { c =>
+        LoaderCtx { state: c.state, lock: c.lock, jobs_event: c.jobs_event, work_event: c.work_event }
+    } ?? LoaderCtx {}
+}
+
+priv fn loader_set_hwnd(h: u64, cs: u64, hwnd: u64) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.hwnd = hwnd
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_state_decoder(h: u64, cs: u64) -> Decoder needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let r = std.hot.try_with_box<LoaderState, Decoder>(h) { s => s.decoder }
+    LoaderApi.leave_critical_section(cs)
+    r ?? Decoder {}
+}
+
+priv fn loader_state_set_decoder(h: u64, cs: u64, d: Decoder) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.decoder = d
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_post_load(h: u64, cs: u64, path: str, box: wire.Size) -> u64 needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let out = 0u64
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.jobs = LoaderJobs {}
+            s.jobs.path = .Some(path.clone())
+            s.jobs.has_overview = true
+            s.jobs.overview = box
+            s.generation = s.generation.wrapping_add(1u64)
+            out = s.generation
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+    out
+}
+
+priv fn loader_post_edit(h: u64, cs: u64, e: wire.Edit, box: wire.Size) -> u64 needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let out = 0u64
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.jobs.has_edit = true
+            s.jobs.edit = e
+            s.jobs.has_overview = true
+            s.jobs.overview = box
+            s.jobs.has_detail = false
+            s.jobs.next_frame = false
+            s.generation = s.generation.wrapping_add(1u64)
+            out = s.generation
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+    out
+}
+
+priv fn loader_post_overview(h: u64, cs: u64, size: wire.Size) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.jobs.has_overview = true
+            s.jobs.overview = size
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_post_detail(h: u64, cs: u64, part: wire.Region, size: wire.Size) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.jobs.has_detail = true
+            s.jobs.detail = LoaderDetail { part: part, size: size }
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_post_next(h: u64, cs: u64) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.jobs.next_frame = true
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_post_work(h: u64, cs: u64, kind: u32, file: u64, part: wire.Region, format: u32,
+                         quality: u32) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.jobs.work = kind
+            s.jobs.work_file = file
+            s.jobs.work_part = part
+            s.jobs.work_format = format
+            s.jobs.work_quality = quality
+            s.work_done = false
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_set_quit(h: u64, cs: u64) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.quit = true
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_take_batch(h: u64, cs: u64) -> (bool, u64, LoaderJobs) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let out = (true, 0u64, LoaderJobs {})
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            if !s.quit {
+                let j = std.mem.take(mut s.jobs)
+                out = (false, s.generation, j)
+            }
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+    out
+}
+
+priv fn loader_auto_overview(h: u64, cs: u64, size: wire.Size) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            if s.jobs.path.is_none() && !s.jobs.has_overview {
+                s.jobs.has_overview = true
+                s.jobs.overview = size
+            }
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_push_result(h: u64, cs: u64, move result: LoaderResult) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.results.push_back(move result)
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_pop_result(h: u64, cs: u64) -> Option<LoaderResult> needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let out: Option<LoaderResult> = .None
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            out = s.results.pop_front()
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+    out
+}
+
+priv fn loader_pop_last_result(h: u64, cs: u64) -> Option<LoaderResult> needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let out: Option<LoaderResult> = .None
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            out = s.results.pop_back()
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+    out
+}
+
+priv fn loader_set_work(h: u64, cs: u64, status: u32, pixels: Pixels, move png: Vec<u8>) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            s.work_status = status
+            s.work_pixels = pixels
+            s.work_png = move png
+            s.work_done = true
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+}
+
+priv fn loader_take_work(h: u64, cs: u64) -> (u32, Pixels, Vec<u8>) needs { LoaderApi } {
+    LoaderApi.enter_critical_section(cs)
+    let out = (LOADER_STATUS_CRASHED, Pixels {}, [])
+    match std.hot.try_box_take<LoaderState>(h) {
+        .Some(s) => {
+            let png = std.mem.take(mut s.work_png)
+            out = (s.work_status, s.work_pixels, move png)
+            s.work_pixels = Pixels {}
+            s.work_done = false
+            let _ = std.hot.try_box_put<LoaderState>(h, move s)
+        },
+        .None => {},
+    }
+    LoaderApi.leave_critical_section(cs)
+    out
+}
+
+priv fn loader_pixels_differ(a: Pixels, b: Pixels, bytes: u64) -> bool needs { std.Unsafe } {
+    if bytes == 0u64 || a.data == b.data { return false }
+    if a.data == 0u64 || b.data == 0u64 { return true }
+    let pa = std.ffi.Ptr<u64>.from_raw(a.data)
+    let pb = std.ffi.Ptr<u64>.from_raw(b.data)
+    let words = bytes / 8u64
+    let i = 0u64
+    while i < words {
+        if pa.read_at(i) != pb.read_at(i) { return true }
+        i += 1u64
+    }
+    let tail_at = words * 8u64
+    if bytes - tail_at >= 4u64 {
+        let qa = std.ffi.Ptr<u32>.from_raw(a.data + tail_at)
+        let qb = std.ffi.Ptr<u32>.from_raw(b.data + tail_at)
+        if qa.read() != qb.read() { return true }
+    }
+    false
+}
+
+// Encodes `part` as PNG into a temporary file that deletes itself when closed.
+priv fn loader_encode_to_memory(mut d: Decoder, part: wire.Region) -> Vec<u8> needs { LoaderApi, Client, std.Unsafe } {
+    let folder: [u16; 261] = [0u16; 261]
+    if LoaderApi.get_temp_path2_w(261u32, mut folder[0u64..261u64]) == 0u32 { return [] }
+    let prefix: [u16; 4] = [112u16, 105u16, 99u16, 0u16]
+    let path: [u16; 260] = [0u16; 260]
+    if LoaderApi.get_temp_file_name_w(folder[0u64..261u64], prefix[0u64..4u64], 0u32,
+                                      mut path[0u64..260u64]) == 0u32
+        { return [] }
+    let file = LoaderApi.create_file_w(path[0u64..260u64], 0xC0010000u32, 1u32, 0u64, 3u32, 0x04000100u32, 0u64)
+    if file == LOADER_INVALID_HANDLE || file == 0u64 { return [] }
+    let saved = dec_save(mut d, file, part, LOADER_PNG_FORMAT, 100u32).status == LOADER_STATUS_OK
+    let size: i64 = 0i64
+    let ok = saved && LoaderApi.get_file_size_ex(file, mut size) != 0
+        && size >= 0i64 && size <= 0xFFFFFFFFi64
+    if ok { ok = LoaderApi.set_file_pointer_ex(file, 0i64, 0u64, 0u32) != 0 }
+    let n = if ok { size.to_u64() } else { 0u64 }
+    let bytes: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    if ok && n > 0u64 {
+        let read: u32 = 0u32
+        if LoaderApi.read_file(file, .Some(std.Vec.view_of_mut(mut bytes)), n.to_u32(), mut read, 0u64) == 0
+            || read.to_u64() != n {
+            ok = false
+        }
+    }
+    let _ = LoaderApi.close_handle(file)
+    if ok { bytes } else { [] }
+}
+
+priv fn loader_do_copy(mut d: Decoder, part: wire.Region) -> LoaderCopy needs { LoaderApi, Client, std.Unsafe } {
+    let white = Pixels {}
+    let black = Pixels {}
+    let png: Vec<u8> = []
+    let reply = dec_render(mut d, part.w, part.h, part, false, 255u32, mut white)
+    let status = reply.status
+    let out_status = status
+    if status == LOADER_STATUS_OK {
+        let reply2 = dec_render(mut d, part.w, part.h, part, false, 0u32, mut black)
+        out_status = reply2.status
+        if out_status == LOADER_STATUS_OK {
+            let bytes = part.w.to_u64() * part.h.to_u64() * 4u64
+            if loader_pixels_differ(white, black, bytes) {
+                png = loader_encode_to_memory(mut d, part)
+            }
+        }
+    }
+    pixels_free(mut black)
+    let out_pixels = Pixels {}
+    if out_status != LOADER_STATUS_OK {
+        pixels_free(mut white)
+    } else {
+        out_pixels = white
+    }
+    LoaderCopy { status: out_status, pixels: out_pixels, png: png }
+}
+
+@c_fn("coverslip_loader_thread_proc")
+fn coverslip_loader_thread_proc(ctx: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { LoaderApi, Client } {
+            loader_worker(ctx)
+        }
+    }
+}
+
+priv fn loader_worker(ctx_box: u64) -> u32 needs { LoaderApi, Client, std.Unsafe } {
+    let ctx = loader_state_ctx(ctx_box)
+    let h = ctx.state
+    let cs = ctx.lock
+    let jobs_event = ctx.jobs_event
+    let work_event = ctx.work_event
+
+    let decoder = Decoder {}
+    let active = dec_start(mut decoder)
+    loader_state_set_decoder(h, cs, decoder)
+
+    let path = ""
+    let overview = wire.Size {}
+    let detail: Option<LoaderDetail> = .None
+    let edit: Option<wire.Edit> = .None
+    let file_width = 0u32
+    let file_height = 0u32
+    let width = 0u32
+    let height = 0u32
+    let open = false
+    let animated = false
+
+    while true {
+        let (quit, any) = loader_state_ready(h, cs)
+        if quit { break }
+        if !any {
+            if active && !animated {
+                let woke = LoaderApi.wait_for_single_object(jobs_event, LOADER_IDLE_MS)
+                if woke == LOADER_WAIT_TIMEOUT {
+                    // The viewport lives in the viewer. Release the sandbox, including
+                    // its scheduler, mapped inputs and codec heaps, until the next job.
+                    dec_park(decoder)
+                    active = false
+                    open = false
+                }
+            } else {
+                let _ = LoaderApi.wait_for_single_object(jobs_event, LOADER_WAIT_INFINITE)
+            }
+            continue
+        }
+
+        let (quit, generation, jobs) = loader_take_batch(h, cs)
+        if quit { break }
+        let LoaderJobs {
+            path: job_path, edit: job_edit, has_edit: job_has_edit,
+            detail: job_detail, has_detail: job_has_detail,
+            overview: job_overview, has_overview: job_has_overview,
+            next_frame: job_next_frame,
+            work: job_work, work_file: job_work_file, work_part: job_work_part,
+            work_format: job_work_format, work_quality: job_work_quality,
+        } = jobs
+        let has_path = job_path.is_some()
+        let result = LoaderResult { generation: generation }
+
+        if job_path is .Some(p) {
+            path = p
+            detail = .None
+            edit = .None
+            open = false
+            animated = false
+            file_width = 0u32
+            file_height = 0u32
+        }
+        if job_has_edit { edit = .Some(job_edit) }
+        let set_edit = job_has_edit
+        let has_detail = job_has_detail
+        let has_overview = job_has_overview
+        let overview_box = job_overview
+        let detail_box = job_detail
+
+        if !open {
+            let reply = dec_open(mut decoder, path)
+            active = true
+            loader_state_set_decoder(h, cs, decoder)
+            result.status = reply.status
+            if reply.status == LOADER_STATUS_OK {
+                open = true
+                set_edit = edit.is_some()
+                if reply.width != file_width || reply.height != file_height {
+                    if !has_path {
+                        let rect = LoaderRect {}
+                        let _ = LoaderApi.get_client_rect(loader_decode_hwnd(h, cs), mut rect)
+                        has_overview = true
+                        overview_box = wire.Size { w: rect.right.to_u32(), h: rect.bottom.to_u32() }
+                    }
+                    has_detail = false
+                    detail_box = LoaderDetail {}
+                    edit = .None
+                    set_edit = false
+                    result.opened = true
+                    width = reply.width
+                    file_width = reply.width
+                    height = reply.height
+                    file_height = reply.height
+                }
+            } else {
+                result.opened = true
+            }
+        }
+
+        if open && set_edit {
+            let e = edit ?? wire.Edit {}
+            let reply = dec_edit(mut decoder, e)
+            result.status = reply.status
+            result.edited = job_has_edit
+            if reply.status == LOADER_STATUS_OK {
+                width = e.width
+                height = e.height
+            }
+        }
+
+        if open {
+            if has_overview { overview = wire.fit(width, height, overview_box) }
+            if has_detail {
+                detail = .Some(detail_box)
+            } else if has_path || job_has_edit {
+                detail = .None
+            }
+            if job_next_frame { result.status = dec_next(mut decoder).status }
+            let reply = wire.Reply {}
+            let last_reply = reply
+            if result.status == LOADER_STATUS_OK && (has_overview || job_next_frame) {
+                let draft = (result.opened || result.edited)
+                    && file_width.to_u64() * file_height.to_u64() > LOADER_DRAFT_PIXELS
+                if draft { loader_auto_overview(h, cs, overview) }
+                let source = wire.Region { w: width, h: height }
+                last_reply = dec_render(mut decoder, overview.w, overview.h, source, draft,
+                                        LOADER_BACKGROUND, mut result.overview)
+                result.status = last_reply.status
+            }
+            let have_detail = false
+            let detail_now = LoaderDetail {}
+            if detail is .Some(d) { detail_now = d; have_detail = true }
+            if result.status == LOADER_STATUS_OK && have_detail && (has_detail || job_next_frame) {
+                last_reply = dec_render(mut decoder, detail_now.size.w, detail_now.size.h, detail_now.part,
+                                        false, LOADER_BACKGROUND, mut result.detail)
+                result.r#region = detail_now.part
+                result.status = last_reply.status
+            }
+            if has_overview || has_detail || job_next_frame {
+                result.delay_ms = last_reply.delay_ms
+                animated = last_reply.delay_ms != 0u32
+            }
+            if result.status != LOADER_STATUS_OK {
+                open = false
+                animated = false
+            }
+        }
+
+        if job_work != 0u32 {
+            let work_status = LOADER_STATUS_CRASHED
+            let work_pixels = Pixels {}
+            let work_png: Vec<u8> = []
+            let replaced = result.opened && !has_path
+            if replaced {
+                work_status = LOADER_STATUS_IO
+            } else if open {
+                if job_work == LOADER_WORK_SAVE {
+                    work_status = dec_save(mut decoder, job_work_file, job_work_part,
+                                           job_work_format, job_work_quality).status
+                } else if job_work == LOADER_WORK_COPY {
+                    let copied = loader_do_copy(mut decoder, job_work_part)
+                    work_status = copied.status
+                    work_pixels = copied.pixels
+                    work_png = copied.png
+                }
+            } else {
+                work_status = result.status
+            }
+            dec_close(mut decoder)
+            open = false
+            animated = false
+            loader_set_work(h, cs, work_status, work_pixels, move work_png)
+            let _ = LoaderApi.set_event(work_event)
+        }
+
+        result.width = width
+        result.height = height
+        let hwnd = loader_decode_hwnd(h, cs)
+        loader_push_result(h, cs, move result)
+        if LoaderApi.post_message_w(hwnd, LOADER_RESULT_MESSAGE, 0u64, 0i64) == 0 {
+            match loader_pop_last_result(h, cs) {
+                .Some(r) => {
+                    let dropped = r
+                    if dropped.overview.data != 0u64 { pixels_free(mut dropped.overview) }
+                    if dropped.detail.data != 0u64 { pixels_free(mut dropped.detail) }
+                },
+                .None => {},
+            }
+        }
+    }
+    0u32
+}
+
+pub fn loader_start(mut l: Loader) -> bool needs { LoaderApi } {
+    if l.state != 0u64 { return true }
+    let heap = LoaderApi.get_process_heap()
+    let cs = LoaderApi.heap_alloc(heap, 0u32, 64u64)
+    if cs == 0u64 { return false }
+    LoaderApi.initialize_critical_section(cs)
+    let jobs_event = LoaderApi.create_event_w(0u64, 0i32, 0i32, 0u64)
+    if jobs_event == 0u64 {
+        LoaderApi.delete_critical_section(cs)
+        let _ = LoaderApi.heap_free(heap, 0u32, cs)
+        return false
+    }
+    let work_event = LoaderApi.create_event_w(0u64, 0i32, 0i32, 0u64)
+    if work_event == 0u64 {
+        let _ = LoaderApi.close_handle(jobs_event)
+        LoaderApi.delete_critical_section(cs)
+        let _ = LoaderApi.heap_free(heap, 0u32, cs)
+        return false
+    }
+    let state = match std.hot.try_box_new_shared<LoaderState>(LoaderState {}) {
+        .Ok(x) => x,
+        .Err(_) => {
+            let _ = LoaderApi.close_handle(work_event)
+            let _ = LoaderApi.close_handle(jobs_event)
+            LoaderApi.delete_critical_section(cs)
+            let _ = LoaderApi.heap_free(heap, 0u32, cs)
+            return false
+        },
+    }
+    let ctx = match std.hot.try_box_new_shared<LoaderCtx>(LoaderCtx {
+        state: state, lock: cs, jobs_event: jobs_event, work_event: work_event,
+    }) {
+        .Ok(x) => x,
+        .Err(_) => {
+            let _ = std.hot.try_box_drop<LoaderState>(state)
+            let _ = LoaderApi.close_handle(work_event)
+            let _ = LoaderApi.close_handle(jobs_event)
+            LoaderApi.delete_critical_section(cs)
+            let _ = LoaderApi.heap_free(heap, 0u32, cs)
+            return false
+        },
+    }
+    let tid = 0u32
+    let thread = LoaderApi.create_thread(0u64, 0u64, LoaderApi.thread_proc_sym(), ctx, 0u32, mut tid)
+    if thread == 0u64 {
+        let _ = std.hot.try_box_drop<LoaderCtx>(ctx)
+        let _ = std.hot.try_box_drop<LoaderState>(state)
+        let _ = LoaderApi.close_handle(work_event)
+        let _ = LoaderApi.close_handle(jobs_event)
+        LoaderApi.delete_critical_section(cs)
+        let _ = LoaderApi.heap_free(heap, 0u32, cs)
+        return false
+    }
+    l.state = state
+    l.ctx = ctx
+    l.lock = cs
+    l.jobs_event = jobs_event
+    l.work_event = work_event
+    l.thread = thread
+    true
+}
+
+pub fn loader_attach(mut l: Loader, hwnd: u64) needs { LoaderApi } {
+    if l.state != 0u64 { loader_set_hwnd(l.state, l.lock, hwnd) }
+}
+
+pub fn loader_stop(mut l: Loader) needs { LoaderApi, Client, std.Unsafe } {
+    if l.state == 0u64 { return }
+    loader_set_quit(l.state, l.lock)
+    let _ = LoaderApi.set_event(l.jobs_event)
+    let _ = LoaderApi.set_event(l.work_event)
+    let abandoned = loader_state_decoder(l.state, l.lock)
+    dec_abandon(mut abandoned)
+    let _ = LoaderApi.wait_for_single_object(l.thread, LOADER_WAIT_INFINITE)
+    let _ = LoaderApi.close_handle(l.thread)
+    let stopped = loader_state_decoder(l.state, l.lock)
+    dec_stop(mut stopped)
+    while true {
+        match loader_pop_result(l.state, l.lock) {
+            .Some(r) => {
+                let dropped = r
+                if dropped.overview.data != 0u64 { pixels_free(mut dropped.overview) }
+                if dropped.detail.data != 0u64 { pixels_free(mut dropped.detail) }
+            },
+            .None => break,
+        }
+    }
+    let _ = std.hot.try_box_drop<LoaderState>(l.state)
+    let _ = std.hot.try_box_drop<LoaderCtx>(l.ctx)
+    LoaderApi.delete_critical_section(l.lock)
+    let heap = LoaderApi.get_process_heap()
+    let _ = LoaderApi.heap_free(heap, 0u32, l.lock)
+    let _ = LoaderApi.close_handle(l.jobs_event)
+    let _ = LoaderApi.close_handle(l.work_event)
+    l.state = 0u64
+    l.ctx = 0u64
+    l.lock = 0u64
+    l.jobs_event = 0u64
+    l.work_event = 0u64
+    l.thread = 0u64
+}
+
+pub fn loader_load(mut l: Loader, path: str, box: wire.Size) -> u64 needs { LoaderApi, Client, std.Unsafe } {
+    if l.state == 0u64 { return 0u64 }
+    let generation = loader_post_load(l.state, l.lock, path, box)
+    let _ = LoaderApi.set_event(l.jobs_event)
+    // End a decoder call nobody waits for any more, but not a quick one: starting a process takes a moment too.
+    let d = loader_state_decoder(l.state, l.lock)
+    command_interrupt(mut d)
+    generation
+}
+
+priv fn command_interrupt(mut d: Decoder) needs { Client, std.Unsafe } {
+    dec_interrupt(mut d, 1000u64)
+}
+
+pub fn loader_edit(mut l: Loader, e: wire.Edit, box: wire.Size) -> u64 needs { LoaderApi } {
+    if l.state == 0u64 { return 0u64 }
+    let generation = loader_post_edit(l.state, l.lock, e, box)
+    let _ = LoaderApi.set_event(l.jobs_event)
+    generation
+}
+
+pub fn loader_overview(mut l: Loader, size: wire.Size) needs { LoaderApi } {
+    if l.state == 0u64 { return }
+    loader_post_overview(l.state, l.lock, size)
+    let _ = LoaderApi.set_event(l.jobs_event)
+}
+
+pub fn loader_detail(mut l: Loader, part: wire.Region, size: wire.Size) needs { LoaderApi } {
+    if l.state == 0u64 { return }
+    loader_post_detail(l.state, l.lock, part, size)
+    let _ = LoaderApi.set_event(l.jobs_event)
+}
+
+pub fn loader_next(mut l: Loader) needs { LoaderApi } {
+    if l.state == 0u64 { return }
+    loader_post_next(l.state, l.lock)
+    let _ = LoaderApi.set_event(l.jobs_event)
+}
+
+pub fn loader_save(mut l: Loader, file: u64, part: wire.Region, format: u32,
+                   quality: u32) -> u32 needs { LoaderApi, Client } {
+    if l.state == 0u64 { return LOADER_STATUS_CRASHED }
+    loader_post_work(l.state, l.lock, LOADER_WORK_SAVE, file, part, format, quality)
+    let _ = LoaderApi.set_event(l.jobs_event)
+    if LoaderApi.wait_for_single_object(l.work_event, LOADER_WAIT_INFINITE) != 0u32 {
+        return LOADER_STATUS_CRASHED
+    }
+    let (status, pixels, png) = loader_take_work(l.state, l.lock)
+    let _ = pixels
+    let _ = png
+    status
+}
+
+pub fn loader_copy(mut l: Loader, part: wire.Region, mut pixels: Pixels) -> Vec<u8> needs { LoaderApi, Client, std.Unsafe } {
+    pixels = Pixels {}
+    if l.state == 0u64 { return [] }
+    loader_post_work(l.state, l.lock, LOADER_WORK_COPY, 0u64, part, 0u32, 0u32)
+    let _ = LoaderApi.set_event(l.jobs_event)
+    if LoaderApi.wait_for_single_object(l.work_event, LOADER_WAIT_INFINITE) != 0u32 {
+        return []
+    }
+    let (status, out_pixels, png) = loader_take_work(l.state, l.lock)
+    if status != LOADER_STATUS_OK {
+        if out_pixels.data != 0u64 { pixels_free(mut out_pixels) }
+        return []
+    }
+    pixels = out_pixels
+    png
+}
+
+pub fn loader_result(mut l: Loader) -> Option<LoaderResult> needs { LoaderApi } {
+    if l.state == 0u64 { return .None }
+    loader_pop_result(l.state, l.lock)
+}

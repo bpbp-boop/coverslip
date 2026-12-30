@@ -1,0 +1,273 @@
+namespace coverslip
+
+struct Viewer {
+    v: ViewState = ViewState {}
+    loader: Loader = Loader {}
+    path: str = ""
+    temporary: bool = false
+    generation: u64 = 0
+    history: Vec<wire.Edit> = []
+    current: u64 = 0
+    drag: WindowPoint = WindowPoint {}
+    selecting: bool = false
+    slideshow: bool = false
+    fullscreen: bool = false
+    cloaked: bool = false
+    placement: Placement = Placement {}
+}
+
+priv fn forget_temporary(mut s: Viewer) needs { MainApi } {
+    if s.temporary { let _ = MainApi.delete_file(wire.wide(s.path)) }
+    s.temporary = false
+}
+
+priv fn open_file(mut s: Viewer, path: str, temporary: bool) needs { MainApi, Client, LoaderApi, View, std.Unsafe } {
+    if path != s.path { forget_temporary(mut s) }
+    s.temporary = temporary || s.temporary
+    s.path = path.clone()
+    let _ = MainApi.cancel(s.v.hwnd, FRAME_TIMER)
+    s.generation = loader_load(mut s.loader, path, view_size(s.v.hwnd))
+    // Don't allow an edit intended for the next file to be applied to the previous one.
+    s.history.clear()
+    s.current = 0
+}
+
+priv fn open_or_clear(mut s: Viewer, path: str) needs { MainApi, Client, LoaderApi, View, std.Unsafe } {
+    if path != "" { open_file(mut s, path, false); return }
+    forget_temporary(mut s)
+    s.path = ""
+    s.history.clear()
+    s.generation = 0
+    view_clear(mut s.v)
+    s.v.width = 0
+    s.v.height = 0
+    s.v.status = 0
+    let _ = MainApi.cancel(s.v.hwnd, FRAME_TIMER)
+    let _ = MainApi.title(s.v.hwnd, wire.wide("Coverslip"))
+}
+
+priv fn dirty(s: Viewer) -> bool {
+    s.history.len() > 0 && (s.temporary || s.history[s.current] != s.history[0])
+}
+
+priv fn display_name(s: Viewer) -> str { if s.temporary { "Clipboard" } else { name_of(s.path) } }
+
+priv fn update_title(s: Viewer) needs { MainApi } {
+    let text = if dirty(s) { "*" } else { "" }
+    text.push(display_name(s))
+    if s.v.width != 0 { text.push(" - ${s.v.width} x ${s.v.height}") }
+    let r = s.v.selection
+    if r.w != 0 { text.push(" - selected ${r.w} x ${r.h}") }
+    text.push(" - Coverslip")
+    let _ = MainApi.title(s.v.hwnd, wire.wide(text))
+}
+
+priv fn accept_image(mut s: Viewer, result: LoaderResult) needs { MainApi, View, Client, LoaderApi, std.Unsafe } {
+    let overview = result.overview
+    let detail = result.detail
+    if result.generation != s.generation || (result.status != 0 && !result.opened && s.v.overview.pixels.data != 0) {
+        pixels_free(mut overview)
+        pixels_free(mut detail)
+        return
+    }
+    if result.opened || result.edited || result.status != 0 {
+        view_clear(mut s.v)
+        s.v.status = result.status
+        s.v.width = if result.status == 0 { result.width } else { 0 }
+        s.v.height = if result.status == 0 { result.height } else { 0 }
+        if result.opened {
+            s.history.clear()
+            s.current = 0
+            if result.status == 0 { s.history.push(wire.unedited(result.width, result.height)) }
+        }
+    }
+    if overview.data != 0 {
+        pixels_free(mut s.v.overview.pixels)
+        s.v.overview = Layer { pixels: overview, r#region: wire.Region { w: s.v.width, h: s.v.height } }
+    }
+    if detail.data != 0 && !s.v.fit {
+        pixels_free(mut s.v.detail.pixels)
+        s.v.detail = Layer { pixels: detail, r#region: result.r#region }
+    } else { pixels_free(mut detail) }
+    if result.delay_ms > 0 { let _ = MainApi.timer(s.v.hwnd, FRAME_TIMER, result.delay_ms, 0) }
+    view_changed(mut s.v, mut s.loader)
+    if result.opened {
+        view_paint(s.v, s.path)
+        reveal(mut s)
+        if s.slideshow { let _ = MainApi.timer(s.v.hwnd, SLIDE_TIMER, 5000, 0) }
+    }
+    if result.opened || result.edited { update_title(s) }
+}
+
+priv fn show_edit(mut s: Viewer, index: u64) needs { MainApi, View, LoaderApi, Client, std.Unsafe } {
+    s.current = index
+    let _ = MainApi.cancel(s.v.hwnd, FRAME_TIMER)
+    s.v.selection = wire.Region {}
+    s.generation = loader_edit(mut s.loader, s.history[index], view_size(s.v.hwnd))
+}
+
+priv fn apply_edit(mut s: Viewer, e: wire.Edit) needs { MainApi, View, LoaderApi, Client, std.Unsafe } {
+    if e == s.history[s.current] { return }
+    if !wire.valid_edit(e, s.history[0].width, s.history[0].height) { let _ = MainApi.beep(48); return }
+    s.history.truncate(s.current + 1)
+    s.history.push(e)
+    show_edit(mut s, s.current + 1)
+}
+
+priv fn quality() -> u32 needs { MainApi } {
+    let q = 100u32
+    let n = 4u32
+    if MainApi.read_quality(USER_KEY, wire.wide(SETTINGS_KEY), wire.wide("Quality"), 16, 0, mut q, mut n) != 0 { return 100 }
+    std.num.clamp(q, 1u32, 100u32)
+}
+
+priv fn save_image(mut s: Viewer, ask: bool) -> bool needs { MainApi, View, Files, Dialogs, LoaderApi, Client, std.Unsafe } {
+    let e = s.history[s.current]
+    let original = s.history[0]
+    let format = save_format(s.path)
+    // A WebP or TIFF can contain more frames than the one being saved.
+    let choice = if ask || s.temporary || format == 0 || format == 3 || format == 4 {
+        let path = if s.temporary { "" } else { s.path.clone() }
+        let picked = ask_save(s.v.hwnd, path, quality())
+        if picked.path == "" { return false }
+        if picked.format == 1 {
+            let q = picked.quality
+            let _ = MainApi.write_quality(USER_KEY, wire.wide(SETTINGS_KEY), wire.wide("Quality"), 4, mut q, 4)
+        }
+        picked
+    } else {
+        let only_turned = e == wire.turned(original, original.width, original.height, e.orientation)
+        SaveChoice { path: s.path.clone(), format, quality: if only_turned { 100 } else { quality() } }
+    }
+    let cursor = MainApi.set_cursor(MainApi.cursor(0, 32514))
+    let output = new_output(choice.path)
+    let part = wire.Region { w: e.width, h: e.height }
+    let saved = output.file != 0 && finish_output(output, choice.path,
+        loader_save(mut s.loader, output.file, part, choice.format, choice.quality) == 0)
+    let _ = MainApi.set_cursor(cursor)
+    if !saved {
+        let _ = MainApi.message(s.v.hwnd, wire.wide("Couldn't save ${choice.path}"), wire.wide("Coverslip"), 16)
+        return false
+    }
+    open_file(mut s, choice.path, false)
+    true
+}
+
+priv fn may_leave(mut s: Viewer) -> bool needs { MainApi, View, Files, Dialogs, LoaderApi, Client, std.Unsafe } {
+    if !dirty(s) { return true }
+    match ask_unsaved(s.v.hwnd, display_name(s)) {
+        1 => save_image(mut s, false),
+        2 => true,
+        _ => false,
+    }
+}
+
+priv fn copy_selection(mut s: Viewer) needs { MainApi, Clipboard, Client, LoaderApi, std.Unsafe } {
+    let e = s.history[s.current]
+    let part = if s.v.selection.w > 0 { s.v.selection } else { wire.Region { w: e.width, h: e.height } }
+    let cursor = MainApi.set_cursor(MainApi.cursor(0, 32514))
+    let p = Pixels {}
+    let png = loader_copy(mut s.loader, part, mut p)
+    if p.data == 0 || !copy_image(s.v.hwnd, p.data, part.w, part.h, png) { let _ = MainApi.beep(48) }
+    pixels_free(mut p)
+    let _ = MainApi.set_cursor(cursor)
+}
+
+// Stable menu IDs are also used by the keyboard. The menu is built only on right click.
+const OPEN: u32 = 1
+const SAVE: u32 = 2
+const SAVE_AS: u32 = 3
+const COPY: u32 = 4
+const PASTE: u32 = 5
+const UNDO: u32 = 6
+const REDO: u32 = 7
+const CROP: u32 = 8
+const RESIZE: u32 = 9
+const SELECT_ALL: u32 = 10
+const LEFT: u32 = 11
+const RIGHT: u32 = 12
+const FLIP_H: u32 = 13
+const FLIP_V: u32 = 14
+const PREVIOUS: u32 = 15
+const NEXT: u32 = 16
+const ACTUAL: u32 = 17
+const FIT: u32 = 18
+const FULL: u32 = 19
+const DELETE: u32 = 20
+const RELOAD: u32 = 21
+const EXIT: u32 = 22
+const THUMBNAILS: u32 = 23
+const BATCH: u32 = 24
+const SLIDES: u32 = 25
+const ZOOM_IN: u32 = 26
+const ZOOM_OUT: u32 = 27
+const DESELECT: u32 = 28
+
+priv fn enabled(s: Viewer, id: u32) -> bool needs { Clipboard, std.Unsafe } {
+    if id == 0 { return false }
+    if id == OPEN || id == FULL || id == EXIT || id == BATCH { return true }
+    if id == PASTE { return can_paste() }
+    if id == RELOAD { return s.path != "" }
+    if id == PREVIOUS || id == NEXT || id == DELETE || id == THUMBNAILS || id == SLIDES { return s.path != "" && !s.temporary }
+    if s.history.len() == 0 { return false }
+    if id == UNDO { return s.current > 0 }
+    if id == REDO { return s.current + 1 < s.history.len() }
+    if id == CROP { return s.v.selection.w != 0 }
+    if id == SAVE { return dirty(s) }
+    true
+}
+
+priv fn command(mut s: Viewer, id: u32) needs { MainApi, Files, Dialogs, Clipboard, Batch, Thumbs, View, LoaderApi, Client, std.Unsafe } {
+    if !enabled(s, id) { return }
+    let hwnd = s.v.hwnd
+    if id == OPEN {
+        let path = pick_image(hwnd)
+        if path != "" && may_leave(mut s) { open_file(mut s, path, false) }
+    } else if id == SAVE || id == SAVE_AS { let _ = save_image(mut s, id == SAVE_AS) }
+    else if id == COPY { copy_selection(mut s) }
+    else if id == PASTE {
+        if !may_leave(mut s) { return }
+        let temporary = false
+        let path = paste_image(hwnd, mut temporary)
+        if path != "" { open_file(mut s, path, temporary) } else { let _ = MainApi.beep(48) }
+    } else if id == UNDO { show_edit(mut s, s.current - 1) }
+    else if id == REDO { show_edit(mut s, s.current + 1) }
+    else if id == CROP { apply_edit(mut s, wire.cropped(s.history[s.current], s.v.selection)) }
+    else if id == RESIZE {
+        let e = s.history[s.current]
+        let size = ask_size(hwnd, wire.Size { w: e.width, h: e.height })
+        if size.w > 0 { apply_edit(mut s, wire.resized(e, size.w, size.h)) }
+    } else if id == SELECT_ALL || id == DESELECT {
+        s.v.selection = if id == SELECT_ALL { wire.Region { w: s.v.width, h: s.v.height } } else { wire.Region {} }
+        let _ = MainApi.invalidate(hwnd, 0, 0)
+        update_title(s)
+    } else if id >= LEFT && id <= FLIP_V {
+        let codes = [8u32, 6, 2, 4]
+        let original = s.history[0]
+        let e = wire.turned(s.history[s.current], original.width, original.height, codes[(id - LEFT).to_u64()])
+        apply_edit(mut s, e)
+    } else if id == PREVIOUS || id == NEXT {
+        let next = neighbour(s.path, if id == PREVIOUS { -1i32 } else { 1i32 })
+        if next != "" && may_leave(mut s) { open_file(mut s, next, false) }
+        else if s.slideshow { toggle_slides(mut s) }
+    } else if id == ACTUAL || id == FIT || id == ZOOM_IN || id == ZOOM_OUT {
+        let c = view_size(hwnd)
+        let factor: f64 = if id == ACTUAL { -1.0 } else if id == FIT { 0.0 } else if id == ZOOM_IN { 1.25 } else { 0.8 }
+        view_zoom(mut s.v, mut s.loader, factor, (c.w / 2).to_i32(), (c.h / 2).to_i32())
+    } else if id == FULL { toggle_fullscreen(mut s) }
+    else if id == DELETE {
+        let next = neighbour(s.path, 1)
+        if recycle(hwnd, s.path) { open_or_clear(mut s, next) }
+    } else if id == RELOAD {
+        if may_leave(mut s) { let path = s.path.clone(); open_file(mut s, path, false) }
+    } else if id == EXIT { let _ = MainApi.post(hwnd, 16, 0, 0) }
+    else if id == THUMBNAILS {
+        if s.slideshow { toggle_slides(mut s) }
+        let path = show_thumbnails(hwnd, s.path)
+        if path != "" && path != s.path && may_leave(mut s) { open_file(mut s, path, false) }
+    } else if id == BATCH {
+        if !may_leave(mut s) { return }
+        let path = if s.temporary { "" } else { s.path.clone() }
+        if show_batch(hwnd, path) && path != "" && !exists(path) { open_or_clear(mut s, neighbour(path, 1)) }
+    } else if id == SLIDES { toggle_slides(mut s) }
+}

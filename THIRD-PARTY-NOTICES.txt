@@ -2,6 +2,81 @@ Coverslip contains the software below. It also comes with vcruntime140.dll, part
 (c) Microsoft Corporation, distributed under the Visual Studio license terms.
 
 ================================================================================
+HEIC, AVIF and camera RAW: Transfuse (https://github.com/atlesque/transfuse)
+adapted from 3dce78a58e87a1e5ddcc498d5dc1843668834f8e
+================================================================================
+
+MIT License
+
+Copyright (c) 2026 Atlesque
+Color transfer code from jxl-oxide: Copyright (c) Wonwoo Choi and the contributors to jxl-oxide
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Camera formats and tables based on dcraw, copyright 1997-2018 Dave Coffin.
+No restricted Foveon processing functions are used.
+
+AV1 transforms adapted via rav1d from dav1d. BSD 2-Clause License.
+Copyright © 2018-2019, VideoLAN and dav1d authors.
+Copyright © 2023-2024, VideoLAN, dav1d authors, and Internet Security Research Group.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+AV1 normative numeric tables: https://github.com/AOMediaCodec/av1-spec
+Copyright 2018, The Alliance for Open Media
+
+Licensing information is available at <http://aomedia.org/license/>
+
+The MATERIALS ARE PROVIDED "AS IS." The Alliance for Open Media, its members,
+and its contributors expressly disclaim any warranties (express, implied, or
+otherwise), including implied warranties of merchantability, non-infringement,
+fitness for a particular purpose, or title, related to the materials. The
+entire risk as to implementing or otherwise using the materials is assumed by
+the implementer and user. IN NO EVENT WILL THE ALLIANCE FOR OPEN MEDIA, ITS
+MEMBERS, OR CONTRIBUTORS BE LIABLE TO ANY OTHER PARTY FOR LOST PROFITS OR ANY
+FORM OF INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES OF ANY
+CHARACTER FROM ANY CAUSES OF ACTION OF ANY KIND WITH RESPECT TO THIS
+DELIVERABLE OR ITS GOVERNING AGREEMENT, WHETHER BASED ON BREACH OF CONTRACT,
+TORT (INCLUDING NEGLIGENCE), OR OTHERWISE, AND WHETHER OR NOT THE OTHER MEMBER
+HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
 jxl.blood 0.35.1, JPEG XL decoding (https://github.com/jfalava/jxl.blood)
 ================================================================================
 

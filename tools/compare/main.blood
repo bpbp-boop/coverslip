@@ -1,0 +1,121 @@
+namespace compare
+
+// Developer benchmark for trusted photos, not a viewer. No fallback between the two paths.
+// Time the same in-memory bytes to a newly allocated straight RGBA frame, including conversion.
+@repr(C) @derive(Copy)
+struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+const FACTORY: Guid = Guid { a: 0x317d06e8, b: 0x5f24, c: 0x433d, d: [0xbd,0xf7,0x79,0xce,0x68,0xd8,0xab,0xc2] }
+const IID: Guid = Guid { a: 0xec5ec8a9, b: 0xc395, c: 0x4314, d: [0x9c,0x77,0x54,0xd7,0xa9,0x35,0xff,0x70] }
+const RGBA: Guid = Guid { a: 0xf5c7ad2d, b: 0x6a8d, c: 0x43dd, d: [0xa7,0xa8,0xa2,0x99,0x35,0x26,0x1a,0xe9] }
+
+extern service Wic {
+    fn init(p: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn uninit() = "CoUninitialize"
+    fn create(cls: Guid, outer: u64, mode: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn convert(fmt: Guid, frame: u64, mut src: u64) -> i32 = "WICConvertBitmapSource"
+    @indirect fn release(fp: u64, obj: u64) -> u32
+    @indirect fn stream(fp: u64, factory: u64, mut out: u64) -> i32
+    @indirect fn buffer(fp: u64, stream: u64, @ptr bytes: [u8], length: u32) -> i32
+    @indirect fn decoder(fp: u64, factory: u64, stream: u64, vendor: u64, flags: u32, mut out: u64) -> i32
+    @indirect fn frame(fp: u64, decoder: u64, index: u32, mut out: u64) -> i32
+    @indirect fn size(fp: u64, src: u64, mut w: u32, mut h: u32) -> i32
+    @indirect fn pixels(fp: u64, src: u64, rect: u64, stride: u32, n: u32, @ptr mut buf: [u8]) -> i32
+}
+
+fn slot(obj: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr<u64>.from_raw(obj).read()
+    std.ffi.Ptr<u64>.from_raw(table).read_at(n)
+}
+fn release(obj: u64) needs { Wic, std.Unsafe } { let _ = Wic.release(slot(obj, 2), obj) }
+
+fn windows(factory: u64, bytes: [u8]) -> Option<image.Image> needs { Wic, std.Unsafe } {
+    let stream = 0u64
+    if bytes.len() > 0xffffffff || Wic.stream(slot(factory, 14), factory, mut stream) < 0 { return .None }
+    defer { release(stream) }
+    if Wic.buffer(slot(stream, 16), stream, bytes, bytes.len().to_u32()) < 0 { return .None }
+    let decoder = 0u64
+    if Wic.decoder(slot(factory, 4), factory, stream, 0, 0, mut decoder) < 0 { return .None }
+    defer { release(decoder) }
+    let frame = 0u64
+    if Wic.frame(slot(decoder, 13), decoder, 0, mut frame) < 0 { return .None }
+    defer { release(frame) }
+    let source = 0u64
+    if Wic.convert(RGBA, frame, mut source) < 0 { return .None }
+    defer { release(source) }
+    let (w, h) = (0u32, 0u32)
+    if Wic.size(slot(source, 3), source, mut w, mut h) < 0 { return .None }
+    let n = w.to_u64() * h.to_u64()
+    if n == 0 || n > image.MAX_RASTER_PIXELS { return .None }
+    let rgba = Vec.filled(n * 4, 0u8)
+    if Wic.pixels(slot(source, 7), source, 0, w * 4, (n * 4).to_u32(), mut rgba.view_of_mut()) < 0 { return .None }
+    .Some(image.Image { w, h, pixels: move rgba })
+}
+
+fn difference(a: image.Image, b: image.Image) -> str {
+    if a.w != b.w || a.h != b.h { return "size mismatch: WIC ${b.w}x${b.h}" }
+    let total = 0u64
+    let alpha = 0u64
+    for i in 0..a.pixels.len() {
+        let x = a.pixels[i].to_u64()
+        let y = b.pixels[i].to_u64()
+        if i % 4 != 3 { total += std.num.max(x, y) - std.num.min(x, y) }
+        else if x != y { alpha += 1 }
+    }
+    let error = total * 100 / (a.pixels.len() / 4 * 3)
+    "RGB MAE ${error / 100}.${error / 10 % 10}${error % 10}/255; $alpha alpha mismatches"
+}
+
+fn median(mut times: Vec<f64>) -> str {
+    if times.len() != 3 { return "unavailable" }
+    std.perf.stats.sort_f64(mut times)
+    let us = times[1].to_u64() / 1000
+    "${us / 1000}.${us / 100 % 10}${us / 10 % 10} ms"
+}
+
+fn compare_one(factory: u64, bytes: [u8]) -> str needs { std.tasks.Tasks, Wic, std.Unsafe } {
+    let blood: Vec<f64> = []
+    let wic: Vec<f64> = []
+    let info = "Blood unavailable"
+    for pass in 0..4u64 {
+        let a: Option<image.Image> = .None
+        let b: Option<image.Image> = .None
+        for side in 0..2u64 {
+            if (side + pass) % 2 == 0 {
+                let start = std.perf.now_ns()
+                a = transfuse.decode_photo(bytes)
+                let elapsed = std.perf.now_ns() - start
+                if pass > 0 && a.is_some() { blood.push(elapsed.to_f64()) }
+            } else {
+                let start = std.perf.now_ns()
+                b = windows(factory, bytes)
+                let elapsed = std.perf.now_ns() - start
+                if pass > 0 && b.is_some() { wic.push(elapsed.to_f64()) }
+            }
+        }
+        if pass == 3 && a is .Some(left) {
+            info = "${left.w}x${left.h}"
+            if b is .Some(right) { info.push("; "); info.push(difference(left, right)) }
+        }
+    }
+    let native = median(mut blood)
+    let system = median(mut wic)
+    "Blood $native; WIC $system; $info"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.Unsafe } {
+        provide { Wic, std.tasks.PoolTasks } {
+            if Wic.init(0, 0) < 0 { return 1 }
+            defer { Wic.uninit() }
+            let factory = 0u64
+            if Wic.create(FACTORY, 0, 1, IID, mut factory) < 0 { return 1 }
+            defer { release(factory) }
+            for file in std.os.args() {
+                let bytes = std.sys.Fs.read(file)?
+                let result = compare_one(factory, bytes)
+                std.sys.Stdio.write_out("$file: $result\n")?
+            }
+            0
+        }
+    }
+}

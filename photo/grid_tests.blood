@@ -1,0 +1,70 @@
+namespace transfuse
+
+// Four distinct tiles, with a partial last column and row. Chroma interpolation must see
+// across the seams. Starting every segment at x=0 leaves most of the output untouched.
+priv fn patch(w: u64, h: u64, x0: u64, y0: u64) -> Planes {
+    let p = Planes { w, h, depth: 8, chroma: 1, full: true, matrix: 1, primaries: 1, luma: [], cb: [], cr: [] }
+    for y in 0..h {
+        for x in 0..w {
+            p.luma.push((32 + 4 * (x + x0) + 3 * (y + y0)).to_u16())
+            if x % 2 == 0 && y % 2 == 0 {
+                p.cb.push((95 + x + x0).to_u16())
+                p.cr.push((120 + y + y0).to_u16())
+            }
+        }
+    }
+    p
+}
+
+test "HEIF tile columns and partial edges match a contiguous 4:2:0 photo" {
+    let tiles = [patch(16, 8, 0, 0), patch(16, 8, 16, 0), patch(16, 8, 0, 8), patch(16, 8, 16, 8)]
+    let grid = check_grid(Grid { rows: 2, cols: 2, w: 29, h: 15 }, tiles)?
+    let single = patch(grid.w, grid.h, 0, 0)
+    let paint = paint_of(single, false)
+    // Both paint paths leave the alpha channel to the optional auxiliary image.
+    let expected = Vec.filled(grid.w * grid.h * 4, 255u8)
+    let actual = Vec.filled(expected.len(), 255u8)
+    provide { std.tasks.Tasks.Deterministic } {
+        paint_single(mut expected, single, paint, Tables {})?
+        paint_grid(mut actual, tiles, grid, paint, Tables {})?
+    }
+    assert actual[0] != 255
+    assert std.bytes.eq(expected, actual)
+}
+
+test "a HEIF aperture after rotation or reflection crops the visible coordinates" {
+    // 3 by 3 pixels centred one pixel to the right and one up.
+    let clap: [u8; 32] = [
+        0,0,0,3, 0,0,0,1, 0,0,0,3, 0,0,0,1,
+        0,0,0,1, 0,0,0,1, 255,255,255,255, 0,0,0,1
+    ]
+    let pixels: Vec<u8> = []
+    for i in 0..63u64 { pixels.push_u32_le(i.to_u32()) }
+    let img = image.Image { w: 9, h: 7, pixels: move pixels }
+    for way in 1u32..=8u32 {
+        let full = upright(img.clone(), way.to_u64())
+        let cropped = clipped(img.clone(), clap, way)
+        let got = upright(move cropped, way.to_u64())
+        assert got.w == 3 && got.h == 3
+        let w = full.w.to_u64()
+        let start = (full.h.to_u64() / 2 - 2) * w + w / 2
+        for y in 0..3u64 {
+            let at = (start + y * w) * 4
+            assert std.bytes.eq(full.pixels[at..at + 12], got.pixels[y * 12..y * 12 + 12])
+        }
+    }
+}
+
+test "HEIF rotations and mirrors preserve RGBA across partial cache tiles" {
+    let pixels: Vec<u8> = []
+    for i in 0..37 * 35u64 { pixels.push_u32_le((i * 3982217 % 4294967296).to_u32()) }
+    let img = image.Image { w: 37, h: 35, pixels: move pixels }
+    provide { std.tasks.Tasks.Deterministic } {
+        for way in 1..9u64 {
+            let expected = upright(img.clone(), way)
+            let actual = turned(img.clone(), way)
+            assert expected.w == actual.w && expected.h == actual.h
+            assert std.bytes.eq(expected.pixels, actual.pixels)
+        }
+    }
+}

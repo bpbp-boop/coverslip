@@ -1,0 +1,304 @@
+namespace coverslip_codec
+
+// Lossless JPEG turn wrapper. The DCT-domain rotation itself lives in
+// lossless.blood (turn_jpeg); this file validates and patches EXIF in the result and writes the file.
+
+@derive(Copy)
+priv struct TurnSlot {
+    found: bool = false
+    at: u64 = 0
+    kind: u16 = 0
+    count: u32 = 0
+}
+
+priv fn turn_read16(data: [u8], at: u64, little: bool) -> u16 {
+    if little { data[at].to_u16() | (data[at + 1].to_u16() << 8u16) } else { (data[at].to_u16() << 8u16) | data[at + 1].to_u16() }
+}
+
+priv fn turn_read32(data: [u8], at: u64, little: bool) -> u32 {
+    if little {
+        data[at].to_u32() | (data[at + 1].to_u32() << 8u32) | (data[at + 2].to_u32() << 16u32)
+            | (data[at + 3].to_u32() << 24u32)
+    } else {
+        (data[at].to_u32() << 24u32) | (data[at + 1].to_u32() << 16u32) | (data[at + 2].to_u32() << 8u32)
+            | data[at + 3].to_u32()
+    }
+}
+
+priv fn turn_write16(mut data: Vec<u8>, at: u64, value: u16, little: bool) {
+    if little {
+        data[at] = value.to_u8()
+        data[at + 1] = (value >> 8u16).to_u8()
+    } else {
+        data[at] = (value >> 8u16).to_u8()
+        data[at + 1] = value.to_u8()
+    }
+}
+
+priv fn turn_write32(mut data: Vec<u8>, at: u64, value: u32, little: bool) {
+    if little {
+        data[at] = value.to_u8()
+        data[at + 1] = (value >> 8u32).to_u8()
+        data[at + 2] = (value >> 16u32).to_u8()
+        data[at + 3] = (value >> 24u32).to_u8()
+    } else {
+        data[at] = (value >> 24u32).to_u8()
+        data[at + 1] = (value >> 16u32).to_u8()
+        data[at + 2] = (value >> 8u32).to_u8()
+        data[at + 3] = value.to_u8()
+    }
+}
+
+priv fn turn_type_size(kind: u16) -> u64 {
+    match kind {
+        1 | 2 | 6 | 7 => 1u64,
+        3 | 8 => 2u64,
+        4 | 9 | 11 => 4u64,
+        5 | 10 | 12 => 8u64,
+        _ => 0u64,
+    }
+}
+
+priv fn turn_locate_value(data: [u8], tiff: u64, end: u64, entry: u64, little: bool,
+                          mut slot: TurnSlot) -> bool {
+    if entry + 12 > end { return false }
+    let kind = turn_read16(data, entry + 2, little)
+    let count = turn_read32(data, entry + 4, little)
+    let unit = turn_type_size(kind)
+    if unit == 0 || count == 0 || count.to_u64() > (end - tiff) / unit { return false }
+    let total = unit * count.to_u64()
+    let at = entry + 8
+    if total > 4 {
+        let offset = turn_read32(data, entry + 8, little).to_u64()
+        if offset < 8 || offset > end - tiff { return false }
+        at = tiff + offset
+    }
+    if at + total > end { return false }
+    slot.found = true
+    slot.at = at
+    slot.kind = kind
+    slot.count = count
+    true
+}
+
+priv fn turn_read_slot(data: [u8], slot: TurnSlot, little: bool, mut value: u32) -> bool {
+    if !slot.found { return false }
+    if slot.kind == 3 {
+        value = turn_read16(data, slot.at, little).to_u32()
+        return true
+    }
+    if slot.kind == 4 {
+        value = turn_read32(data, slot.at, little)
+        return true
+    }
+    if slot.kind == 1 {
+        value = data[slot.at].to_u32()
+        return true
+    }
+    false
+}
+
+priv fn turn_write_slot(mut data: Vec<u8>, slot: TurnSlot, little: bool, value: u32) {
+    if slot.kind == 3 {
+        turn_write16(mut data, slot.at, value.to_u16(), little)
+    } else if slot.kind == 4 {
+        turn_write32(mut data, slot.at, value, little)
+    } else if slot.kind == 1 {
+        data[slot.at] = value.to_u8()
+    }
+}
+
+priv fn turn_process_ifd(mut data: Vec<u8>, tiff: u64, end: u64, little: bool, ifd: u64, zero_next: bool,
+                         swap_dims: bool, ifd0: u64, mut exif_ifd: u64) {
+    if ifd + 2 > end { return }
+    let count = turn_read16(data.view_of(), ifd, little).to_u64()
+    if count * 12 + 6 > end - ifd { return }
+    let dim_x = TurnSlot {}
+    let dim_y = TurnSlot {}
+    let i: u64 = 0
+    while i < count {
+        let entry = ifd + 2 + i * 12
+        let tag = turn_read16(data.view_of(), entry, little)
+        if tag == 0x0112 {
+            let slot = TurnSlot {}
+            if turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot) && slot.count >= 1 {
+                turn_write_slot(mut data, slot, little, 1)
+            }
+        } else if tag == 0x8769 && ifd == ifd0 {
+            let slot = TurnSlot {}
+            let offset: u32 = 0
+            if turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot)
+                && turn_read_slot(data.view_of(), slot, little, mut offset)
+                && offset.to_u64() >= 8 && offset.to_u64() < end - tiff {
+                exif_ifd = tiff + offset.to_u64()
+            }
+        } else if tag == 0xA002 {
+            let slot = TurnSlot {}
+            let _ = turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot)
+            dim_x = slot
+        } else if tag == 0xA003 {
+            let slot = TurnSlot {}
+            let _ = turn_locate_value(data.view_of(), tiff, end, entry, little, mut slot)
+            dim_y = slot
+        }
+        i += 1
+    }
+    if swap_dims && dim_x.found && dim_y.found {
+        let x: u32 = 0
+        let y: u32 = 0
+        if turn_read_slot(data.view_of(), dim_x, little, mut x)
+            && turn_read_slot(data.view_of(), dim_y, little, mut y) {
+            turn_write_slot(mut data, dim_x, little, y)
+            turn_write_slot(mut data, dim_y, little, x)
+        }
+    }
+    if zero_next { turn_write32(mut data, ifd + 2 + count * 12, 0, little) }
+}
+
+priv fn turn_patch_exif_segment(mut data: Vec<u8>, payload: u64, end: u64, swap_dims: bool) {
+    if end < payload + 6 { return }
+    if !std.bytes.eq(data[payload..payload + 6], b"Exif\0\0") { return }
+    let tiff = payload + 6
+    if tiff + 8 > end { return }
+    let little = false
+    if data[tiff] == 73u8 && data[tiff + 1] == 73u8 {
+        little = true
+    } else if data[tiff] == 77u8 && data[tiff + 1] == 77u8 {
+        little = false
+    } else {
+        return
+    }
+    if turn_read16(data.view_of(), tiff + 2, little) != 42u16 { return }
+    let ifd0_offset = turn_read32(data.view_of(), tiff + 4, little).to_u64()
+    if ifd0_offset < 8 || ifd0_offset > end - tiff { return }
+    let ifd0 = tiff + ifd0_offset
+    if ifd0 + 2 > end { return }
+    let ifd0_count = turn_read16(data.view_of(), ifd0, little).to_u64()
+    if ifd0_count * 12 + 6 > end - ifd0 { return }
+
+    let exif_ifd: u64 = 0
+    turn_process_ifd(mut data, tiff, end, little, ifd0, true, swap_dims, ifd0, mut exif_ifd)
+    if exif_ifd != 0 && exif_ifd != ifd0 {
+        turn_process_ifd(mut data, tiff, end, little, exif_ifd, false, swap_dims, ifd0, mut exif_ifd)
+    }
+}
+
+priv fn turn_patch_exif(mut jpeg: Vec<u8>, swap_dims: bool) {
+    if jpeg.len() < 4 { return }
+    let at: u64 = 2
+    while at + 4 <= jpeg.len() {
+        if jpeg[at] != 0xFFu8 { return }
+        while at < jpeg.len() && jpeg[at] == 0xFFu8 { at += 1 }
+        if at >= jpeg.len() { return }
+        let marker = jpeg[at]
+        at += 1
+        if marker == 0xD9u8 || marker == 0xDAu8 { return }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
+        if at + 2 > jpeg.len() { return }
+        let len = (jpeg[at].to_u64() * 256u64 + jpeg[at + 1].to_u64())
+        if len < 2 || at + len > jpeg.len() { return }
+        let payload = at + 2
+        let end = at + len
+        if marker == 0xE1u8 && end >= payload + 6 && std.bytes.eq(jpeg[payload..payload + 6], b"Exif\0\0") {
+            turn_patch_exif_segment(mut jpeg, payload, end, swap_dims)
+        }
+        at = end
+    }
+}
+
+priv fn turn_valid_jpeg(data: [u8]) -> bool {
+    if data.len() < 4 || data[0] != 0xFFu8 || data[1] != 0xD8u8 { return false }
+    let at: u64 = 2
+    let saw_sof = false
+    let saw_sos = false
+    let saw_eoi = false
+    while at + 1 < data.len() {
+        if data[at] != 0xFFu8 { return false }
+        while at < data.len() && data[at] == 0xFFu8 { at += 1 }
+        if at >= data.len() { return false }
+        let marker = data[at]
+        at += 1
+        if marker == 0u8 { return false }
+        if marker == 0xD9u8 {
+            saw_eoi = true
+            break
+        }
+        if marker == 0xD8u8 { continue }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { return false }
+        if at + 2 > data.len() { return false }
+        let len = data[at].to_u64() * 256u64 + data[at + 1].to_u64()
+        if len < 2 || at + len > data.len() { return false }
+        if marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8 {
+            if at + 7 >= data.len() { return false }
+            if data[at + 2] != 8u8 { return false }
+            let comps = data[at + 7]
+            if comps != 1u8 && comps != 3u8 { return false }
+            saw_sof = true
+        }
+        if marker == 0xDAu8 {
+            saw_sos = true
+            let p = at + len
+            let found = false
+            while p + 1 < data.len() {
+                if data[p] != 0xFFu8 {
+                    p += 1
+                    continue
+                }
+                let q = p + 1
+                while q < data.len() && data[q] == 0xFFu8 { q += 1 }
+                if q >= data.len() { return false }
+                let code = data[q]
+                if code == 0u8 || (code >= 0xD0u8 && code <= 0xD7u8) {
+                    p = q + 1
+                    continue
+                }
+                at = p
+                found = true
+                break
+            }
+            if !found { return false }
+            continue
+        }
+        at += len
+    }
+    saw_eoi && saw_sof && saw_sos
+}
+
+priv fn turn_write_all(file: u64, bytes: [u8]) -> bool needs { EncodeApi } {
+    if EncodeApi.set_file_pointer_ex(file, 0i64, 0u64, 0u32) == 0i32 { return false }
+    let total: u64 = 0
+    while total < bytes.len() {
+        let left = bytes.len() - total
+        let chunk = if left > 1073741824u64 { 1073741824u64 } else { left }
+        let written: u32 = 0
+        if EncodeApi.write_file(file, bytes[total..total + chunk], chunk.to_u32(), mut written, 0u64) == 0i32 {
+            return false
+        }
+        if written == 0u32 { return false }
+        total += written.to_u64()
+    }
+    true
+}
+
+/// Writes the JPEG in `bytes` turned by EXIF `orientation` into `file` without recompressing it.
+/// Returns false when the JPEG cannot be turned losslessly or the write fails.
+pub fn turn_jpeg_losslessly(wic: u64, bytes: [u8], orientation: u32, file: u64) -> bool needs { EncodeApi } {
+    let _ = wic
+    if bytes.len() == 0 || file == 0u64 || file == 0xffffffffffffffffu64 { return false }
+    if orientation < 1u32 || orientation > 8u32 { return false }
+    if bytes.len() < 2 || bytes[0] != 0xFFu8 || bytes[1] != 0xD8u8 { return false }
+
+    if orientation == 1u32 {
+        let copy = bytes.to_vec()
+        if !turn_valid_jpeg(copy.view_of()) { return false }
+        turn_patch_exif(mut copy, false)
+        return turn_write_all(file, copy.view_of())
+    }
+
+    let output = match try turn_jpeg(bytes, orientation) {
+        .Ok(out) => out,
+        .Err(_) => return false,
+    }
+    turn_patch_exif(mut output, orientation >= 5u32)
+    turn_write_all(file, output.view_of())
+}

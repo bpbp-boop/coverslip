@@ -1,0 +1,10 @@
+Package {
+    name: "bench"
+    version: "0.1.0"
+    entry: "bench.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["*"]
+        windows: Link { libs: ["kernel32", "user32", "gdi32", "dwmapi"] }
+    }
+}

@@ -13,10 +13,10 @@
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- Windows Installer reports Windows 11 as an older version, so ask the registry. -->
-    <Property Id="WINDOWSBUILD">
+    <Property Id="COVERSLIP_OS_BUILD">
       <RegistrySearch Id="WindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" />
     </Property>
-    <Launch Condition="Installed OR WINDOWSBUILD &gt;= 22000" Message="[ProductName] needs Windows 11." />
+    <Launch Condition="Installed OR COVERSLIP_OS_BUILD &gt;= 22000" Message="[ProductName] needs Windows 11." />
 
     <!-- An upgrade asks an open viewer to close, and ends its decoder, which has no window to ask. Without this it would
          do neither, and the old viewer would go on with the new decoder. -->

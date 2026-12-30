@@ -1,0 +1,142 @@
+/// Shared helpers for the still-photo decoders.
+/// Provenance: adapted from Atlesque/Transfuse core (MIT), commit 3dce78a: format.blood, tiff.blood,
+/// font.blood, xls.blood, old_pictures.blood, jxl.blood (Hues), avc_motion.blood, film_mpg.blood.
+namespace transfuse
+
+/// What went wrong, in words a person can act on.
+@derive(Eq, Show)
+pub struct Error { message: str }
+
+/// Reads numbers in either byte order. Past the end everything is zero, so a cut-off file can't trap.
+@derive(Copy)
+struct Ends { big: bool }
+
+const HIGH: Ends = Ends { big: true }
+const LOW: Ends = Ends { big: false }
+
+fn Ends.u16(e: Ends, d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    let (a, b) = (d[at].to_u64(), d[at + 1].to_u64())
+    if e.big { (a << 8) | b } else { (b << 8) | a }
+}
+
+fn Ends.u32(e: Ends, d: [u8], at: u64) -> u64 {
+    let (a, b) = (e.u16(d, at), e.u16(d, at + 2))
+    if e.big { (a << 16) | b } else { (b << 16) | a }
+}
+
+/// Every value of one tag in the directory at `dir`, or nothing.
+fn tag_values(d: [u8], e: Ends, dir: u64, tag: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..e.u16(d, dir) {
+        let at = dir + 2 + i * 12
+        if e.u16(d, at) != tag { continue }
+        let size: u64 = match e.u16(d, at + 2) { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 => 4, _ => return out }
+        let count = std.num.min<u64>(e.u32(d, at + 4), d.len() / size)
+        let from = if count * size <= 4 { at + 8 } else { e.u32(d, at + 8) }
+        for k in 0..count {
+            let p = from + k * size
+            if p + size > d.len() { break }
+            out.push(if size == 1 { d[p].to_u64() } else if size == 2 { e.u16(d, p) } else { e.u32(d, p) })
+        }
+        return out
+    }
+    out
+}
+
+fn tag_value(d: [u8], e: Ends, dir: u64, tag: u64, other: u64) -> u64 {
+    let v = tag_values(d, e, dir, tag)
+    if v.len() > 0 { v[0] } else { other }
+}
+
+/// The way up a TIFF or an EXIF block says its picture goes: 1 to 8, 1 being as stored.
+fn orientation_of(d: [u8]) -> u64 {
+    let e = Ends { big: starts(d, b"MM") }
+    if d.len() < 8 { return 1 }
+    let o = tag_value(d, e, e.u32(d, 4), 274, 1)
+    if o >= 1 && o <= 8 { o } else { 1 }
+}
+
+pub fn starts(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() { return false }
+    for i in 0..magic.len() { if data[i] != magic[i] { return false } }
+    true
+}
+
+/// Refuses sizes that make no sense before room is made for them.
+fn sized(w: u64, h: u64, kind: str) fails { Error } {
+    if w == 0 || h == 0 || w > 1000000 || h > 1000000 { fail Error { message: "This ${kind} is damaged and can't be read." } }
+    if w * h > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${w} × ${h} pixels)." } }
+}
+
+/// Turns or mirrors a picture so that it is stored the way it should be seen.
+fn upright(move src: image.Image, way: u64) -> image.Image {
+    if way < 2 || way > 8 { return src }
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let (nw, nh) = if way >= 5 { (h, w) } else { (w, h) }
+    let px = src.pixels.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(px.len())
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match way {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                _ => (w - 1 - y, x)
+            }
+            let o = (sy * w + sx) * 4
+            out.push(px[o]); out.push(px[o + 1]); out.push(px[o + 2]); out.push(px[o + 3])
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }
+}
+
+/// What the numbers of the finished colours mean. Curves: 0 a power, 1 television, 8 light, 13 sRGB, 16 PQ, 17 cinema, 18 HLG.
+struct Hues { space: u64 = 0, icc: bool = false, curve: u64 = 13, power: f64 = 1.0, white: [f64; 2] = [0.3127, 0.329], inks: [f64; 6] = [0.639998686, 0.330010138, 0.300003784, 0.600003357, 0.150002046, 0.059997204], usual: bool = true }
+
+/// Light to the numbers that the file promises. `nits` is how bright 1 is.
+fn Hues.pack(t: Hues, v: f64, nits: f64) -> f64 {
+    let a = std.f64.abs(v)
+    let o = match t.curve {
+        0 => std.f64.pow(a, t.power)
+        1 => if a < 0.018 { a * 4.5 } else { 1.099 * std.f64.pow(a, 0.45) - 0.099 }
+        16 => { let k = std.f64.pow(a * nits / 10000.0, 0.1593017578125); std.f64.pow((0.8359375 + 18.8515625 * k) / (1.0 + 18.6875 * k), 78.84375) }
+        17 => std.f64.pow(a, 1.0 / 2.6)
+        18 => if a <= 1.0 / 12.0 { std.f64.sqrt(3.0 * a) } else { 0.17883277 * std.f64.ln(12.0 * a - 0.28466892) + 0.55991073 }
+        8 => a
+        _ => if a <= 0.0031308 { a * 12.92 } else { 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055 }
+    }
+    if v < 0.0 { -o } else { o }
+}
+
+/// The numbers of the file to light. White is 1, and light that is brighter than paper is more.
+fn Hues.unpack(t: Hues, v: f64) -> f64 {
+    let a = std.f64.abs(v)
+    let o = match t.curve {
+        0 => std.f64.pow(a, 1.0 / t.power)
+        1 => if a < 0.081 { a / 4.5 } else { std.f64.pow((a + 0.099) / 1.099, 1.0 / 0.45) }
+        16 => { let k = std.f64.pow(a, 1.0 / 78.84375); std.f64.pow(std.f64.max(k - 0.8359375, 0.0) / (18.8515625 - 18.6875 * k), 1.0 / 0.1593017578125) * 10000.0 / 203.0 }
+        17 => std.f64.pow(a, 2.6)
+        18 => (if a <= 0.5 { a * a / 3.0 } else { (std.f64.exp((a - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }) * 3.7743
+        8 => a
+        _ => if a <= 0.04045 { a / 12.92 } else { std.f64.pow((a + 0.055) / 1.055, 2.4) }
+    }
+    if v < 0.0 { -o } else { o }
+}
+
+/// The marks of a block that no picture or slice has yet.
+const AVC_NONE: u64 = 0xffffffff
+/// For a beat whose time nobody told.
+const NOWHEN: i64 = -0x4000000000000000
+
+@inline @overflow(wrap)
+fn avc_dot(v: i32, max: i32) -> u16 { (if v < 0i32 { 0i32 } else if v > max { max } else { v }).to_u16() }
+
+@inline @overflow(wrap)
+fn avc_wrap(v: i32) -> i16 { ((v << 16) >> 16).to_i16() }
+
+@inline
+fn avc_gap(a: i32, b: i32) -> i32 { let d = a - b; if d < 0i32 { -d } else { d } }

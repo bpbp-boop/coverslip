@@ -2,7 +2,6 @@ namespace coverslip_codec
 
 /// Losslessly encodes `pixels` (straight RGBA, exactly w * h * 4 bytes) as WebP and returns an opaque handle
 /// to the encoded bytes, or 0 on failure.
-@export("pic_webp_encode")
 pub fn pic_webp_encode(w: u32, h: u32, pixels: [u8]) -> u64 {
     if w == 0 || h == 0 || w > image.WEBP_MAX_DIMENSION || h > image.WEBP_MAX_DIMENSION { return 0 }
     if pixels.len != w.to_u64() * h.to_u64() * 4 { return 0 }
@@ -17,7 +16,6 @@ pub fn pic_webp_encode(w: u32, h: u32, pixels: [u8]) -> u64 {
 }
 
 /// Size in bytes of the WebP behind `handle`, or 0 when the handle is invalid.
-@export("pic_webp_size")
 pub fn pic_webp_size(handle: u64) -> u64 {
     let size = std.hot.try_with_box<Vec<u8>, u64>(handle) { bytes => bytes.len() }
     match size {
@@ -27,7 +25,6 @@ pub fn pic_webp_size(handle: u64) -> u64 {
 }
 
 /// Copies the encoded WebP into `out`, which must be exactly the size reported by `pic_webp_size`.
-@export("pic_webp_copy")
 pub fn pic_webp_copy(handle: u64, mut out: [u8]) -> i32 {
     let code = std.hot.try_with_box<Vec<u8>, i32>(handle) { bytes =>
         if out.len != bytes.len() {
@@ -43,7 +40,6 @@ pub fn pic_webp_copy(handle: u64, mut out: [u8]) -> i32 {
     }
 }
 
-@export("pic_webp_close")
 pub fn pic_webp_close(handle: u64) {
     let _ = std.hot.try_box_drop<Vec<u8>>(handle)
 }

@@ -1,0 +1,446 @@
+namespace coverslip
+
+// Painting, zoom/viewport math, selection math and decoder layer requests for the viewer.
+// Main owns the window procedure, keyboard/mouse dispatch, title and placement/fullscreen.
+
+const VIEW_BACKGROUND: u32 = 0x1c1c1c
+const VIEW_TEXT: u32 = 0xb0b0b0
+const VIEW_MAX_ZOOM: f64 = 32.0
+const VIEW_PIXELATED_ZOOM: f64 = 2.0
+const VIEW_STATUS_OK: u32 = 0
+
+const VIEW_COLORONCOLOR: i32 = 3
+const VIEW_DIB_RGB_COLORS: u32 = 0
+const VIEW_SRCCOPY: u32 = 0x00cc0020
+const VIEW_TRANSPARENT: i32 = 1
+const VIEW_DT_CENTER: u32 = 0x00000001
+const VIEW_DT_VCENTER: u32 = 0x00000004
+const VIEW_DT_SINGLELINE: u32 = 0x00000020
+const VIEW_SPI_GETNONCLIENTMETRICS: u32 = 0x0029
+const VIEW_WHITE_BRUSH: i32 = 0
+const VIEW_BLACK_BRUSH: i32 = 4
+
+@repr(C) @derive(Copy)
+pub struct ViewRect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+// PAINTSTRUCT, x64 (hdc, fErase, rcPaint, fRestore, fIncUpdate, rgbReserved[32]).
+@repr(C) @derive(Copy)
+pub struct ViewPaintStruct {
+    pub hdc: u64 = 0
+    pub erase: i32 = 0
+    pub paint_left: i32 = 0
+    pub paint_top: i32 = 0
+    pub paint_right: i32 = 0
+    pub paint_bottom: i32 = 0
+    pub restore: i32 = 0
+    pub inc_update: i32 = 0
+    pub reserved: [u8; 32] = [0u8; 32]
+}
+
+// BITMAPINFOHEADER, 40 bytes.
+@repr(C) @derive(Copy)
+pub struct ViewBitmapInfoHeader {
+    pub size: u32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub planes: u16 = 0
+    pub bit_count: u16 = 0
+    pub compression: u32 = 0
+    pub size_image: u32 = 0
+    pub x_pels_per_meter: i32 = 0
+    pub y_pels_per_meter: i32 = 0
+    pub clr_used: u32 = 0
+    pub clr_important: u32 = 0
+}
+
+// LOGFONTW, 92 bytes.
+@repr(C) @derive(Copy)
+pub struct ViewLogFont {
+    pub height: i32 = 0
+    pub width: i32 = 0
+    pub escapement: i32 = 0
+    pub orientation: i32 = 0
+    pub weight: i32 = 0
+    pub italic: u8 = 0
+    pub underline: u8 = 0
+    pub strike_out: u8 = 0
+    pub char_set: u8 = 0
+    pub out_precision: u8 = 0
+    pub clip_precision: u8 = 0
+    pub quality: u8 = 0
+    pub pitch_and_family: u8 = 0
+    pub face_name: [u16; 32] = [0u16; 32]
+}
+
+// NONCLIENTMETRICSW, 504 bytes on x64.
+@repr(C) @derive(Copy)
+pub struct ViewNonClientMetrics {
+    pub cb_size: u32 = 0
+    pub border_width: i32 = 0
+    pub scroll_width: i32 = 0
+    pub scroll_height: i32 = 0
+    pub caption_width: i32 = 0
+    pub caption_height: i32 = 0
+    pub caption_font: ViewLogFont = ViewLogFont {}
+    pub sm_caption_width: i32 = 0
+    pub sm_caption_height: i32 = 0
+    pub sm_caption_font: ViewLogFont = ViewLogFont {}
+    pub menu_width: i32 = 0
+    pub menu_height: i32 = 0
+    pub menu_font: ViewLogFont = ViewLogFont {}
+    pub status_font: ViewLogFont = ViewLogFont {}
+    pub message_font: ViewLogFont = ViewLogFont {}
+    pub padded_border_width: i32 = 0
+}
+
+extern service View {
+    fn begin_paint(hwnd: u64, mut ps: ViewPaintStruct) -> u64 = "BeginPaint"
+    fn end_paint(hwnd: u64, ps: ViewPaintStruct) -> i32 = "EndPaint"
+    fn get_client_rect(hwnd: u64, mut rect: ViewRect) -> i32 = "GetClientRect"
+    fn invalidate_rect(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn create_solid_brush(color: u32) -> u64 = "CreateSolidBrush"
+    fn fill_rect(hdc: u64, rect: ViewRect, brush: u64) -> i32 = "FillRect"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn select_object(hdc: u64, obj: u64) -> u64 = "SelectObject"
+    fn set_stretch_blt_mode(hdc: u64, mode: i32) -> i32 = "SetStretchBltMode"
+    fn stretch_dibits(hdc: u64, x_dest: i32, y_dest: i32, w_dest: i32, h_dest: i32, x_src: i32,
+                      y_src: i32, w_src: i32, h_src: i32, bits: u64, bmi: ViewBitmapInfoHeader,
+                      usage: u32, rop: u32) -> i32 = "StretchDIBits"
+    fn exclude_clip_rect(hdc: u64, left: i32, top: i32, right: i32, bottom: i32) -> i32 = "ExcludeClipRect"
+    fn get_stock_object(index: i32) -> u64 = "GetStockObject"
+    fn set_bk_mode(hdc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn set_text_color(hdc: u64, color: u32) -> u32 = "SetTextColor"
+    fn draw_text_w(hdc: u64, @ptr text: [u16], count: i32, rect: ViewRect, format: u32) -> i32 = "DrawTextW"
+    fn system_parameters_info_for_dpi(action: u32, param: u32, mut pv: ViewNonClientMetrics,
+                                      win_ini: u32, dpi: u32) -> i32 = "SystemParametersInfoForDpi"
+    fn get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn create_font_indirect_w(lf: ViewLogFont) -> u64 = "CreateFontIndirectW"
+}
+
+@derive(Copy)
+pub struct Layer {
+    pub pixels: Pixels = Pixels {}
+    pub r#region: wire.Region = wire.Region {}
+}
+
+@derive(Copy)
+pub struct ViewState {
+    pub hwnd: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub selection: wire.Region = wire.Region {}
+    pub fit: bool = true
+    pub zoom: f64 = 1.0
+    pub pan_x: f64 = 0.0
+    pub pan_y: f64 = 0.0
+    pub overview: Layer = Layer {}
+    pub detail: Layer = Layer {}
+    pub status: u32 = 0
+    // Last detail/overview request: the region and the output size asked of the loader.
+    pub asked_region: wire.Region = wire.Region {}
+    pub asked_w: u32 = 0
+    pub asked_h: u32 = 0
+}
+
+priv struct ViewSpan {
+    from: i32,
+    count: i32,
+    at: i32,
+    length: i32,
+}
+
+pub fn view_size(hwnd: u64) -> wire.Size needs { View } {
+    let rect = ViewRect {}
+    View.get_client_rect(hwnd, mut rect)
+    wire.Size { w: rect.right.to_u32(), h: rect.bottom.to_u32() }
+}
+
+priv fn view_client(hwnd: u64) -> wire.Size needs { View } {
+    view_size(hwnd)
+}
+
+priv fn view_fit_zoom_size(v: ViewState, c: wire.Size) -> f64 {
+    if v.width == 0 || v.height == 0 { return 1.0 }
+    std.num.min(1.0, std.num.min(c.w.to_f64() / v.width.to_f64(), c.h.to_f64() / v.height.to_f64()))
+}
+
+// The zoom currently shown: fit zoom while fitted, otherwise the stored zoom.
+priv fn view_current_zoom(v: ViewState, c: wire.Size) -> f64 {
+    if v.fit { view_fit_zoom_size(v, c) } else { v.zoom }
+}
+
+priv fn view_origin_x(v: ViewState, c: wire.Size, z: f64) -> i32 {
+    std.f64.round((c.w.to_f64() - v.width.to_f64() * z) / 2.0 + v.pan_x).to_i32()
+}
+
+priv fn view_origin_y(v: ViewState, c: wire.Size, z: f64) -> i32 {
+    std.f64.round((c.h.to_f64() - v.height.to_f64() * z) / 2.0 + v.pan_y).to_i32()
+}
+
+priv fn view_round_u32(x: f64) -> u32 {
+    if x <= 0.0 { return 0u32 }
+    x.to_u32()
+}
+
+priv fn view_visible(start: f64, length: f64, pixels: u32, window: u32) -> ViewSpan {
+    let px = pixels.to_f64()
+    let scale = length / px
+    if std.f64.abs(length - px) < 1.0 { scale = 1.0 }
+    let from_f = std.num.clamp(std.f64.floor(-start / scale), 0.0, px)
+    let to_f = std.num.clamp(std.f64.ceil((window.to_f64() - start) / scale), 0.0, px)
+    let from = from_f.to_i32()
+    let to = to_f.to_i32()
+    let at = std.f64.round(start + from.to_f64() * scale).to_i32()
+    let end = std.f64.round(start + to.to_f64() * scale).to_i32()
+    ViewSpan { from, count: to - from, at, length: end - at }
+}
+
+priv fn view_release_layer(mut layer: Layer) needs { Client, std.Unsafe } {
+    if layer.pixels.data != 0 {
+        pixels_free(mut layer.pixels)
+    }
+    layer.pixels = Pixels {}
+    layer.r#region = wire.Region {}
+}
+
+pub fn view_clear(mut v: ViewState) needs { View, Client, std.Unsafe } {
+    view_release_layer(mut v.overview)
+    view_release_layer(mut v.detail)
+    v.selection = wire.Region {}
+    v.fit = true
+    v.pan_x = 0.0
+    v.pan_y = 0.0
+    v.asked_region = wire.Region {}
+    v.asked_w = 0
+    v.asked_h = 0
+    let _ = View.invalidate_rect(v.hwnd, 0u64, 0i32)
+    ()
+}
+
+pub fn view_paint(v: ViewState, path: str) needs { View } {
+    let ps = ViewPaintStruct {}
+    let dc = View.begin_paint(v.hwnd, mut ps)
+    if v.overview.pixels.data != 0 {
+        // Front to back, each clipping what follows: every pixel is painted once, so nothing flickers.
+        view_draw_selection(v, dc)
+        if !v.fit { view_draw_layer(v, dc, v.detail) }
+        view_draw_layer(v, dc, v.overview)
+        view_fill_background(v.hwnd, dc)
+    } else {
+        view_paint_message(v, dc, path)
+    }
+    let _ = View.end_paint(v.hwnd, ps)
+    ()
+}
+
+priv fn view_fill_background(hwnd: u64, dc: u64) needs { View } {
+    let c = ViewRect {}
+    View.get_client_rect(hwnd, mut c)
+    let brush = View.create_solid_brush(VIEW_BACKGROUND)
+    View.fill_rect(dc, c, brush)
+    let _ = View.delete_object(brush)
+    ()
+}
+
+priv fn view_draw_layer(v: ViewState, dc: u64, layer: Layer) needs { View } {
+    if layer.pixels.data == 0 { return }
+    let c = view_client(v.hwnd)
+    let z = view_current_zoom(v, c)
+    let ox = view_origin_x(v, c, z)
+    let oy = view_origin_y(v, c, z)
+    let r = layer.r#region
+    let x = view_visible(ox.to_f64() + r.x.to_f64() * z, r.w.to_f64() * z, layer.pixels.width, c.w)
+    let y = view_visible(oy.to_f64() + r.y.to_f64() * z, r.h.to_f64() * z, layer.pixels.height, c.h)
+    if x.count <= 0 || y.count <= 0 { return }
+    // Start at the first visible row instead of passing one, which GDI counts from the bottom.
+    let rows = layer.pixels.data + y.from.to_u64() * layer.pixels.width.to_u64() * 4u64
+    let info = ViewBitmapInfoHeader {
+        size: 40u32,
+        width: layer.pixels.width.to_i32(),
+        height: -y.count,
+        planes: 1u16,
+        bit_count: 32u16,
+    }
+    View.set_stretch_blt_mode(dc, VIEW_COLORONCOLOR)
+    View.stretch_dibits(dc, x.at, y.at, x.length, y.length, x.from, 0, x.count, y.count, rows, info,
+                        VIEW_DIB_RGB_COLORS, VIEW_SRCCOPY)
+    let _ = View.exclude_clip_rect(dc, x.at, y.at, x.at + x.length, y.at + y.length)
+    ()
+}
+
+// A white outline inside a black one shows up on any picture.
+priv fn view_draw_selection(v: ViewState, dc: u64) needs { View } {
+    if v.selection.w == 0 { return }
+    let c = view_client(v.hwnd)
+    let z = view_current_zoom(v, c)
+    let ox = view_origin_x(v, c, z)
+    let oy = view_origin_y(v, c, z)
+    let s = v.selection
+    let r = ViewRect {
+        left: ox + std.f64.round(s.x.to_f64() * z).to_i32(),
+        top: oy + std.f64.round(s.y.to_f64() * z).to_i32(),
+        right: ox + std.f64.round((s.x + s.w).to_f64() * z).to_i32(),
+        bottom: oy + std.f64.round((s.y + s.h).to_f64() * z).to_i32(),
+    }
+    for pass in 0..2 {
+        let index = if pass == 0 { VIEW_BLACK_BRUSH } else { VIEW_WHITE_BRUSH }
+        let brush = View.get_stock_object(index)
+        let sides = [
+            ViewRect { left: r.left, top: r.top, right: r.right, bottom: r.top + 1 },
+            ViewRect { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom },
+            ViewRect { left: r.left, top: r.top, right: r.left + 1, bottom: r.bottom },
+            ViewRect { left: r.right - 1, top: r.top, right: r.right, bottom: r.bottom },
+        ]
+        for side in sides {
+            View.fill_rect(dc, side, brush)
+            View.exclude_clip_rect(dc, side.left, side.top, side.right, side.bottom)
+        }
+        r.left += 1
+        r.top += 1
+        r.right -= 1
+        r.bottom -= 1
+    }
+}
+
+priv fn view_describe(status: u32) -> str {
+    match status {
+        4u32 => "Can't read this file",
+        2u32 => "This image is damaged",
+        3u32 => "This image is too large",
+        5u32 => "The decoder stopped on this file",
+        _ => "This format isn't supported",
+    }
+}
+
+priv fn view_paint_message(v: ViewState, dc: u64, path: str) needs { View } {
+    view_fill_background(v.hwnd, dc)
+    if path.len > 0 && v.status == VIEW_STATUS_OK { return }  // still loading
+    let c = ViewRect {}
+    View.get_client_rect(v.hwnd, mut c)
+    let metrics = ViewNonClientMetrics { cb_size: std.mem.size_of<ViewNonClientMetrics>().to_u32() }
+    View.system_parameters_info_for_dpi(VIEW_SPI_GETNONCLIENTMETRICS,
+                                        std.mem.size_of<ViewNonClientMetrics>().to_u32(), mut metrics,
+                                        0u32, View.get_dpi_for_window(v.hwnd))
+    let font = View.create_font_indirect_w(metrics.message_font)
+    let old = View.select_object(dc, font)
+    View.set_bk_mode(dc, VIEW_TRANSPARENT)
+    View.set_text_color(dc, VIEW_TEXT)
+    let text = if path.len == 0 { "Drop an image here, or press Ctrl+O" } else { view_describe(v.status) }
+    let wide = wire.wide(text)
+    let _ = View.draw_text_w(dc, wide.view_of(), -1i32, c,
+                             VIEW_DT_CENTER | VIEW_DT_VCENTER | VIEW_DT_SINGLELINE)
+    View.select_object(dc, old)
+    let _ = View.delete_object(font)
+    ()
+}
+
+priv fn view_pixel(at: i32, start: i32, limit: u32, z: f64) -> u32 {
+    let raw = std.f64.round((at.to_i64() - start.to_i64()).to_f64() / z)
+    std.num.clamp(raw, 0.0, limit.to_f64()).to_u32()
+}
+
+pub fn view_select(mut v: ViewState, a: i32, b: i32, x: i32, y: i32) needs { View } {
+    let c = view_client(v.hwnd)
+    let z = view_current_zoom(v, c)
+    let ox = view_origin_x(v, c, z)
+    let oy = view_origin_y(v, c, z)
+    let x1 = view_pixel(std.num.min(a, x), ox, v.width, z)
+    let x2 = view_pixel(std.num.max(a, x), ox, v.width, z)
+    let y1 = view_pixel(std.num.min(b, y), oy, v.height, z)
+    let y2 = view_pixel(std.num.max(b, y), oy, v.height, z)
+    let reg = if x1 < x2 && y1 < y2 {
+        wire.Region { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+    } else {
+        wire.Region {}
+    }
+    if reg == v.selection { return }
+    v.selection = reg
+    let _ = View.invalidate_rect(v.hwnd, 0u64, 0i32)
+    ()
+}
+
+pub fn view_zoom(mut v: ViewState, mut l: Loader, factor: f64, x: i32, y: i32)
+        needs { View, LoaderApi, Client, std.Unsafe } {
+    if v.width == 0 { return }
+    let c = view_client(v.hwnd)
+    let before = view_current_zoom(v, c)
+    let smallest = view_fit_zoom_size(v, c)
+    let target = if factor == 0.0 { 0.0 } else if factor < 0.0 { 1.0 } else { before * factor }
+    let z = std.num.clamp(target, smallest, VIEW_MAX_ZOOM)
+    v.fit = z <= smallest
+    let cx = x.to_f64() - c.w.to_f64() / 2.0
+    let cy = y.to_f64() - c.h.to_f64() / 2.0
+    if before > 0.0 {
+        v.pan_x = cx - (cx - v.pan_x) * z / before
+        v.pan_y = cy - (cy - v.pan_y) * z / before
+    }
+    v.zoom = z
+    view_changed(mut v, mut l)
+}
+
+// Keeps the pan in range, then asks for any pixels this view lacks. Until they arrive, the overview shows.
+pub fn view_changed(mut v: ViewState, mut l: Loader) needs { View, LoaderApi, Client, std.Unsafe } {
+    View.invalidate_rect(v.hwnd, 0u64, 0i32)
+    let c = view_client(v.hwnd)
+    if v.width == 0 || c.w == 0 || c.h == 0 { return }
+    if !v.fit && v.zoom < view_fit_zoom_size(v, c) { v.fit = true }
+    let z = view_current_zoom(v, c)
+    let limit_x = std.num.max(0.0, (v.width.to_f64() * z - c.w.to_f64()) / 2.0)
+    let limit_y = std.num.max(0.0, (v.height.to_f64() * z - c.h.to_f64()) / 2.0)
+    v.pan_x = std.num.clamp(v.pan_x, -limit_x, limit_x)
+    v.pan_y = std.num.clamp(v.pan_y, -limit_y, limit_y)
+
+    if v.fit {
+        view_release_layer(mut v.detail)
+        let size = wire.fit(v.width, v.height, c)
+        let all = wire.Region { x: 0, y: 0, w: v.width, h: v.height }
+        if (size.w != v.overview.pixels.width || size.h != v.overview.pixels.height)
+                && view_ask(mut v, all, size) {
+            loader_overview(mut l, c)
+        }
+        return
+    }
+    let pixelated = z >= VIEW_PIXELATED_ZOOM
+    if pixelated && v.overview.pixels.width == v.width && v.overview.pixels.height == v.height {
+        // Already every pixel.
+        view_release_layer(mut v.detail)
+        v.asked_region = wire.Region {}
+        v.asked_w = 0
+        v.asked_h = 0
+        return
+    }
+    let ox = view_origin_x(v, c, z)
+    let oy = view_origin_y(v, c, z)
+    let left = view_edge(-ox, v.width - 1, z)
+    let top = view_edge(-oy, v.height - 1, z)
+    let right = std.num.max(left + 1, std.num.min(v.width, view_edge(c.w.to_i32() - ox, v.width, z) + 1))
+    let bottom = std.num.max(top + 1, std.num.min(v.height, view_edge(c.h.to_i32() - oy, v.height, z) + 1))
+    let reg = wire.Region { x: left, y: top, w: right - left, h: bottom - top }
+    let scale = if pixelated { 1.0 } else { z }
+    let size = wire.Size {
+        w: std.num.max(1u32, view_round_u32(std.f64.round(reg.w.to_f64() * scale))),
+        h: std.num.max(1u32, view_round_u32(std.f64.round(reg.h.to_f64() * scale))),
+    }
+    if view_ask(mut v, reg, size) {
+        loader_detail(mut l, reg, size)
+    }
+}
+
+priv fn view_edge(at: i32, limit: u32, z: f64) -> u32 {
+    let t = at.to_f64() / z
+    std.num.clamp(t, 0.0, limit.to_f64()).to_u32()
+}
+
+// Returns true when this request differs from the last one made.
+priv fn view_ask(mut v: ViewState, reg: wire.Region, size: wire.Size) -> bool {
+    if reg == v.asked_region && size.w == v.asked_w && size.h == v.asked_h { return false }
+    v.asked_region = reg
+    v.asked_w = size.w
+    v.asked_h = size.h
+    true
+}

@@ -2,7 +2,7 @@ namespace coverslip_codec
 
 // Lossless JPEG DCT-domain rotation/mirroring. Parses baseline and progressive Huffman JPEGs, turns the quantised
 // coefficients without an IDCT, and writes a baseline Huffman JPEG with optimised tables. APPn/COM segments are
-// copied verbatim; the C++ side fixes EXIF in place afterwards.
+// copied verbatim; turn_jpeg_losslessly fixes EXIF in place afterwards.
 
 @derive(Copy, Eq)
 priv enum TurnError { Unsupported, Malformed, TooLarge }
@@ -1462,7 +1462,6 @@ priv fn store_status(status: u32) -> u64 {
     }
 }
 
-@export("pic_jpeg_turn")
 pub fn pic_jpeg_turn(bytes: [u8], orientation: u32) -> u64 {
     let res = try turn_jpeg(bytes, orientation)
     match move res {
@@ -1476,7 +1475,6 @@ pub fn pic_jpeg_turn(bytes: [u8], orientation: u32) -> u64 {
     }
 }
 
-@export("pic_jpeg_turn_status")
 pub fn pic_jpeg_turn_status(handle: u64) -> i32 {
     let status = std.hot.try_with_box<Turned, i32>(handle) { t => t.status.to_i32() }
     match status {
@@ -1485,7 +1483,6 @@ pub fn pic_jpeg_turn_status(handle: u64) -> i32 {
     }
 }
 
-@export("pic_jpeg_turn_size")
 pub fn pic_jpeg_turn_size(handle: u64) -> u64 {
     let size = std.hot.try_with_box<Turned, u64>(handle) { t => t.bytes.len() }
     match size {
@@ -1494,7 +1491,6 @@ pub fn pic_jpeg_turn_size(handle: u64) -> u64 {
     }
 }
 
-@export("pic_jpeg_turn_copy")
 pub fn pic_jpeg_turn_copy(handle: u64, mut out: [u8]) -> i32 {
     let code = std.hot.try_with_box<Turned, i32>(handle) { t =>
         if out.len() != t.bytes.len() {
@@ -1510,7 +1506,6 @@ pub fn pic_jpeg_turn_copy(handle: u64, mut out: [u8]) -> i32 {
     }
 }
 
-@export("pic_jpeg_turn_close")
 pub fn pic_jpeg_turn_close(handle: u64) {
     let _ = std.hot.try_box_drop<Turned>(handle)
 }

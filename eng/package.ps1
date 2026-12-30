@@ -7,19 +7,20 @@ $payload = Join-Path $build 'payload'
 $dist = Join-Path $root 'dist'
 Remove-Item $payload, $dist -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $payload, $dist | Out-Null
-Copy-Item "$build\coverslip.exe", "$build\coverslip-decoder.exe", "$build\pic.dll", "$build\vcruntime140.dll" $payload
+Copy-Item "$build\coverslip.exe", "$build\coverslip-decoder.exe", "$build\vcruntime140.dll" $payload
 Copy-Item "$root\LICENSE" "$payload\LICENSE.txt"
 Copy-Item "$root\THIRD-PARTY-NOTICES.txt" $payload
 
 # The file types to register come from the viewer's own list, so the two can't drift apart.
-$source = Get-Content "$root\app\files.cpp" -Raw
-if ($source -notmatch '(?s)kExtensions\[\] = \{(.*?)\};') { throw 'No kExtensions in app\files.cpp.' }
-$extensions = [regex]::Matches($Matches[1], 'L"(\w+)"') | ForEach-Object { $_.Groups[1].Value }
+$source = Get-Content "$root\app\files.blood" -Raw
+if ($source -notmatch '(?s)const EXTENSIONS:[^\n]*?=\s*\[(.*?)\]') { throw 'No EXTENSIONS in app\files.blood.' }
+$extensions = [regex]::Matches($Matches[1], '"(\w+)"') | ForEach-Object { $_.Groups[1].Value }
 if ($extensions.Count -lt 20) { throw "Only $($extensions.Count) file types found." }
 $values = foreach ($extension in $extensions) {
     "      <RegistryValue Root=`"HKLM`" Key=`"Software\Classes\.$extension\OpenWithProgids`" Name=`"Coverslip.Image`" Value=`"`" Type=`"string`" />"
     "      <RegistryValue Root=`"HKLM`" Key=`"Software\Coverslip\Capabilities\FileAssociations`" Name=`".$extension`" Value=`"Coverslip.Image`" Type=`"string`" />"
 }
+New-Item -ItemType Directory -Force "$build\obj" | Out-Null
 Set-Content "$build\obj\FileTypes.wxs" @"
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Fragment>

@@ -1,0 +1,1902 @@
+namespace coverslip
+
+// Modal batch convert/rename window: layout, owner-data list, options persisted in HKCU,
+// drag/drop and pickers, validation, progress and cancellation. Conversion runs on a worker thread.
+
+const BATCH_CLIENT_WIDTH: i32 = 720i32
+const BATCH_CLIENT_HEIGHT: i32 = 618i32
+const BATCH_COLUMN_FILE_WIDTH: i32 = 400i32
+const BATCH_COLUMN_NEW_WIDTH: i32 = 280i32
+
+const BATCH_ID_MODE_CONVERT: u32 = 1001u32
+const BATCH_ID_MODE_RENAME: u32 = 1002u32
+const BATCH_ID_LIST: u32 = 1003u32
+const BATCH_ID_ADD: u32 = 1004u32
+const BATCH_ID_REMOVE: u32 = 1005u32
+const BATCH_ID_CLEAR: u32 = 1006u32
+const BATCH_ID_FOLDER: u32 = 1007u32
+const BATCH_ID_BROWSE: u32 = 1008u32
+const BATCH_ID_FORMAT: u32 = 1009u32
+const BATCH_ID_QUALITY: u32 = 1010u32
+const BATCH_ID_SIZE_KEEP: u32 = 1011u32
+const BATCH_ID_SIZE_LONGEST: u32 = 1012u32
+const BATCH_ID_PIXELS: u32 = 1013u32
+const BATCH_ID_ENLARGE: u32 = 1014u32
+const BATCH_ID_SIZE_PERCENT: u32 = 1015u32
+const BATCH_ID_PERCENT: u32 = 1016u32
+const BATCH_ID_PATTERN: u32 = 1017u32
+const BATCH_ID_FIRST_NUMBER: u32 = 1018u32
+const BATCH_ID_CLASH: u32 = 1019u32
+const BATCH_ID_START: u32 = 1020u32
+const BATCH_ID_OPEN_FOLDER: u32 = 1022u32
+const BATCH_ID_STATUS: u32 = 1023u32
+const BATCH_ID_PROGRESS: u32 = 1024u32
+const BATCH_ID_FORMAT_LABEL: u32 = 1025u32
+const BATCH_ID_QUALITY_LABEL: u32 = 1026u32
+const BATCH_ID_FOLDER_LABEL: u32 = 1027u32
+const BATCH_ID_PATTERN_LABEL: u32 = 1028u32
+const BATCH_ID_FIRST_NUMBER_LABEL: u32 = 1029u32
+const BATCH_ID_CLASH_LABEL: u32 = 1030u32
+const BATCH_ID_PIXELS_SUFFIX: u32 = 1031u32
+const BATCH_ID_PERCENT_SUFFIX: u32 = 1032u32
+const BATCH_ID_HINT: u32 = 1033u32
+const BATCH_ID_DROP_HINT: u32 = 1034u32
+const BATCH_ID_CANCEL: u32 = 2u32
+
+const BATCH_CLASS_BUTTON: u16 = 0x0080u16
+const BATCH_CLASS_EDIT: u16 = 0x0081u16
+const BATCH_CLASS_STATIC: u16 = 0x0082u16
+
+const BATCH_DEFAULT_QUALITY: u32 = 100u32
+const BATCH_DEFAULT_PIXELS: u32 = 1920u32
+const BATCH_DEFAULT_PERCENT: u32 = 100u32
+const BATCH_MAX_PIXELS: u32 = 65535u32
+const BATCH_MAX_PERCENT: u32 = 10000u32
+
+const BATCH_WS_POPUP: u32 = 0x80000000u32
+const BATCH_WS_CAPTION: u32 = 0x00C00000u32
+const BATCH_WS_SYSMENU: u32 = 0x00080000u32
+const BATCH_DS_MODALFRAME: u32 = 0x0080u32
+const BATCH_DS_SETFONT: u32 = 0x0040u32
+const BATCH_WS_EX_DLGMODALFRAME: u32 = 0x00000001u32
+const BATCH_WS_EX_ACCEPTFILES: u32 = 0x00000010u32
+const BATCH_WS_EX_CLIENTEDGE: u32 = 0x00000200u32
+const BATCH_WS_CHILD: u32 = 0x40000000u32
+const BATCH_WS_VISIBLE: u32 = 0x10000000u32
+const BATCH_WS_TABSTOP: u32 = 0x00010000u32
+const BATCH_WS_GROUP: u32 = 0x00020000u32
+const BATCH_WS_VSCROLL: u32 = 0x00200000u32
+const BATCH_BS_AUTORADIOBUTTON: u32 = 0x00000009u32
+const BATCH_BS_PUSHBUTTON: u32 = 0x00000000u32
+const BATCH_BS_DEFPUSHBUTTON: u32 = 0x00000001u32
+const BATCH_BS_AUTOCHECKBOX: u32 = 0x00000003u32
+const BATCH_SS_LEFT: u32 = 0x00000000u32
+const BATCH_SS_RIGHT: u32 = 0x00000002u32
+const BATCH_SS_CENTERIMAGE: u32 = 0x00000200u32
+const BATCH_SS_ENDELLIPSIS: u32 = 0x00004000u32
+const BATCH_ES_LEFT: u32 = 0x00000000u32
+const BATCH_ES_AUTOHSCROLL: u32 = 0x00000080u32
+const BATCH_ES_NUMBER: u32 = 0x00002000u32
+const BATCH_LVS_REPORT: u32 = 0x00000001u32
+const BATCH_LVS_OWNERDATA: u32 = 0x00001000u32
+const BATCH_LVS_SHOWSELALWAYS: u32 = 0x00000008u32
+const BATCH_LVS_NOSORTHEADER: u32 = 0x00008000u32
+const BATCH_CBS_DROPDOWNLIST: u32 = 0x00000003u32
+const BATCH_PBS_SMOOTH: u32 = 0x00000001u32
+
+const BATCH_WM_INITDIALOG: u32 = 0x0110u32
+const BATCH_WM_COMMAND: u32 = 0x0111u32
+const BATCH_WM_NOTIFY: u32 = 0x004Eu32
+const BATCH_WM_DROPFILES: u32 = 0x0233u32
+const BATCH_WM_CLOSE: u32 = 0x0010u32
+const BATCH_WM_DESTROY: u32 = 0x0002u32
+const BATCH_WM_NCDESTROY: u32 = 0x0082u32
+const BATCH_WM_DPICHANGED: u32 = 0x02E0u32
+const BATCH_WM_SETFONT: u32 = 0x0030u32
+
+const BATCH_EN_CHANGE: u32 = 0x0300u32
+const BATCH_CBN_SELCHANGE: u32 = 0x0001u32
+const BATCH_BN_CLICKED: u32 = 0x0000u32
+const BATCH_CB_ADDSTRING: u32 = 0x0143u32
+const BATCH_CB_GETCURSEL: u32 = 0x0147u32
+const BATCH_CB_SETCURSEL: u32 = 0x014Eu32
+const BATCH_EM_SETLIMITTEXT: u32 = 0x00C5u32
+const BATCH_BST_CHECKED: u32 = 1u32
+const BATCH_BST_UNCHECKED: u32 = 0u32
+const BATCH_SW_HIDE: i32 = 0i32
+const BATCH_SW_SHOW: i32 = 5i32
+const BATCH_SW_SHOWNORMAL: i32 = 1i32
+const BATCH_SWP_NOZORDER: u32 = 0x0004u32
+const BATCH_SWP_NOACTIVATE: u32 = 0x0010u32
+const BATCH_GWL_STYLE: i32 = -16i32
+const BATCH_GWL_EXSTYLE: i32 = -20i32
+const BATCH_DWLP_MSGRESULT: i32 = 0i32
+const BATCH_DWLP_USER: i32 = 16i32
+const BATCH_SPI_GETNONCLIENTMETRICS: u32 = 0x0029u32
+const BATCH_FW_NORMAL: i32 = 400i32
+const BATCH_DEFAULT_CHARSET: u8 = 1u8
+const BATCH_MONITOR_DEFAULTTONEAREST: u32 = 2u32
+const BATCH_SM_CXSCREEN: i32 = 0i32
+const BATCH_SM_CYSCREEN: i32 = 1i32
+const BATCH_LVSICF_NOSCROLL: u64 = 2u64
+const BATCH_LVM_GETNEXTITEM: u32 = 0x100Cu32
+const BATCH_LVM_SETCOLUMNWIDTH: u32 = 0x101Eu32
+const BATCH_LVM_SETITEMCOUNT: u32 = 0x102Fu32
+const BATCH_LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036u32
+const BATCH_LVM_INSERTCOLUMNW: u32 = 0x1061u32
+const BATCH_LVNI_SELECTED: u32 = 2u32
+const BATCH_LVS_EX_FULLROWSELECT: u64 = 0x00000020u64
+const BATCH_LVS_EX_DOUBLEBUFFER: u64 = 0x00010000u64
+const BATCH_LVIF_TEXT: u32 = 1u32
+const BATCH_LVN_GETDISPINFOW: u32 = 0xFFFFFF4Fu32
+const BATCH_LVCF_TEXT: u32 = 0x0004u32
+const BATCH_LVCF_WIDTH: u32 = 0x0002u32
+const BATCH_LVCF_SUBITEM: u32 = 0x0008u32
+const BATCH_PBM_SETRANGE32: u32 = 0x0406u32
+const BATCH_PBM_SETPOS: u32 = 0x0402u32
+const BATCH_MB_YESNO: u32 = 0x00000004u32
+const BATCH_MB_ICONWARNING: u32 = 0x00000030u32
+const BATCH_MB_DEFBUTTON2: u32 = 0x00000100u32
+const BATCH_IDYES: i32 = 6i32
+
+const BATCH_REG_KEY: str = "Software\\Coverslip\\Batch"
+const BATCH_HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001u64
+const BATCH_REG_SZ: u32 = 1u32
+const BATCH_REG_DWORD: u32 = 4u32
+const BATCH_KEY_READ: u32 = 0x20019u32
+const BATCH_KEY_SET_VALUE: u32 = 0x0002u32
+const BATCH_REG_ERROR_SUCCESS: i32 = 0i32
+
+const BATCH_FILES_OPEN_DIALOG_CLSID: [u32; 4] = [
+    0xDC1C5A9Cu32, 0x4DDEE88Au32, 0xF860A1A5u32, 0xF7AE202Au32,
+]
+const BATCH_FILE_OPEN_DIALOG_IID: [u32; 4] = [
+    0xD57C7288u32, 0x4768D4ADu32, 0x969D02BEu32, 0x60D93295u32,
+]
+const BATCH_SHELL_ITEM_IID: [u32; 4] = [
+    0x43826D1Eu32, 0x42EEE718u32, 0xE2A155BCu32, 0xFE7BC361u32,
+]
+const BATCH_COM_APARTMENTTHREADED: u32 = 2u32
+const BATCH_CLSCTX_INPROC_SERVER: u32 = 1u32
+const BATCH_FOS_ALLOWMULTISELECT: u32 = 0x00000200u32
+const BATCH_FOS_FILEMUSTEXIST: u32 = 0x00001000u32
+const BATCH_FOS_FORCEFILESYSTEM: u32 = 0x00000040u32
+const BATCH_FOS_PICKFOLDERS: u32 = 0x00000020u32
+const BATCH_FOS_PATHMUSTEXIST: u32 = 0x00000800u32
+const BATCH_SIGDN_FILESYSPATH: u32 = 0x80058000u32
+
+const BATCH_COMBO_CLASS: str = "ComboBox"
+const BATCH_LIST_CLASS: str = "SysListView32"
+const BATCH_PROGRESS_CLASS: str = "msctls_progress32"
+
+const BATCH_END_CODE: i64 = 2i64
+
+priv struct BatchControlSpec {
+    id: u32,
+    cls: u16,
+    class_name: str,
+    style: u32,
+    ex_style: u32,
+    text: str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+const BATCH_CONTROLS: [BatchControlSpec; 34] = [
+    BatchControlSpec { id: BATCH_ID_MODE_CONVERT, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_WS_GROUP | BATCH_BS_AUTORADIOBUTTON,
+        ex_style: 0u32, text: "&Convert", x: 16i32, y: 12i32, w: 80i32, h: 22i32 },
+    BatchControlSpec { id: BATCH_ID_MODE_RENAME, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_AUTORADIOBUTTON,
+        ex_style: 0u32, text: "Rename onl&y", x: 104i32, y: 12i32, w: 120i32, h: 22i32 },
+    BatchControlSpec { id: BATCH_ID_LIST, cls: 0u16, class_name: BATCH_LIST_CLASS,
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_WS_GROUP | BATCH_LVS_REPORT |
+               BATCH_LVS_OWNERDATA | BATCH_LVS_SHOWSELALWAYS | BATCH_LVS_NOSORTHEADER,
+        ex_style: BATCH_WS_EX_CLIENTEDGE, text: "", x: 16i32, y: 40i32, w: 688i32, h: 204i32 },
+    BatchControlSpec { id: BATCH_ID_ADD, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_PUSHBUTTON,
+        ex_style: 0u32, text: "&Add...", x: 16i32, y: 250i32, w: 80i32, h: 28i32 },
+    BatchControlSpec { id: BATCH_ID_REMOVE, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_PUSHBUTTON,
+        ex_style: 0u32, text: "Remo&ve", x: 100i32, y: 250i32, w: 80i32, h: 28i32 },
+    BatchControlSpec { id: BATCH_ID_CLEAR, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_PUSHBUTTON,
+        ex_style: 0u32, text: "Clea&r", x: 184i32, y: 250i32, w: 80i32, h: 28i32 },
+    BatchControlSpec { id: BATCH_ID_DROP_HINT, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_RIGHT | BATCH_SS_CENTERIMAGE,
+        ex_style: 0u32, text: "Drop files or folders onto the list", x: 300i32, y: 254i32, w: 404i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_FOLDER_LABEL, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "O&utput folder:", x: 16i32, y: 292i32, w: 96i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_FOLDER, cls: BATCH_CLASS_EDIT, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_ES_LEFT | BATCH_ES_AUTOHSCROLL,
+        ex_style: BATCH_WS_EX_CLIENTEDGE, text: "", x: 116i32, y: 289i32, w: 476i32, h: 26i32 },
+    BatchControlSpec { id: BATCH_ID_BROWSE, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_PUSHBUTTON,
+        ex_style: 0u32, text: "&Browse...", x: 600i32, y: 288i32, w: 104i32, h: 28i32 },
+    BatchControlSpec { id: BATCH_ID_FORMAT_LABEL, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "For&mat:", x: 16i32, y: 326i32, w: 96i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_FORMAT, cls: 0u16, class_name: BATCH_COMBO_CLASS,
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_WS_VSCROLL | BATCH_CBS_DROPDOWNLIST,
+        ex_style: 0u32, text: "", x: 116i32, y: 322i32, w: 180i32, h: 150i32 },
+    BatchControlSpec { id: BATCH_ID_QUALITY_LABEL, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "&JPEG quality:", x: 312i32, y: 326i32, w: 96i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_QUALITY, cls: BATCH_CLASS_EDIT, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_ES_LEFT | BATCH_ES_AUTOHSCROLL |
+               BATCH_ES_NUMBER,
+        ex_style: BATCH_WS_EX_CLIENTEDGE, text: "", x: 412i32, y: 322i32, w: 56i32, h: 26i32 },
+    BatchControlSpec { id: BATCH_ID_SIZE_KEEP, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_WS_GROUP | BATCH_BS_AUTORADIOBUTTON,
+        ex_style: 0u32, text: "&Keep original size", x: 16i32, y: 358i32, w: 180i32, h: 22i32 },
+    BatchControlSpec { id: BATCH_ID_SIZE_LONGEST, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_AUTORADIOBUTTON,
+        ex_style: 0u32, text: "Longest si&de:", x: 16i32, y: 388i32, w: 110i32, h: 22i32 },
+    BatchControlSpec { id: BATCH_ID_PIXELS, cls: BATCH_CLASS_EDIT, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_ES_LEFT | BATCH_ES_AUTOHSCROLL |
+               BATCH_ES_NUMBER,
+        ex_style: BATCH_WS_EX_CLIENTEDGE, text: "", x: 130i32, y: 384i32, w: 64i32, h: 26i32 },
+    BatchControlSpec { id: BATCH_ID_PIXELS_SUFFIX, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "pixels", x: 200i32, y: 388i32, w: 44i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_ENLARGE, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_AUTOCHECKBOX,
+        ex_style: 0u32, text: "Enlar&ge smaller pictures", x: 254i32, y: 388i32, w: 190i32, h: 22i32 },
+    BatchControlSpec { id: BATCH_ID_SIZE_PERCENT, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_AUTORADIOBUTTON,
+        ex_style: 0u32, text: "P&ercent:", x: 16i32, y: 418i32, w: 110i32, h: 22i32 },
+    BatchControlSpec { id: BATCH_ID_PERCENT, cls: BATCH_CLASS_EDIT, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_ES_LEFT | BATCH_ES_AUTOHSCROLL |
+               BATCH_ES_NUMBER,
+        ex_style: BATCH_WS_EX_CLIENTEDGE, text: "", x: 130i32, y: 414i32, w: 64i32, h: 26i32 },
+    BatchControlSpec { id: BATCH_ID_PERCENT_SUFFIX, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "%", x: 200i32, y: 418i32, w: 20i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_PATTERN_LABEL, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_GROUP | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "&Pattern:", x: 16i32, y: 456i32, w: 96i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_PATTERN, cls: BATCH_CLASS_EDIT, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_ES_LEFT | BATCH_ES_AUTOHSCROLL,
+        ex_style: BATCH_WS_EX_CLIENTEDGE, text: "", x: 116i32, y: 452i32, w: 260i32, h: 26i32 },
+    BatchControlSpec { id: BATCH_ID_HINT, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "{name} file name, {n} number, {n:3} padded to 3 digits, {date} date of the file",
+        x: 116i32, y: 482i32, w: 580i32, h: 18i32 },
+    BatchControlSpec { id: BATCH_ID_FIRST_NUMBER_LABEL, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "First &number:", x: 16i32, y: 512i32, w: 96i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_FIRST_NUMBER, cls: BATCH_CLASS_EDIT, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_ES_LEFT | BATCH_ES_AUTOHSCROLL |
+               BATCH_ES_NUMBER,
+        ex_style: BATCH_WS_EX_CLIENTEDGE, text: "", x: 116i32, y: 508i32, w: 70i32, h: 26i32 },
+    BatchControlSpec { id: BATCH_ID_CLASH_LABEL, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT,
+        ex_style: 0u32, text: "If a name is &taken:", x: 204i32, y: 512i32, w: 124i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_CLASH, cls: 0u16, class_name: BATCH_COMBO_CLASS,
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_WS_VSCROLL | BATCH_CBS_DROPDOWNLIST,
+        ex_style: 0u32, text: "", x: 332i32, y: 508i32, w: 190i32, h: 120i32 },
+    BatchControlSpec { id: BATCH_ID_STATUS, cls: BATCH_CLASS_STATIC, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_SS_LEFT | BATCH_SS_ENDELLIPSIS,
+        ex_style: 0u32, text: "", x: 16i32, y: 550i32, w: 688i32, h: 20i32 },
+    BatchControlSpec { id: BATCH_ID_PROGRESS, cls: 0u16, class_name: BATCH_PROGRESS_CLASS,
+        style: BATCH_WS_CHILD | BATCH_PBS_SMOOTH,
+        ex_style: 0u32, text: "", x: 16i32, y: 585i32, w: 364i32, h: 16i32 },
+    BatchControlSpec { id: BATCH_ID_OPEN_FOLDER, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_TABSTOP | BATCH_BS_PUSHBUTTON,
+        ex_style: 0u32, text: "&Open folder", x: 404i32, y: 578i32, w: 104i32, h: 28i32 },
+    BatchControlSpec { id: BATCH_ID_CANCEL, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_PUSHBUTTON,
+        ex_style: 0u32, text: "C&lose", x: 516i32, y: 578i32, w: 88i32, h: 28i32 },
+    BatchControlSpec { id: BATCH_ID_START, cls: BATCH_CLASS_BUTTON, class_name: "",
+        style: BATCH_WS_CHILD | BATCH_WS_VISIBLE | BATCH_WS_TABSTOP | BATCH_BS_DEFPUSHBUTTON,
+        ex_style: 0u32, text: "&Start", x: 616i32, y: 578i32, w: 88i32, h: 28i32 },
+]
+
+priv struct BatchFontTemplate {
+    points: u16,
+    weight: u16,
+    italic: u8,
+    charset: u8,
+    face: str,
+}
+
+@derive(Copy)
+priv struct BatchOuter {
+    w: i32,
+    h: i32,
+}
+
+priv struct BatchUi {
+    owner: u64,
+    hwnd: u64,
+    font: u64,
+    dpi: u32,
+    files: Vec<str>,
+    options: BatchOptions,
+    preview: Vec<str>,
+    preview_ready: Vec<bool>,
+    results: Vec<BatchResult>,
+    show_results: bool,
+    folder_custom: bool,
+    updating: bool,
+    running: bool,
+    closing: bool,
+    cancel_requested: bool,
+    wrote: bool,
+    first_number_valid: bool,
+    quality_valid: bool,
+    pixels_valid: bool,
+    percent_valid: bool,
+    reason: str,
+    last_folder: str,
+    run_folder: str,
+    run_rename: bool,
+    pixels_default: u32,
+    percent_default: u32,
+    shared_handle: u64,
+    thread_handle: u64,
+    progress_count: u64,
+    progress_max: u64,
+}
+
+priv fn batch_dlu_x(pixels: i32) -> u16 {
+    ((pixels * 4i32 + 3i32) / 7i32).to_u16()
+}
+
+priv fn batch_dlu_y(pixels: i32) -> u16 {
+    ((pixels * 8i32 + 7i32) / 15i32).to_u16()
+}
+
+priv fn batch_tpl_word(mut bytes: Vec<u8>, value: u16) {
+    bytes.push((value & 0xFFu16).to_u8())
+    bytes.push(((value >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn batch_tpl_dword(mut bytes: Vec<u8>, value: u32) {
+    let i = 0u32
+    while i < 4u32 {
+        bytes.push(((value >> (i * 8u32)) & 0xFFu32).to_u8())
+        i += 1u32
+    }
+}
+
+priv fn batch_tpl_text(mut bytes: Vec<u8>, text: str) {
+    let wide = wire.wide(text)
+    for unit in wide {
+        bytes.push((unit & 0xFFu16).to_u8())
+        bytes.push(((unit >> 8u16) & 0xFFu16).to_u8())
+    }
+}
+
+priv fn batch_tpl_align(mut bytes: Vec<u8>) {
+    while bytes.len() % 4u64 != 0u64 {
+        bytes.push(0u8)
+    }
+}
+
+priv fn batch_build_template(font: BatchFontTemplate) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    batch_tpl_word(mut out, 1u16)
+    batch_tpl_word(mut out, 0xFFFFu16)
+    batch_tpl_dword(mut out, 0u32)
+    batch_tpl_dword(mut out, BATCH_WS_EX_DLGMODALFRAME | BATCH_WS_EX_ACCEPTFILES)
+    batch_tpl_dword(mut out, BATCH_WS_POPUP | BATCH_WS_CAPTION | BATCH_WS_SYSMENU | BATCH_DS_MODALFRAME |
+                             BATCH_DS_SETFONT)
+    let count_at = out.len()
+    batch_tpl_word(mut out, 0u16)
+    batch_tpl_word(mut out, 0u16)
+    batch_tpl_word(mut out, 0u16)
+    batch_tpl_word(mut out, batch_dlu_x(BATCH_CLIENT_WIDTH))
+    batch_tpl_word(mut out, batch_dlu_y(BATCH_CLIENT_HEIGHT))
+    batch_tpl_word(mut out, 0u16)
+    batch_tpl_word(mut out, 0u16)
+    batch_tpl_text(mut out, "Batch convert")
+    batch_tpl_word(mut out, font.points)
+    batch_tpl_word(mut out, font.weight)
+    out.push(font.italic)
+    out.push(font.charset)
+    batch_tpl_text(mut out, font.face)
+
+    let items = 0u16
+    for spec in BATCH_CONTROLS {
+        batch_tpl_align(mut out)
+        batch_tpl_dword(mut out, 0u32)
+        batch_tpl_dword(mut out, spec.ex_style)
+        batch_tpl_dword(mut out, spec.style)
+        batch_tpl_word(mut out, batch_dlu_x(spec.x))
+        batch_tpl_word(mut out, batch_dlu_y(spec.y))
+        batch_tpl_word(mut out, batch_dlu_x(spec.w))
+        batch_tpl_word(mut out, batch_dlu_y(spec.h))
+        batch_tpl_dword(mut out, spec.id)
+        if spec.cls != 0u16 {
+            batch_tpl_word(mut out, 0xFFFFu16)
+            batch_tpl_word(mut out, spec.cls)
+            batch_tpl_text(mut out, spec.text)
+        } else {
+            batch_tpl_text(mut out, spec.class_name)
+            batch_tpl_text(mut out, spec.text)
+        }
+        batch_tpl_word(mut out, 0u16)
+        items += 1u16
+    }
+    out[count_at] = (items & 0xFFu16).to_u8()
+    out[count_at + 1u64] = ((items >> 8u16) & 0xFFu16).to_u8()
+    batch_tpl_align(mut out)
+    out
+}
+
+priv fn batch_message_font_template() -> BatchFontTemplate needs { Batch } {
+    let font = BatchFontTemplate {
+        points: 9u16,
+        weight: BATCH_FW_NORMAL.to_u16(),
+        italic: 0u8,
+        charset: BATCH_DEFAULT_CHARSET,
+        face: "Segoe UI",
+    }
+    let metrics = BatchNonClientMetrics {}
+    metrics.cb_size = std.mem.size_of<BatchNonClientMetrics>().to_u32()
+    if Batch.system_parameters_info_w(BATCH_SPI_GETNONCLIENTMETRICS, metrics.cb_size, mut metrics, 0u32) != 0i32 {
+        let lf = metrics.message_font
+        let dpi = Batch.get_dpi_for_system()
+        let height = if lf.height < 0i32 { -lf.height } else { lf.height }
+        if height > 0i32 && dpi != 0u32 {
+            let points = Batch.mul_div(height, 72i32, dpi.to_i32())
+            if points != 0i32 { font.points = points.to_u16() }
+        }
+        if lf.weight >= BATCH_FW_NORMAL { font.weight = lf.weight.to_u16() }
+        font.italic = lf.italic
+        font.charset = lf.char_set
+        if lf.face_name[0u64] != 0u16 {
+            font.face = wire.text(lf.face_name[0u64..32u64])
+        }
+    }
+    font
+}
+
+priv fn batch_create_message_font(dpi: u32) -> u64 needs { Batch } {
+    let metrics = BatchNonClientMetrics {}
+    metrics.cb_size = std.mem.size_of<BatchNonClientMetrics>().to_u32()
+    let size = metrics.cb_size
+    if Batch.system_parameters_info_for_dpi(BATCH_SPI_GETNONCLIENTMETRICS, size, mut metrics, 0u32, dpi) == 0i32 {
+        metrics.cb_size = size
+        if Batch.system_parameters_info_w(BATCH_SPI_GETNONCLIENTMETRICS, size, mut metrics, 0u32) == 0i32 {
+            return 0u64
+        }
+        let system_dpi = Batch.get_dpi_for_system()
+        if system_dpi != 0u32 && dpi != 0u32 {
+            metrics.message_font.height = Batch.mul_div(metrics.message_font.height, dpi.to_i32(),
+                                                         system_dpi.to_i32())
+        }
+    }
+    Batch.create_font_indirect_w(metrics.message_font)
+}
+
+priv fn batch_set_text(hwnd: u64, id: u32, text: str) needs { Batch } {
+    let wide = wire.wide(text)
+    let _ = Batch.set_dlg_item_text_w(hwnd, id.to_i64(), wide.view_of())
+}
+
+priv fn batch_read_text(hwnd: u64, id: u32) -> str needs { Batch } {
+    let control = Batch.get_dlg_item(hwnd, id.to_i64())
+    if control == 0u64 { return "" }
+    let length = Batch.get_window_text_length_w(control)
+    if length <= 0i32 { return "" }
+    let cap = length.to_u64() + 1u64
+    let buf: Vec<u16> = Vec.filled<u16>(cap, 0u16)
+    let written = Batch.get_window_text_w(control, mut buf.view_of_mut(), length + 1i32)
+    if written <= 0i32 { return "" }
+    wire.text(buf.view_of())
+}
+
+priv fn batch_trim(text: str) -> str {
+    let first = 0u64
+    let last = text.len()
+    while first < last {
+        let b = text.byte(first)
+        if b != 32u8 && b != 9u8 { break }
+        first += 1u64
+    }
+    while last > first {
+        let b = text.byte(last - 1u64)
+        if b != 32u8 && b != 9u8 { break }
+        last -= 1u64
+    }
+    text[first..last].clone()
+}
+
+priv fn batch_parse_digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 10u64 { return .None }
+    let value = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(value)
+}
+
+priv fn batch_valid_name_chars(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 60u8 || b == 62u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 ||
+           b == 42u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn batch_valid_folder_chars(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 || b == 63u8 || b == 42u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn batch_normalize_folder(path: str) -> str needs { Batch } {
+    if path.is_empty() { return "" }
+    let full = batch_full_path(path)
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(full.len())
+    let i = 0u64
+    while i < full.len() {
+        let b = full.byte(i)
+        if b == 47u8 { bytes.push(92u8) } else { bytes.push(b) }
+        i += 1u64
+    }
+    let mut_len = bytes.len()
+    while mut_len > 1u64 && bytes[mut_len - 1u64] == 92u8 && !(mut_len == 3u64 && bytes[1u64] == 58u8) {
+        mut_len -= 1u64
+    }
+    std.text.from_utf8_slice(bytes[0u64..mut_len]) ?? ""
+}
+
+priv fn batch_default_folder(files: Vec<str>) -> str {
+    if files.is_empty() { return "" }
+    let folder = batch_folder_of(files[0])
+    std.text.concat(folder, "converted")
+}
+
+priv fn batch_same_folder(a: str, b: str) -> bool needs { Batch } {
+    batch_same_ci(a, b)
+}
+
+priv fn batch_folder_is_source(folder: str, files: Vec<str>) -> bool needs { Batch } {
+    let target = batch_normalize_folder(folder)
+    for file in files {
+        if batch_same_folder(target, batch_normalize_folder(batch_folder_of(file))) { return true }
+    }
+    false
+}
+
+priv fn batch_extension_lower(path: str) -> str {
+    let slash = -1i64
+    let dot = -1i64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { slash = i.to_i64() }
+        if b == 46u8 { dot = i.to_i64() }
+        i += 1u64
+    }
+    if dot < 0i64 || (slash >= 0i64 && dot < slash) || dot.to_u64() + 1u64 == path.len() { return "" }
+    batch_ascii_lower(path[dot.to_u64()..])
+}
+
+priv fn batch_is_image_path(path: str) -> bool {
+    let extension = batch_extension_lower(path)
+    if extension.len() < 2u64 { return false }
+    let bare = extension[1u64..]
+    for known in EXTENSIONS {
+        if bare == known { return true }
+    }
+    false
+}
+
+priv fn batch_image_patterns() -> str {
+    let out = ""
+    for extension in EXTENSIONS {
+        if !out.is_empty() { out.push(";") }
+        out.push("*.")
+        out.push(extension)
+    }
+    out
+}
+
+priv fn batch_quality_applies(ctx: BatchUi) -> bool {
+    if ctx.options.rename_only { return false }
+    if !ctx.options.keep_format { return ctx.options.format == BATCH_FORMAT_JPEG }
+    for file in ctx.files {
+        let extension = batch_extension_lower(file)
+        if extension != ".png" && extension != ".webp" && extension != ".tif" && extension != ".tiff" &&
+           extension != ".bmp" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn batch_set_status(ctx: BatchUi, text: str) needs { Batch } {
+    batch_set_text(ctx.hwnd, BATCH_ID_STATUS, text)
+}
+
+priv fn batch_show_quality(ctx: BatchUi, visible: bool) needs { Batch } {
+    let command = if visible { BATCH_SW_SHOW } else { BATCH_SW_HIDE }
+    let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_QUALITY.to_i64()), command)
+    let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_QUALITY_LABEL.to_i64()), command)
+}
+
+priv fn batch_apply_idle(ctx: BatchUi) needs { Batch } {
+    let hwnd = ctx.hwnd
+    let convert = !ctx.options.rename_only
+    let quality_visible = batch_quality_applies(ctx)
+    let longest = convert && ctx.options.size == BatchSize.LongestSide
+    let percent = convert && ctx.options.size == BatchSize.Percent
+    let on = if convert { 1i32 } else { 0i32 }
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_MODE_CONVERT.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_MODE_RENAME.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_LIST.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_ADD.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_REMOVE.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_CLEAR.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_FOLDER.to_i64()), on)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_BROWSE.to_i64()), on)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_FORMAT.to_i64()), on)
+    batch_show_quality(ctx, quality_visible)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_QUALITY.to_i64()),
+                                if convert && quality_visible { 1i32 } else { 0i32 })
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_SIZE_KEEP.to_i64()), on)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_SIZE_LONGEST.to_i64()), on)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_SIZE_PERCENT.to_i64()), on)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_PIXELS.to_i64()),
+                                if longest { 1i32 } else { 0i32 })
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_ENLARGE.to_i64()),
+                                if longest { 1i32 } else { 0i32 })
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_PERCENT.to_i64()),
+                                if percent { 1i32 } else { 0i32 })
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_PATTERN.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_FIRST_NUMBER.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_CLASH.to_i64()), 1i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_START.to_i64()),
+                                if ctx.reason.is_empty() { 1i32 } else { 0i32 })
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_CANCEL.to_i64()), 1i32)
+}
+
+priv fn batch_disable_inputs(ctx: BatchUi) needs { Batch } {
+    let hwnd = ctx.hwnd
+    let ids = [
+        BATCH_ID_MODE_CONVERT, BATCH_ID_MODE_RENAME, BATCH_ID_ADD, BATCH_ID_REMOVE, BATCH_ID_CLEAR,
+        BATCH_ID_FOLDER, BATCH_ID_BROWSE, BATCH_ID_FORMAT, BATCH_ID_QUALITY, BATCH_ID_SIZE_KEEP,
+        BATCH_ID_SIZE_LONGEST, BATCH_ID_PIXELS, BATCH_ID_ENLARGE, BATCH_ID_SIZE_PERCENT, BATCH_ID_PERCENT,
+        BATCH_ID_PATTERN, BATCH_ID_FIRST_NUMBER, BATCH_ID_CLASH,
+    ]
+    for id in ids {
+        let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, id.to_i64()), 0i32)
+    }
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_OPEN_FOLDER.to_i64()), 0i32)
+    let _ = Batch.enable_window(Batch.get_dlg_item(hwnd, BATCH_ID_CANCEL.to_i64()), 1i32)
+}
+
+priv fn batch_size_from_index(index: u32) -> BatchSize {
+    if index == 1u32 { BatchSize.LongestSide } else if index == 2u32 { BatchSize.Percent } else { BatchSize.Keep }
+}
+
+priv fn batch_size_index(size: BatchSize) -> u32 {
+    match size {
+        BatchSize.LongestSide => 1u32,
+        BatchSize.Percent => 2u32,
+        _ => 0u32,
+    }
+}
+
+priv fn batch_clash_from_index(index: u32) -> BatchClash {
+    if index == 1u32 { BatchClash.Skip } else if index == 2u32 { BatchClash.Replace } else { BatchClash.Number }
+}
+
+priv fn batch_clash_index(clash: BatchClash) -> u32 {
+    match clash {
+        BatchClash.Skip => 1u32,
+        BatchClash.Replace => 2u32,
+        _ => 0u32,
+    }
+}
+
+priv fn batch_bool_i32(value: bool) -> i32 {
+    if value { 1i32 } else { 0i32 }
+}
+
+priv fn batch_read_options(mut ctx: BatchUi) needs { Batch } {
+    let hwnd = ctx.hwnd
+    ctx.options.rename_only = Batch.is_dlg_button_checked(hwnd, BATCH_ID_MODE_RENAME.to_i64()) == BATCH_BST_CHECKED
+    ctx.options.folder = batch_trim(batch_read_text(hwnd, BATCH_ID_FOLDER))
+    ctx.options.pattern = batch_read_text(hwnd, BATCH_ID_PATTERN)
+    let number = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_FIRST_NUMBER))
+    ctx.first_number_valid = false
+    if number is .Some(value) {
+        if value >= 1u64 && value <= 0xFFFFFFFFu64 {
+            ctx.first_number_valid = true
+            ctx.options.first_number = value.to_u32()
+        }
+    }
+    if !ctx.first_number_valid { ctx.options.first_number = 0u32 }
+
+    let format_sel = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_FORMAT.to_i64(), BATCH_CB_GETCURSEL, 0u64, 0i64)
+    let format_index = if format_sel >= 0i64 && format_sel <= 5i64 { format_sel.to_u32() } else { 0u32 }
+    if format_index == 0u32 {
+        ctx.options.keep_format = true
+        ctx.options.format = BATCH_FORMAT_JPEG
+    } else {
+        ctx.options.keep_format = false
+        ctx.options.format = format_index
+    }
+
+    let quality = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_QUALITY))
+    ctx.quality_valid = false
+    if quality is .Some(value) {
+        if value >= 1u64 && value <= 100u64 {
+            ctx.quality_valid = true
+            ctx.options.quality = value.to_u32()
+        }
+    }
+    if !ctx.quality_valid { ctx.options.quality = BATCH_DEFAULT_QUALITY }
+
+    if Batch.is_dlg_button_checked(hwnd, BATCH_ID_SIZE_LONGEST.to_i64()) == BATCH_BST_CHECKED {
+        ctx.options.size = BatchSize.LongestSide
+    } else if Batch.is_dlg_button_checked(hwnd, BATCH_ID_SIZE_PERCENT.to_i64()) == BATCH_BST_CHECKED {
+        ctx.options.size = BatchSize.Percent
+    } else {
+        ctx.options.size = BatchSize.Keep
+    }
+
+    let pixels = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_PIXELS))
+    ctx.pixels_valid = false
+    if pixels is .Some(value) {
+        if value >= 1u64 && value <= BATCH_MAX_PIXELS.to_u64() { ctx.pixels_valid = true }
+    }
+    let percent = batch_parse_digits(batch_read_text(hwnd, BATCH_ID_PERCENT))
+    ctx.percent_valid = false
+    if percent is .Some(value) {
+        if value >= 1u64 && value <= BATCH_MAX_PERCENT.to_u64() { ctx.percent_valid = true }
+    }
+    if ctx.options.size == BatchSize.LongestSide {
+        ctx.options.amount = if ctx.pixels_valid { (pixels ?? 0u64).to_u32() } else { 0u32 }
+    } else if ctx.options.size == BatchSize.Percent {
+        ctx.options.amount = if ctx.percent_valid { (percent ?? 0u64).to_u32() } else { 0u32 }
+    } else {
+        ctx.options.amount = 0u32
+    }
+
+    ctx.options.enlarge = Batch.is_dlg_button_checked(hwnd, BATCH_ID_ENLARGE.to_i64()) == BATCH_BST_CHECKED
+    let clash_sel = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_CLASH.to_i64(), BATCH_CB_GETCURSEL, 0u64, 0i64)
+    if clash_sel >= 0i64 && clash_sel <= 2i64 {
+        ctx.options.clash = batch_clash_from_index(clash_sel.to_u32())
+    } else {
+        ctx.options.clash = BatchClash.Number
+    }
+}
+
+priv fn batch_validate_options(ctx: BatchUi) -> str needs { Batch } {
+    let options = ctx.options
+    if ctx.files.is_empty() { return "Add some files first." }
+    if !ctx.first_number_valid { return "Enter a first number of 1 or more." }
+    if batch_name(ctx.files[0], options, 0u32).is_empty() { return "The pattern doesn't make a valid name." }
+    if options.rename_only { return "" }
+    if options.folder.is_empty() { return "Choose an output folder." }
+    if batch_folder_is_source(options.folder, ctx.files) { return "The output folder can't be the source folder." }
+    if options.size == BatchSize.LongestSide && !ctx.pixels_valid {
+        return "Enter a longest side from 1 to 65535 pixels."
+    }
+    if options.size == BatchSize.Percent && !ctx.percent_valid {
+        return "Enter a percentage from 1 to 10000."
+    }
+    if batch_quality_applies(ctx) && !ctx.quality_valid {
+        return "Enter a JPEG quality from 1 to 100."
+    }
+    ""
+}
+
+priv fn batch_reset_preview(mut ctx: BatchUi) {
+    ctx.preview.clear()
+    ctx.preview_ready.clear()
+    let i = 0u64
+    while i < ctx.files.len() {
+        ctx.preview.push("")
+        ctx.preview_ready.push(false)
+        i += 1u64
+    }
+}
+
+priv fn batch_refresh(mut ctx: BatchUi) needs { Batch } {
+    if ctx.updating || ctx.running { return }
+    ctx.show_results = false
+    ctx.results.clear()
+    batch_read_options(mut ctx)
+    batch_reset_preview(mut ctx)
+    ctx.reason = batch_validate_options(ctx)
+    batch_apply_idle(ctx)
+    batch_set_status(ctx, ctx.reason)
+    let _ = Batch.invalidate_rect(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()), 0u64, 0i32)
+}
+
+priv fn batch_reg_read_dword(key: u64, name: str) -> Option<u32> needs { Batch } {
+    let wide = wire.wide(name)
+    let kind = 0u32
+    let value = 0u32
+    let size = 4u32
+    let status = Batch.reg_query_dword(key, wide.view_of(), 0u64, mut kind, mut value, mut size)
+    if status != BATCH_REG_ERROR_SUCCESS { return .None }
+    if kind != BATCH_REG_DWORD || size != 4u32 { return .None }
+    .Some(value)
+}
+
+priv fn batch_reg_read_string(key: u64, name: str) -> Option<str> needs { Batch } {
+    let wide = wire.wide(name)
+    let kind = 0u32
+    let size = 0u32
+    let status = Batch.reg_query_value_ex_w(key, wide.view_of(), 0u64, mut kind, .None, mut size)
+    if status != BATCH_REG_ERROR_SUCCESS { return .None }
+    if kind != BATCH_REG_SZ || size == 0u32 || size % 2u32 != 0u32 || size > 131072u32 { return .None }
+    let count = (size / 2u32).to_u64()
+    let buf: Vec<u16> = Vec.filled<u16>(count, 0u16)
+    let kind2 = 0u32
+    let size2 = size
+    let status2 = Batch.reg_query_wide(key, wide.view_of(), 0u64, mut kind2, mut buf.view_of_mut(), mut size2)
+    if status2 != BATCH_REG_ERROR_SUCCESS { return .None }
+    .Some(wire.text(buf.view_of()))
+}
+
+priv fn batch_load_options(mut ctx: BatchUi) needs { Batch } {
+    ctx.options = BatchOptions {}
+    ctx.options.quality = BATCH_DEFAULT_QUALITY
+    ctx.folder_custom = false
+    let pixels = BATCH_DEFAULT_PIXELS
+    let percent = BATCH_DEFAULT_PERCENT
+    let key_wide = wire.wide(BATCH_REG_KEY)
+    let key = 0u64
+    if Batch.reg_open_key_ex_w(BATCH_HKEY_CURRENT_USER, key_wide.view_of(), 0u32, BATCH_KEY_READ, mut key) !=
+       BATCH_REG_ERROR_SUCCESS {
+        ctx.pixels_default = pixels
+        ctx.percent_default = percent
+        return
+    }
+    if batch_reg_read_dword(key, "renameOnly") is .Some(value) {
+        if value <= 1u32 { ctx.options.rename_only = value == 1u32 }
+    }
+    if batch_reg_read_dword(key, "firstNumber") is .Some(value) {
+        if value >= 1u32 { ctx.options.first_number = value }
+    }
+    if batch_reg_read_dword(key, "format") is .Some(value) {
+        if value <= 5u32 {
+            if value == 0u32 {
+                ctx.options.keep_format = true
+                ctx.options.format = BATCH_FORMAT_JPEG
+            } else {
+                ctx.options.keep_format = false
+                ctx.options.format = value
+            }
+        }
+    }
+    if batch_reg_read_dword(key, "quality") is .Some(value) {
+        if value >= 1u32 && value <= 100u32 { ctx.options.quality = value }
+    }
+    if batch_reg_read_dword(key, "size") is .Some(value) {
+        if value <= 2u32 { ctx.options.size = batch_size_from_index(value) }
+    }
+    if batch_reg_read_dword(key, "pixels") is .Some(value) {
+        if value >= 1u32 && value <= BATCH_MAX_PIXELS { pixels = value }
+    }
+    if batch_reg_read_dword(key, "percent") is .Some(value) {
+        if value >= 1u32 && value <= BATCH_MAX_PERCENT { percent = value }
+    }
+    if batch_reg_read_dword(key, "enlarge") is .Some(value) {
+        if value <= 1u32 { ctx.options.enlarge = value == 1u32 }
+    }
+    if batch_reg_read_dword(key, "clash") is .Some(value) {
+        if value <= 2u32 { ctx.options.clash = batch_clash_from_index(value) }
+    }
+    match batch_reg_read_string(key, "pattern") {
+        .Some(value) => {
+            if !value.is_empty() && batch_name_units(value) <= 255u64 && batch_valid_name_chars(value) {
+                ctx.options.pattern = value
+            }
+        },
+        .None => {},
+    }
+    if batch_reg_read_dword(key, "customFolder") is .Some(custom) {
+        if custom == 1u32 {
+            match batch_reg_read_string(key, "folder") {
+                .Some(value) => {
+                    if !value.is_empty() && batch_name_units(value) <= 32767u64 && batch_valid_folder_chars(value) {
+                        ctx.folder_custom = true
+                        ctx.options.folder = batch_trim(value)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let _ = Batch.reg_close_key(key)
+    ctx.pixels_default = pixels
+    ctx.percent_default = percent
+}
+
+priv fn batch_reg_put_dword(key: u64, name: str, value: u32) needs { Batch } {
+    let wide_name = wire.wide(name)
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    let i = 0u32
+    while i < 4u32 {
+        bytes.push(((value >> (i * 8u32)) & 0xFFu32).to_u8())
+        i += 1u32
+    }
+    let _ = Batch.reg_set_value_ex_w(key, wide_name.view_of(), 0u32, BATCH_REG_DWORD, bytes.view_of(), 4u32)
+}
+
+priv fn batch_reg_put_string(key: u64, name: str, value: str) needs { Batch } {
+    let wide_name = wire.wide(name)
+    let wide_value = wire.wide(value)
+    let bytes = ((wide_value.len()).to_u32()) * 2u32
+    let _ = Batch.reg_set_wide(key, wide_name.view_of(), 0u32, BATCH_REG_SZ, wide_value.view_of(), bytes)
+}
+
+priv fn batch_save_options(ctx: BatchUi) needs { Batch } {
+    let key_wide = wire.wide(BATCH_REG_KEY)
+    let key = 0u64
+    if Batch.reg_create_key_ex_w(BATCH_HKEY_CURRENT_USER, key_wide.view_of(), 0u32, 0u64, 0u32,
+                                 BATCH_KEY_SET_VALUE, 0u64, mut key, 0u64) != BATCH_REG_ERROR_SUCCESS {
+        return
+    }
+    let options = ctx.options
+    batch_reg_put_dword(key, "renameOnly", if options.rename_only { 1u32 } else { 0u32 })
+    batch_reg_put_dword(key, "format", if options.keep_format { 0u32 } else { options.format })
+    batch_reg_put_dword(key, "size", batch_size_index(options.size))
+    batch_reg_put_dword(key, "enlarge", if options.enlarge { 1u32 } else { 0u32 })
+    batch_reg_put_dword(key, "clash", batch_clash_index(options.clash))
+    batch_reg_put_dword(key, "firstNumber", if options.first_number >= 1u32 { options.first_number } else { 1u32 })
+    let pattern_ok = !options.pattern.is_empty() && batch_name_units(options.pattern) <= 255u64 &&
+                      batch_valid_name_chars(options.pattern)
+    batch_reg_put_string(key, "pattern", if pattern_ok { options.pattern } else { "{name}" })
+
+    let quality = batch_parse_digits(batch_read_text(ctx.hwnd, BATCH_ID_QUALITY))
+    let quality_value = if quality is .Some(value) && value >= 1u64 && value <= 100u64 {
+        value.to_u32()
+    } else {
+        BATCH_DEFAULT_QUALITY
+    }
+    batch_reg_put_dword(key, "quality", quality_value)
+    let pixels = batch_parse_digits(batch_read_text(ctx.hwnd, BATCH_ID_PIXELS))
+    let pixels_value = if pixels is .Some(value) && value >= 1u64 && value <= BATCH_MAX_PIXELS.to_u64() {
+        value.to_u32()
+    } else {
+        BATCH_DEFAULT_PIXELS
+    }
+    batch_reg_put_dword(key, "pixels", pixels_value)
+    let percent = batch_parse_digits(batch_read_text(ctx.hwnd, BATCH_ID_PERCENT))
+    let percent_value = if percent is .Some(value) && value >= 1u64 && value <= BATCH_MAX_PERCENT.to_u64() {
+        value.to_u32()
+    } else {
+        BATCH_DEFAULT_PERCENT
+    }
+    batch_reg_put_dword(key, "percent", percent_value)
+
+    let folder = batch_trim(batch_read_text(ctx.hwnd, BATCH_ID_FOLDER))
+    if ctx.folder_custom && !folder.is_empty() && batch_valid_folder_chars(folder) {
+        batch_reg_put_dword(key, "customFolder", 1u32)
+        batch_reg_put_string(key, "folder", folder)
+    } else {
+        batch_reg_put_dword(key, "customFolder", 0u32)
+        batch_reg_put_string(key, "folder", "")
+    }
+    let _ = Batch.reg_close_key(key)
+}
+
+priv fn batch_result_text(result: BatchResult) -> str {
+    if !result.error.is_empty() { return result.error.clone() }
+    if result.skipped { return "Skipped" }
+    let slash = batch_last_separator(result.to)
+    if slash < 0i64 { result.to.clone() } else { result.to[(slash.to_u64() + 1u64)..].clone() }
+}
+
+priv fn batch_disp_text(mut ctx: BatchUi, index: u64, subitem: i32) -> str needs { Batch } {
+    if subitem == 0i32 { return ctx.files[index].clone() }
+    if subitem != 1i32 { return "" }
+    if ctx.show_results && index < ctx.results.len() {
+        return batch_result_text(ctx.results[index])
+    }
+    if ctx.preview_ready.len() != ctx.files.len() { batch_reset_preview(mut ctx) }
+    if !ctx.preview_ready[index] {
+        let name = batch_name(ctx.files[index], ctx.options, index.to_u32())
+        ctx.preview[index] = name
+        ctx.preview_ready[index] = true
+    }
+    ctx.preview[index].clone()
+}
+
+priv fn batch_add_column(list: u64, index: i32, title: str, width: i32) needs { Batch } {
+    let wide = wire.wide(title)
+    let empty = wire.wide("")
+    let ptr = Batch.lstrcat_w(mut wide.view_of_mut(), empty.view_of())
+    defer batch_keep(wide)
+    let column = BatchLvColumn {
+        mask: BATCH_LVCF_TEXT | BATCH_LVCF_WIDTH | BATCH_LVCF_SUBITEM,
+        cx: width,
+        text: ptr,
+        sub_item: index,
+    }
+    let _ = Batch.send_message_column(list, BATCH_LVM_INSERTCOLUMNW, index.to_u64(), mut column)
+}
+
+priv fn batch_resize_columns(list: u64, dpi: u32) needs { Batch } {
+    let _ = Batch.send_message_w(list, BATCH_LVM_SETCOLUMNWIDTH, 0u64,
+                                 Batch.mul_div(BATCH_COLUMN_FILE_WIDTH, dpi.to_i32(), 96i32).to_i64())
+    let _ = Batch.send_message_w(list, BATCH_LVM_SETCOLUMNWIDTH, 1u64,
+                                 Batch.mul_div(BATCH_COLUMN_NEW_WIDTH, dpi.to_i32(), 96i32).to_i64())
+}
+
+priv fn batch_init_list(hwnd: u64, ctx: BatchUi) needs { Batch } {
+    let list = Batch.get_dlg_item(hwnd, BATCH_ID_LIST.to_i64())
+    if list == 0u64 { return }
+    let _ = Batch.send_message_w(list, BATCH_LVM_SETEXTENDEDLISTVIEWSTYLE, 0u64,
+                                 (BATCH_LVS_EX_FULLROWSELECT | BATCH_LVS_EX_DOUBLEBUFFER).to_i64())
+    batch_add_column(list, 0i32, "File", Batch.mul_div(BATCH_COLUMN_FILE_WIDTH, ctx.dpi.to_i32(), 96i32))
+    batch_add_column(list, 1i32, "New name", Batch.mul_div(BATCH_COLUMN_NEW_WIDTH, ctx.dpi.to_i32(), 96i32))
+    let _ = Batch.send_message_w(list, BATCH_LVM_SETITEMCOUNT, ctx.files.len(), BATCH_LVSICF_NOSCROLL.to_i64())
+}
+
+priv fn batch_target_dpi(owner: u64, fallback: u64) -> u32 needs { Batch } {
+    let dpi = 0u32
+    if owner != 0u64 && Batch.is_window(owner) != 0i32 { dpi = Batch.get_dpi_for_window(owner) }
+    if dpi == 0u32 && fallback != 0u64 && Batch.is_window(fallback) != 0i32 {
+        dpi = Batch.get_dpi_for_window(fallback)
+    }
+    if dpi == 0u32 { dpi = Batch.get_dpi_for_system() }
+    if dpi == 0u32 { 96u32 } else { dpi }
+}
+
+priv fn batch_apply_layout(hwnd: u64, dpi: u32, font: u64) -> BatchOuter needs { Batch } {
+    if font != 0u64 {
+        let _ = Batch.send_message_w(hwnd, BATCH_WM_SETFONT, font, 1i64)
+        for spec in BATCH_CONTROLS {
+            let control = Batch.get_dlg_item(hwnd, spec.id.to_i64())
+            if control != 0u64 {
+                let _ = Batch.send_message_w(control, BATCH_WM_SETFONT, font, 1i64)
+            }
+        }
+    }
+    let scale = dpi.to_i32()
+    for spec in BATCH_CONTROLS {
+        let control = Batch.get_dlg_item(hwnd, spec.id.to_i64())
+        if control == 0u64 { continue }
+        let _ = Batch.move_window(control,
+                                  Batch.mul_div(spec.x, scale, 96i32),
+                                  Batch.mul_div(spec.y, scale, 96i32),
+                                  Batch.mul_div(spec.w, scale, 96i32),
+                                  Batch.mul_div(spec.h, scale, 96i32), 0i32)
+    }
+    let rect = BatchRect {
+        left: 0i32,
+        top: 0i32,
+        right: Batch.mul_div(BATCH_CLIENT_WIDTH, scale, 96i32),
+        bottom: Batch.mul_div(BATCH_CLIENT_HEIGHT, scale, 96i32),
+    }
+    let style = (Batch.get_window_long_ptr_w(hwnd, BATCH_GWL_STYLE) & 0xFFFFFFFFi64).to_u32()
+    let ex_style = (Batch.get_window_long_ptr_w(hwnd, BATCH_GWL_EXSTYLE) & 0xFFFFFFFFi64).to_u32()
+    let _ = Batch.adjust_window_rect_ex_for_dpi(mut rect, style, 0i32, ex_style, dpi)
+    BatchOuter { w: rect.right - rect.left, h: rect.bottom - rect.top }
+}
+
+priv fn batch_center_dialog(hwnd: u64, owner: u64, outer: BatchOuter) needs { Batch } {
+    let anchor = BatchRect {}
+    let anchored = owner != 0u64 && Batch.is_window(owner) != 0i32 &&
+                   Batch.get_window_rect(owner, mut anchor) != 0i32
+    let monitor = if anchored {
+        Batch.monitor_from_rect(anchor, BATCH_MONITOR_DEFAULTTONEAREST)
+    } else {
+        Batch.monitor_from_window(hwnd, BATCH_MONITOR_DEFAULTTONEAREST)
+    }
+    let work = BatchRect {}
+    if monitor != 0u64 {
+        let info = BatchMonitorInfo {}
+        info.cb_size = std.mem.size_of<BatchMonitorInfo>().to_u32()
+        if Batch.get_monitor_info_w(monitor, mut info) != 0i32 {
+            work.left = info.work_left
+            work.top = info.work_top
+            work.right = info.work_right
+            work.bottom = info.work_bottom
+        }
+    }
+    if Batch.is_rect_empty(work) != 0i32 {
+        if anchored {
+            work = anchor
+        } else {
+            work = BatchRect { left: 0i32, top: 0i32, right: Batch.get_system_metrics(BATCH_SM_CXSCREEN),
+                               bottom: Batch.get_system_metrics(BATCH_SM_CYSCREEN) }
+        }
+    }
+    let base = if anchored { anchor } else { work }
+    let mut_x = base.left + ((base.right - base.left) - outer.w) / 2i32
+    let mut_y = base.top + ((base.bottom - base.top) - outer.h) / 2i32
+    if mut_x < work.left { mut_x = work.left }
+    if mut_y < work.top { mut_y = work.top }
+    if mut_x + outer.w > work.right { mut_x = work.right - outer.w }
+    if mut_y + outer.h > work.bottom { mut_y = work.bottom - outer.h }
+    let _ = Batch.set_window_pos(hwnd, 0u64, mut_x, mut_y, outer.w, outer.h,
+                                 BATCH_SWP_NOZORDER | BATCH_SWP_NOACTIVATE)
+}
+
+priv fn batch_fill_controls(hwnd: u64, ctx: BatchUi) needs { Batch } {
+    let folder = if ctx.folder_custom { ctx.options.folder.clone() } else { batch_default_folder(ctx.files) }
+    batch_set_text(hwnd, BATCH_ID_FOLDER, folder)
+    batch_set_text(hwnd, BATCH_ID_PATTERN, ctx.options.pattern)
+    batch_set_text(hwnd, BATCH_ID_FIRST_NUMBER, batch_num_text(ctx.options.first_number.to_u64()))
+    batch_set_text(hwnd, BATCH_ID_QUALITY, batch_num_text(ctx.options.quality.to_u64()))
+    batch_set_text(hwnd, BATCH_ID_PIXELS, batch_num_text(ctx.pixels_default.to_u64()))
+    batch_set_text(hwnd, BATCH_ID_PERCENT, batch_num_text(ctx.percent_default.to_u64()))
+
+    let format_index = if ctx.options.keep_format { 0u32 } else { ctx.options.format }
+    let clamped_format = if format_index <= 5u32 { format_index } else { 0u32 }
+    let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_FORMAT.to_i64(), BATCH_CB_SETCURSEL,
+                                          clamped_format.to_u64(), 0i64)
+    let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_CLASH.to_i64(), BATCH_CB_SETCURSEL,
+                                          batch_clash_index(ctx.options.clash).to_u64(), 0i64)
+    let _ = Batch.check_dlg_button(hwnd, BATCH_ID_MODE_CONVERT.to_i64(),
+                                   if ctx.options.rename_only { BATCH_BST_UNCHECKED } else { BATCH_BST_CHECKED })
+    let _ = Batch.check_dlg_button(hwnd, BATCH_ID_MODE_RENAME.to_i64(),
+                                   if ctx.options.rename_only { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
+    let _ = Batch.check_dlg_button(hwnd, BATCH_ID_SIZE_KEEP.to_i64(),
+                                   if ctx.options.size == BatchSize.Keep { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
+    let _ = Batch.check_dlg_button(hwnd, BATCH_ID_SIZE_LONGEST.to_i64(),
+                                   if ctx.options.size == BatchSize.LongestSide { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
+    let _ = Batch.check_dlg_button(hwnd, BATCH_ID_SIZE_PERCENT.to_i64(),
+                                   if ctx.options.size == BatchSize.Percent { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
+    let _ = Batch.check_dlg_button(hwnd, BATCH_ID_ENLARGE.to_i64(),
+                                   if ctx.options.enlarge { BATCH_BST_CHECKED } else { BATCH_BST_UNCHECKED })
+}
+
+priv fn batch_files_changed(mut ctx: BatchUi) needs { Batch } {
+    ctx.show_results = false
+    ctx.results.clear()
+    batch_reset_preview(mut ctx)
+    let _ = Batch.send_message_w(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()),
+                                 BATCH_LVM_SETITEMCOUNT, ctx.files.len(), BATCH_LVSICF_NOSCROLL.to_i64())
+    if !ctx.folder_custom {
+        let folder = batch_default_folder(ctx.files)
+        ctx.updating = true
+        batch_set_text(ctx.hwnd, BATCH_ID_FOLDER, folder)
+        ctx.updating = false
+    }
+    batch_refresh(mut ctx)
+}
+
+priv fn batch_add_paths(mut ctx: BatchUi, paths: Vec<str>) needs { Batch } {
+    if ctx.running || paths.is_empty() { return }
+    let seen: Set<str> = Set.new<str>()
+    for file in ctx.files {
+        seen.insert(batch_fold_key(file))
+    }
+    let added = false
+    for path in paths {
+        if path.is_empty() { continue }
+        let key = batch_fold_key(path)
+        if seen.insert(key) {
+            ctx.files.push(path.clone())
+            added = true
+        }
+    }
+    if added { batch_files_changed(mut ctx) }
+}
+
+priv fn batch_com_vtable(object: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr<u64>.from_raw(object).read()
+}
+
+priv fn batch_com_slot(vtable: u64, index: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr<u64>.from_raw(vtable).read_at(index)
+}
+
+priv fn batch_com_release(object: u64) needs { Batch, std.Unsafe } {
+    if object == 0u64 { return }
+    let vtable = batch_com_vtable(object)
+    if vtable == 0u64 { return }
+    let release = batch_com_slot(vtable, 2u64)
+    if release != 0u64 {
+        let _ = Batch.com_release(release, object)
+    }
+}
+
+priv fn batch_read_wide_ptr(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 { return "" }
+    let p = std.ffi.Ptr<u16>.from_raw(ptr)
+    let units: Vec<u16> = []
+    let i = 0u64
+    let unit = p.read_at(0u64)
+    while unit != 0u16 {
+        units.push(unit)
+        i += 1u64
+        unit = p.read_at(i)
+    }
+    wire.text(units.view_of())
+}
+
+priv fn batch_add_via_picker(mut ctx: BatchUi) needs { Batch, std.Unsafe } {
+    if ctx.running { return }
+    let init = Batch.co_initialize_ex(0u64, BATCH_COM_APARTMENTTHREADED)
+    if init < 0i32 { return }
+    defer Batch.co_uninitialize()
+    let dialog = 0u64
+    let created = Batch.co_create_instance(BATCH_FILES_OPEN_DIALOG_CLSID[0u64..4u64], 0u64,
+                                           BATCH_CLSCTX_INPROC_SERVER, BATCH_FILE_OPEN_DIALOG_IID[0u64..4u64],
+                                           mut dialog)
+    if created < 0i32 || dialog == 0u64 { return }
+    defer batch_com_release(dialog)
+    let vtable = batch_com_vtable(dialog)
+    let options = 0u32
+    if Batch.com_get_options(batch_com_slot(vtable, 10u64), dialog, mut options) < 0i32 { return }
+    if Batch.com_set_options(batch_com_slot(vtable, 9u64), dialog,
+                             options | BATCH_FOS_ALLOWMULTISELECT | BATCH_FOS_FILEMUSTEXIST |
+                             BATCH_FOS_FORCEFILESYSTEM) < 0i32 {
+        return
+    }
+    let empty = wire.wide("")
+    let images_name = wire.wide("Images")
+    let patterns = wire.wide(batch_image_patterns())
+    let all_name = wire.wide("All files")
+    let all_spec = wire.wide("*.*")
+    let images_name_ptr = Batch.lstrcat_w(mut images_name.view_of_mut(), empty.view_of())
+    let patterns_ptr = Batch.lstrcat_w(mut patterns.view_of_mut(), empty.view_of())
+    let all_name_ptr = Batch.lstrcat_w(mut all_name.view_of_mut(), empty.view_of())
+    let all_spec_ptr = Batch.lstrcat_w(mut all_spec.view_of_mut(), empty.view_of())
+    let specs: Vec<u16> = Vec.filled<u16>(16u64, 0u16)
+    let specs_ptr = Batch.lstrcat_w(mut specs.view_of_mut(), empty.view_of())
+    let slots = std.ffi.MutPtr<u64>.from_raw(specs_ptr)
+    slots.write_at(0u64, images_name_ptr)
+    slots.write_at(1u64, patterns_ptr)
+    slots.write_at(2u64, all_name_ptr)
+    slots.write_at(3u64, all_spec_ptr)
+    defer batch_keep(images_name)
+    defer batch_keep(patterns)
+    defer batch_keep(all_name)
+    defer batch_keep(all_spec)
+    defer batch_keep(specs)
+    if Batch.com_set_file_types(batch_com_slot(vtable, 4u64), dialog, 2u32, specs_ptr) < 0i32 { return }
+    if Batch.com_show(batch_com_slot(vtable, 3u64), dialog, ctx.hwnd) < 0i32 { return }
+    let array = 0u64
+    if Batch.com_get_results(batch_com_slot(vtable, 27u64), dialog, mut array) < 0i32 || array == 0u64 {
+        return
+    }
+    defer batch_com_release(array)
+    let array_vtable = batch_com_vtable(array)
+    let count = 0u32
+    if Batch.com_array_get_count(batch_com_slot(array_vtable, 7u64), array, mut count) < 0i32 { return }
+    let paths: Vec<str> = Vec.with_capacity<str>(count.to_u64())
+    let i = 0u32
+    while i < count {
+        let item = 0u64
+        if Batch.com_array_get_item_at(batch_com_slot(array_vtable, 8u64), array, i, mut item) >= 0i32 &&
+           item != 0u64 {
+            let item_vtable = batch_com_vtable(item)
+            let name_ptr = 0u64
+            if Batch.com_get_display_name(batch_com_slot(item_vtable, 5u64), item, BATCH_SIGDN_FILESYSPATH,
+                                          mut name_ptr) >= 0i32 && name_ptr != 0u64 {
+                let path = batch_read_wide_ptr(name_ptr)
+                Batch.co_task_mem_free(name_ptr)
+                if !path.is_empty() { paths.push(path) }
+            }
+            batch_com_release(item)
+        }
+        i += 1u32
+    }
+    batch_add_paths(mut ctx, paths)
+}
+
+priv fn batch_browse_folder(mut ctx: BatchUi) needs { Batch, std.Unsafe } {
+    if ctx.running { return }
+    let init = Batch.co_initialize_ex(0u64, BATCH_COM_APARTMENTTHREADED)
+    if init < 0i32 { return }
+    defer Batch.co_uninitialize()
+    let dialog = 0u64
+    let created = Batch.co_create_instance(BATCH_FILES_OPEN_DIALOG_CLSID[0u64..4u64], 0u64,
+                                           BATCH_CLSCTX_INPROC_SERVER, BATCH_FILE_OPEN_DIALOG_IID[0u64..4u64],
+                                           mut dialog)
+    if created < 0i32 || dialog == 0u64 { return }
+    defer batch_com_release(dialog)
+    let vtable = batch_com_vtable(dialog)
+    let options = 0u32
+    if Batch.com_get_options(batch_com_slot(vtable, 10u64), dialog, mut options) < 0i32 { return }
+    if Batch.com_set_options(batch_com_slot(vtable, 9u64), dialog,
+                             options | BATCH_FOS_PICKFOLDERS | BATCH_FOS_FORCEFILESYSTEM |
+                             BATCH_FOS_PATHMUSTEXIST) < 0i32 {
+        return
+    }
+    let current = batch_trim(batch_read_text(ctx.hwnd, BATCH_ID_FOLDER))
+    if !current.is_empty() {
+        let current_wide = wire.wide(current)
+        let item = 0u64
+        if Batch.sh_create_item_from_parsing_name(current_wide.view_of(), 0u64,
+                                                  BATCH_SHELL_ITEM_IID[0u64..4u64], mut item) >= 0i32 &&
+           item != 0u64 {
+            let _ = Batch.com_set_folder(batch_com_slot(vtable, 12u64), dialog, item)
+            batch_com_release(item)
+        }
+    }
+    if Batch.com_show(batch_com_slot(vtable, 3u64), dialog, ctx.hwnd) < 0i32 { return }
+    let item = 0u64
+    if Batch.com_get_result(batch_com_slot(vtable, 20u64), dialog, mut item) < 0i32 || item == 0u64 { return }
+    defer batch_com_release(item)
+    let item_vtable = batch_com_vtable(item)
+    let name_ptr = 0u64
+    if Batch.com_get_display_name(batch_com_slot(item_vtable, 5u64), item, BATCH_SIGDN_FILESYSPATH,
+                                  mut name_ptr) < 0i32 || name_ptr == 0u64 {
+        return
+    }
+    let path = batch_read_wide_ptr(name_ptr)
+    Batch.co_task_mem_free(name_ptr)
+    ctx.updating = true
+    batch_set_text(ctx.hwnd, BATCH_ID_FOLDER, path)
+    ctx.updating = false
+    ctx.folder_custom = true
+    batch_refresh(mut ctx)
+}
+
+priv fn batch_remove_selected(mut ctx: BatchUi) needs { Batch } {
+    if ctx.running { return }
+    let list = Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64())
+    let selected: Vec<u64> = []
+    let index = -1i64
+    while true {
+        let next = Batch.send_message_w(list, BATCH_LVM_GETNEXTITEM, index.to_u64(), BATCH_LVNI_SELECTED.to_i64())
+        if next < 0i64 { break }
+        index = next
+        selected.push(next.to_u64())
+    }
+    if selected.is_empty() { return }
+    let at = selected.len()
+    while at > 0u64 {
+        at -= 1u64
+        let position = selected[at]
+        if position < ctx.files.len() {
+            let _ = ctx.files.remove(position) ?? ""
+        }
+    }
+    batch_files_changed(mut ctx)
+}
+
+priv fn batch_clear_files(mut ctx: BatchUi) needs { Batch } {
+    if ctx.running { return }
+    ctx.files.clear()
+    batch_files_changed(mut ctx)
+}
+
+priv fn batch_drop_files(mut ctx: BatchUi, drop: u64) needs { Batch, Files } {
+    let paths: Vec<str> = []
+    if !ctx.running {
+        let count = Batch.drag_query_file_w(drop, 0xFFFFFFFFu32, .None, 0u32)
+        let i = 0u32
+        while i < count {
+            let length = Batch.drag_query_file_w(drop, i, .None, 0u32)
+            if length == 0u32 { i += 1u32; continue }
+            let cap = length.to_u64() + 1u64
+            let buf: Vec<u16> = Vec.filled<u16>(cap, 0u16)
+            let written = Batch.drag_query_file_w(drop, i, .Some(buf.view_of()), length + 1u32)
+            if written == 0u32 { i += 1u32; continue }
+            let path = wire.text(buf.view_of())
+            let attributes = batch_attributes(path)
+            if attributes != BATCH_INVALID_ATTRIBUTES && (attributes & BATCH_DIRECTORY_ATTRIBUTE) != 0u32 {
+                let folder = path.clone()
+                if !folder.is_empty() {
+                    let last = folder.byte(folder.len() - 1u64)
+                    if last != 92u8 && last != 47u8 { folder.push("\\") }
+                }
+                for name in images_in(folder) {
+                    paths.push(std.text.concat(folder, name))
+                }
+            } else if batch_is_image_path(path) {
+                paths.push(path)
+            }
+            i += 1u32
+        }
+    }
+    Batch.drag_finish(drop)
+    batch_add_paths(mut ctx, paths)
+}
+
+priv fn batch_request_cancel(mut ctx: BatchUi, close: bool) needs { Batch } {
+    if !ctx.running { return }
+    batch_cancel(ctx.shared_handle)
+    if close {
+        ctx.closing = true
+        ctx.cancel_requested = true
+        let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64()), BATCH_SW_SHOW)
+        let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_START.to_i64()), 0i32)
+        let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_CANCEL.to_i64()), 0i32)
+        batch_set_status(ctx, "Cancelling...")
+    } else if !ctx.cancel_requested {
+        ctx.cancel_requested = true
+        batch_set_text(ctx.hwnd, BATCH_ID_START, "Cancelling...")
+        let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_START.to_i64()), 0i32)
+        batch_set_status(ctx, "Cancelling...")
+    }
+}
+
+priv fn batch_abort_start(mut ctx: BatchUi) needs { Batch } {
+    ctx.running = false
+    ctx.cancel_requested = false
+    batch_set_text(ctx.hwnd, BATCH_ID_START, "&Start")
+    let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64()), BATCH_SW_HIDE)
+    batch_apply_idle(ctx)
+    batch_set_status(ctx, "Couldn't start")
+}
+
+priv fn batch_start_run(mut ctx: BatchUi) needs { Batch } {
+    if ctx.running || !ctx.reason.is_empty() { return }
+    if ctx.options.clash == BatchClash.Replace {
+        let text = wire.wide("Files that already have the results' names will be replaced. Continue?")
+        let caption = wire.wide("Batch convert")
+        let result = Batch.message_box_w(ctx.hwnd, text.view_of(), caption.view_of(),
+                                         BATCH_MB_YESNO | BATCH_MB_ICONWARNING | BATCH_MB_DEFBUTTON2)
+        if result != BATCH_IDYES { return }
+    }
+    batch_save_options(ctx)
+    ctx.show_results = false
+    ctx.results.clear()
+    ctx.running = true
+    ctx.closing = false
+    ctx.cancel_requested = false
+    ctx.run_rename = ctx.options.rename_only
+    ctx.run_folder = ctx.options.folder.clone()
+    ctx.progress_count = 0u64
+    ctx.progress_max = ctx.files.len()
+
+    let shared_result = std.hot.try_box_new_shared<BatchShared>(BatchShared {
+        cancel: std.sync.Atomic.new(false),
+        results: [],
+    })
+    let shared_handle = 0u64
+    match move shared_result {
+        .Ok(handle) => { shared_handle = handle },
+        .Err(_) => {
+            batch_abort_start(mut ctx)
+            return
+        },
+    }
+    let work_result = std.hot.try_box_new_shared<BatchWork>(BatchWork {
+        hwnd: ctx.hwnd,
+        shared: shared_handle,
+        files: batch_copy_files(ctx.files),
+        options: batch_copy_options(ctx.options),
+    })
+    let work_handle = 0u64
+    match move work_result {
+        .Ok(handle) => { work_handle = handle },
+        .Err(_) => {
+            let _ = std.hot.try_box_drop<BatchShared>(shared_handle)
+            batch_abort_start(mut ctx)
+            return
+        },
+    }
+    let proc = std.ffi.CFn.raw(Batch.worker_proc_sym())
+    let thread = Batch.create_thread(0u64, 0u64, proc, work_handle, 0u32, 0u64)
+    if thread == 0u64 {
+        let _ = std.hot.try_box_drop<BatchWork>(work_handle)
+        let _ = std.hot.try_box_drop<BatchShared>(shared_handle)
+        batch_abort_start(mut ctx)
+        return
+    }
+    ctx.shared_handle = shared_handle
+    ctx.thread_handle = thread
+
+    batch_disable_inputs(ctx)
+    let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_OPEN_FOLDER.to_i64()), BATCH_SW_HIDE)
+    batch_set_text(ctx.hwnd, BATCH_ID_START, "Cancel")
+    let _ = Batch.enable_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_START.to_i64()), 1i32)
+    let progress = Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64())
+    let _ = Batch.show_window(progress, BATCH_SW_SHOW)
+    let _ = Batch.send_message_w(progress, BATCH_PBM_SETRANGE32, 0u64, ctx.progress_max.to_i64())
+    let _ = Batch.send_message_w(progress, BATCH_PBM_SETPOS, 0u64, 0i64)
+    let status = std.text.concat("0 of ", batch_num_text(ctx.progress_max))
+    batch_set_status(ctx, status)
+    let _ = Batch.invalidate_rect(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()), 0u64, 0i32)
+}
+
+priv fn batch_finish_run(mut ctx: BatchUi) -> bool needs { Batch } {
+    if ctx.thread_handle != 0u64 {
+        let _ = Batch.wait_for_single_object(ctx.thread_handle, BATCH_WAIT_INFINITE)
+        let _ = Batch.close_handle(ctx.thread_handle)
+        ctx.thread_handle = 0u64
+    }
+    let results: Vec<BatchResult> = []
+    if ctx.shared_handle != 0u64 {
+        let shared = std.hot.try_box_into_inner<BatchShared>(ctx.shared_handle)
+        match move shared {
+            .Some(state) => { results = state.results },
+            .None => {},
+        }
+        ctx.shared_handle = 0u64
+    }
+    if results.len() < ctx.files.len() {
+        let old_size = results.len()
+        let i = old_size
+        while i < ctx.files.len() {
+            results.push(BatchResult { from: ctx.files[i].clone(), error: "No result" })
+            i += 1u64
+        }
+    } else if results.len() > ctx.files.len() {
+        results.truncate(ctx.files.len())
+    }
+    ctx.results = results
+    ctx.running = false
+    ctx.cancel_requested = false
+
+    let converted = 0u64
+    let skipped = 0u64
+    let failed = 0u64
+    let i = 0u64
+    while i < ctx.results.len() {
+        let good = ctx.results[i].error.is_empty() && !ctx.results[i].skipped && !ctx.results[i].to.is_empty()
+        if good {
+            converted += 1u64
+            ctx.wrote = true
+            if ctx.run_rename { ctx.files[i] = ctx.results[i].to.clone() }
+        } else if ctx.results[i].skipped {
+            skipped += 1u64
+        } else {
+            failed += 1u64
+        }
+        i += 1u64
+    }
+
+    ctx.last_folder = ""
+    if ctx.run_rename {
+        let j = 0u64
+        while j < ctx.results.len() {
+            if ctx.results[j].error.is_empty() && !ctx.results[j].skipped && !ctx.results[j].to.is_empty() {
+                ctx.last_folder = batch_normalize_folder(batch_folder_of(ctx.results[j].to))
+                break
+            }
+            j += 1u64
+        }
+        if ctx.last_folder.is_empty() && !ctx.files.is_empty() {
+            ctx.last_folder = batch_normalize_folder(batch_folder_of(ctx.files[0]))
+        }
+    } else {
+        ctx.last_folder = batch_normalize_folder(ctx.run_folder)
+    }
+
+    batch_reset_preview(mut ctx)
+    ctx.show_results = true
+    batch_set_text(ctx.hwnd, BATCH_ID_START, "&Start")
+    let _ = Batch.show_window(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_PROGRESS.to_i64()), BATCH_SW_HIDE)
+    batch_apply_idle(ctx)
+    let action = if ctx.run_rename { " renamed, " } else { " converted, " }
+    let status = std.text.concat(std.text.concat(batch_num_text(converted), action),
+                                 std.text.concat(batch_num_text(skipped), " skipped, "))
+    let full_status = std.text.concat(status, std.text.concat(batch_num_text(failed), " failed"))
+    batch_set_status(ctx, full_status)
+    let open = Batch.get_dlg_item(ctx.hwnd, BATCH_ID_OPEN_FOLDER.to_i64())
+    let _ = Batch.show_window(open, BATCH_SW_SHOW)
+    let _ = Batch.enable_window(open, if ctx.last_folder.is_empty() { 0i32 } else { 1i32 })
+    let _ = Batch.invalidate_rect(Batch.get_dlg_item(ctx.hwnd, BATCH_ID_LIST.to_i64()), 0u64, 0i32)
+    if ctx.closing {
+        ctx.closing = false
+        return true
+    }
+    false
+}
+
+priv fn batch_open_folder(ctx: BatchUi) needs { Batch } {
+    if ctx.last_folder.is_empty() { return }
+    let op = wire.wide("open")
+    let folder = wire.wide(ctx.last_folder)
+    let _ = Batch.shell_execute_w(ctx.hwnd, op.view_of(), folder.view_of(), 0u64, 0u64, BATCH_SW_SHOWNORMAL)
+}
+
+priv fn batch_shutdown(mut ctx: BatchUi) needs { Batch } {
+    if ctx.thread_handle != 0u64 {
+        batch_cancel(ctx.shared_handle)
+        let _ = Batch.wait_for_single_object(ctx.thread_handle, BATCH_WAIT_INFINITE)
+        let _ = Batch.close_handle(ctx.thread_handle)
+        ctx.thread_handle = 0u64
+    }
+    if ctx.shared_handle != 0u64 {
+        let _ = std.hot.try_box_drop<BatchShared>(ctx.shared_handle)
+        ctx.shared_handle = 0u64
+    }
+    if ctx.font != 0u64 {
+        let _ = Batch.delete_object(ctx.font)
+        ctx.font = 0u64
+    }
+}
+
+priv fn batch_dialog_init(hwnd: u64, mut ctx: BatchUi) -> i64 needs { Batch } {
+    ctx.hwnd = hwnd
+    ctx.dpi = batch_target_dpi(ctx.owner, hwnd)
+    ctx.font = batch_create_message_font(ctx.dpi)
+
+    batch_combo_add(hwnd, BATCH_ID_FORMAT, "Keep original")
+    batch_combo_add(hwnd, BATCH_ID_FORMAT, "JPEG")
+    batch_combo_add(hwnd, BATCH_ID_FORMAT, "PNG")
+    batch_combo_add(hwnd, BATCH_ID_FORMAT, "WebP")
+    batch_combo_add(hwnd, BATCH_ID_FORMAT, "TIFF")
+    batch_combo_add(hwnd, BATCH_ID_FORMAT, "BMP")
+    batch_combo_add(hwnd, BATCH_ID_CLASH, "Add a number")
+    batch_combo_add(hwnd, BATCH_ID_CLASH, "Skip")
+    batch_combo_add(hwnd, BATCH_ID_CLASH, "Replace")
+
+    let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_PATTERN.to_i64(), BATCH_EM_SETLIMITTEXT, 255u64, 0i64)
+    let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_FIRST_NUMBER.to_i64(), BATCH_EM_SETLIMITTEXT, 10u64, 0i64)
+    let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_QUALITY.to_i64(), BATCH_EM_SETLIMITTEXT, 3u64, 0i64)
+    let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_PIXELS.to_i64(), BATCH_EM_SETLIMITTEXT, 5u64, 0i64)
+    let _ = Batch.send_dlg_item_message_w(hwnd, BATCH_ID_PERCENT.to_i64(), BATCH_EM_SETLIMITTEXT, 5u64, 0i64)
+
+    batch_load_options(mut ctx)
+    ctx.updating = true
+    batch_fill_controls(hwnd, ctx)
+    ctx.updating = false
+
+    let outer = batch_apply_layout(hwnd, ctx.dpi, ctx.font)
+    batch_init_list(hwnd, ctx)
+    batch_center_dialog(hwnd, ctx.owner, outer)
+    let _ = Batch.show_window(Batch.get_dlg_item(hwnd, BATCH_ID_PROGRESS.to_i64()), BATCH_SW_HIDE)
+    let _ = Batch.show_window(Batch.get_dlg_item(hwnd, BATCH_ID_OPEN_FOLDER.to_i64()), BATCH_SW_HIDE)
+    Batch.drag_accept_files(hwnd, 1i32)
+    batch_refresh(mut ctx)
+    let list = Batch.get_dlg_item(hwnd, BATCH_ID_LIST.to_i64())
+    if list != 0u64 { let _ = Batch.set_focus(list) }
+    0i64
+}
+
+priv fn batch_combo_add(hwnd: u64, id: u32, text: str) needs { Batch } {
+    let wide = wire.wide(text)
+    let _ = Batch.send_dlg_item_message_ptr(hwnd, id.to_i64(), BATCH_CB_ADDSTRING, 0u64, wide.view_of())
+}
+
+priv fn batch_dialog_message(hwnd: u64, msg: u32, wp: u64, lp: i64, mut ctx: BatchUi) -> i64
+    needs { Batch, Files, std.Unsafe } {
+    if msg == BATCH_WM_COMMAND {
+        let id = (wp & 0xFFFFu64).to_u32()
+        let code = ((wp >> 16u64) & 0xFFFFu64).to_u32()
+        if code == BATCH_EN_CHANGE {
+            if !ctx.updating && !ctx.running {
+                if id == BATCH_ID_FOLDER { ctx.folder_custom = true }
+                if id == BATCH_ID_FOLDER || id == BATCH_ID_PATTERN || id == BATCH_ID_FIRST_NUMBER ||
+                   id == BATCH_ID_QUALITY || id == BATCH_ID_PIXELS || id == BATCH_ID_PERCENT {
+                    batch_refresh(mut ctx)
+                }
+            }
+            return 1i64
+        }
+        if code == BATCH_CBN_SELCHANGE {
+            if id == BATCH_ID_FORMAT || id == BATCH_ID_CLASH { batch_refresh(mut ctx) }
+            return 1i64
+        }
+        if code == BATCH_BN_CLICKED {
+            if id == BATCH_ID_MODE_CONVERT || id == BATCH_ID_MODE_RENAME || id == BATCH_ID_SIZE_KEEP ||
+               id == BATCH_ID_SIZE_LONGEST || id == BATCH_ID_SIZE_PERCENT || id == BATCH_ID_ENLARGE {
+                batch_refresh(mut ctx)
+                return 1i64
+            }
+            if id == BATCH_ID_ADD { batch_add_via_picker(mut ctx); return 1i64 }
+            if id == BATCH_ID_REMOVE { batch_remove_selected(mut ctx); return 1i64 }
+            if id == BATCH_ID_CLEAR { batch_clear_files(mut ctx); return 1i64 }
+            if id == BATCH_ID_BROWSE { batch_browse_folder(mut ctx); return 1i64 }
+            if id == BATCH_ID_START {
+                if ctx.running { batch_request_cancel(mut ctx, false) } else { batch_start_run(mut ctx) }
+                return 1i64
+            }
+            if id == BATCH_ID_OPEN_FOLDER { batch_open_folder(ctx); return 1i64 }
+        }
+        if id == BATCH_ID_CANCEL {
+            if ctx.running {
+                batch_request_cancel(mut ctx, true)
+                return 1i64
+            }
+            batch_save_options(ctx)
+            return BATCH_END_CODE
+        }
+        return 0i64
+    }
+    if msg == BATCH_WM_NOTIFY {
+        if lp == 0i64 { return 0i64 }
+        let header = std.ffi.Ptr<BatchNmHdr>.from_raw(lp.to_u64()).read()
+        let list = Batch.get_dlg_item(hwnd, BATCH_ID_LIST.to_i64())
+        if header.hwnd_from != list { return 0i64 }
+        if header.code != BATCH_LVN_GETDISPINFOW { return 0i64 }
+        let info = std.ffi.Ptr<BatchDispInfo>.from_raw(lp.to_u64()).read()
+        if (info.mask & BATCH_LVIF_TEXT) == 0u32 { return 0i64 }
+        let index = info.i_item.to_u64()
+        if index >= ctx.files.len() { return 0i64 }
+        let text = batch_disp_text(mut ctx, index, info.i_sub_item)
+        if info.text_ptr != 0u64 && info.text_max > 0i32 {
+            let wide = wire.wide(text)
+            let cap = info.text_max.to_u64()
+            let available = wide.len() - 1u64
+            let limit = cap - 1u64
+            let count = std.num.min(available, limit)
+            let ptr = std.ffi.MutPtr<u16>.from_raw(info.text_ptr)
+            let i = 0u64
+            while i < count {
+                ptr.write_at(i, wide[i])
+                i += 1u64
+            }
+            ptr.write_at(count, 0u16)
+        }
+        let _ = Batch.set_window_long_ptr_w(hwnd, BATCH_DWLP_MSGRESULT, 0i64)
+        return 1i64
+    }
+    if msg == BATCH_WM_DROPFILES {
+        batch_drop_files(mut ctx, wp)
+        return 1i64
+    }
+    if msg == BATCH_WM_DPICHANGED {
+        let dpi = ((wp >> 16u64) & 0xFFFFu64).to_u32()
+        ctx.dpi = dpi
+        let font = batch_create_message_font(dpi)
+        let mut_old = 0u64
+        if font != 0u64 {
+            mut_old = ctx.font
+            ctx.font = font
+        }
+        let outer = batch_apply_layout(hwnd, dpi, ctx.font)
+        batch_resize_columns(Batch.get_dlg_item(hwnd, BATCH_ID_LIST.to_i64()), dpi)
+        if mut_old != 0u64 { let _ = Batch.delete_object(mut_old) }
+        if lp != 0i64 {
+            let suggested = std.ffi.Ptr<BatchRect>.from_raw(lp.to_u64()).read()
+            let _ = Batch.set_window_pos(hwnd, 0u64, suggested.left, suggested.top, outer.w, outer.h,
+                                         BATCH_SWP_NOZORDER | BATCH_SWP_NOACTIVATE)
+        }
+        return 1i64
+    }
+    if msg == BATCH_WM_PROGRESS {
+        if !ctx.running { return 1i64 }
+        let finished = lp.to_u64()
+        if finished > ctx.progress_count {
+            ctx.progress_count = std.num.min(finished, ctx.progress_max)
+            let progress = Batch.get_dlg_item(hwnd, BATCH_ID_PROGRESS.to_i64())
+            let _ = Batch.send_message_w(progress, BATCH_PBM_SETPOS, ctx.progress_count, 0i64)
+            if !ctx.cancel_requested {
+                let status = std.text.concat(std.text.concat(batch_num_text(ctx.progress_count), " of "),
+                                             batch_num_text(ctx.progress_max))
+                batch_set_status(ctx, status)
+            }
+        }
+        return 1i64
+    }
+    if msg == BATCH_WM_WORKER_DONE {
+        let end = batch_finish_run(mut ctx)
+        if end { return BATCH_END_CODE }
+        return 1i64
+    }
+    if msg == BATCH_WM_CLOSE {
+        if ctx.running {
+            batch_request_cancel(mut ctx, true)
+            return 1i64
+        }
+        batch_save_options(ctx)
+        return BATCH_END_CODE
+    }
+    if msg == BATCH_WM_DESTROY {
+        Batch.drag_accept_files(hwnd, 0i32)
+        return 0i64
+    }
+    if msg == BATCH_WM_NCDESTROY {
+        batch_shutdown(mut ctx)
+        let _ = Batch.set_window_long_ptr_w(hwnd, BATCH_DWLP_USER, 0i64)
+        return 0i64
+    }
+    0i64
+}
+
+priv fn batch_dialog_dispatch(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    needs { Batch, Files, std.Unsafe } {
+    if msg == BATCH_WM_INITDIALOG {
+        let handle = lp.to_u64()
+        let _ = Batch.set_window_long_ptr_w(hwnd, BATCH_DWLP_USER, handle.to_i64())
+        let result = std.hot.try_with_box_mut<BatchUi, i64>(handle) { mut ctx =>
+            batch_dialog_init(hwnd, mut ctx)
+        }
+        return result ?? 0i64
+    }
+    let handle = Batch.get_window_long_ptr_w(hwnd, BATCH_DWLP_USER).to_u64()
+    if handle == 0u64 { return 0i64 }
+    let outcome = std.hot.try_with_box_mut<BatchUi, i64>(handle) { mut ctx =>
+        batch_dialog_message(hwnd, msg, wp, lp, mut ctx)
+    } ?? 0i64
+    if outcome == BATCH_END_CODE {
+        let _ = Batch.end_dialog(hwnd, 0i64)
+        return 1i64
+    }
+    outcome
+}
+
+@c_fn("coverslip_batch_dialog_proc")
+pub fn batch_dialog_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.Unsafe } {
+        provide { Batch } {
+            provide { Files } {
+                batch_dialog_dispatch(hwnd, msg, wp, lp)
+            }
+        }
+    }
+}
+
+priv fn batch_new_ui(owner: u64, move files: Vec<str>) -> BatchUi {
+    BatchUi {
+        owner: owner,
+        hwnd: 0u64,
+        font: 0u64,
+        dpi: 96u32,
+        files: files,
+        options: BatchOptions {},
+        preview: [],
+        preview_ready: [],
+        results: [],
+        show_results: false,
+        folder_custom: false,
+        updating: false,
+        running: false,
+        closing: false,
+        cancel_requested: false,
+        wrote: false,
+        first_number_valid: true,
+        quality_valid: true,
+        pixels_valid: true,
+        percent_valid: true,
+        reason: "",
+        last_folder: "",
+        run_folder: "",
+        run_rename: false,
+        pixels_default: BATCH_DEFAULT_PIXELS,
+        percent_default: BATCH_DEFAULT_PERCENT,
+        shared_handle: 0u64,
+        thread_handle: 0u64,
+        progress_count: 0u64,
+        progress_max: 0u64,
+    }
+}
+
+pub fn show_batch(owner: u64, path: str) -> bool needs { Batch, Files, Client, std.Unsafe } {
+    let files: Vec<str> = []
+    if !path.is_empty() {
+        let folder = folder_of(path)
+        let names = images_in(folder)
+        for name in names {
+            files.push(std.text.concat(folder, name))
+        }
+    }
+    let font = batch_message_font_template()
+    let template = batch_build_template(font)
+    let state = batch_new_ui(owner, move files)
+    let handle_result = std.hot.try_box_new<BatchUi>(move state)
+    let handle = 0u64
+    match move handle_result {
+        .Ok(value) => { handle = value },
+        .Err(_) => { return false },
+    }
+    defer batch_keep(template)
+    let instance = Batch.get_module_handle_w(0u64)
+    let proc = std.ffi.CFn.raw(Batch.dialog_proc_sym())
+    let result = Batch.dialog_box_indirect_param_w(instance, template.view_of(), owner, proc, handle.to_i64())
+    let _ = result
+    let cleanup = std.hot.try_with_box_mut<BatchUi, bool>(handle) { mut ctx =>
+        batch_shutdown(mut ctx)
+        true
+    }
+    let _ = cleanup
+    let wrote = false
+    let final_state = std.hot.try_box_into_inner<BatchUi>(handle)
+    match move final_state {
+        .Some(state) => { wrote = state.wrote },
+        .None => {},
+    }
+    wrote
+}

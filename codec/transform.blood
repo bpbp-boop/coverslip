@@ -1,0 +1,597 @@
+namespace coverslip_codec
+
+// WIC metadata orientation, colour-profile selection and the display
+// transform (colour conversion, 32bpp PBGRA and EXIF orientation). WIC objects are raw COM interface
+// pointers passed as u64; COM methods are reached with @indirect vtable calls.
+
+priv const TF_MAX_PROFILE_BYTES: u32 = 67_108_864u32  // 64 MiB
+priv const TF_WINCODEC_ERR_INSUFFICIENTBUFFER: u32 = 0x88982F8Cu32
+priv const TF_E_INVALIDARG: i32 = -2147024809i32  // 0x80070057
+priv const TF_WIDE_CAP: u64 = 64u64
+
+priv const TF_VT_UNKNOWN: u16 = 13u16
+priv const TF_VT_UI2: u16 = 18u16
+priv const TF_VT_UI4: u16 = 19u16
+priv const TF_WIC_COLOR_CONTEXT_PROFILE: u32 = 1u32
+
+// EXIF orientation constants for the WIC flip/rotator options.
+priv const TF_TRANSFORM_ROTATE90: u32 = 0x1u32
+priv const TF_TRANSFORM_ROTATE270: u32 = 0x3u32
+priv const TF_TRANSFORM_ROTATE180: u32 = 0x2u32
+priv const TF_TRANSFORM_FLIP_HORIZONTAL: u32 = 0x8u32
+priv const TF_TRANSFORM_FLIP_VERTICAL: u32 = 0x10u32
+
+// Windows GUID layout (16 bytes, align 4).
+@repr(C)
+@derive(Copy)
+priv struct TfGuid {
+    pub a: u32 = 0u32
+    pub b: u16 = 0u16
+    pub c: u16 = 0u16
+    pub d: [u8; 8] = [0u8; 8]
+}
+
+// x64 PROPVARIANT (24 bytes): vt/reserved at offset 0, 16-byte union at offset 8.
+@repr(C)
+@derive(Copy)
+priv struct TfPropVariant {
+    pub vt: u16 = 0u16
+    pub reserved1: u16 = 0u16
+    pub reserved2: u16 = 0u16
+    pub reserved3: u16 = 0u16
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+priv const TF_GUID_CONTAINER_FORMAT_HEIF: TfGuid = TfGuid {
+    a: 0xe1e62521u32,
+    b: 0x6787u16,
+    c: 0x405bu16,
+    d: [0xa3u8, 0x39u8, 0x50u8, 0x07u8, 0x15u8, 0xb5u8, 0x76u8, 0x3fu8],
+}
+
+priv const TF_GUID_PIXELFORMAT_32BGRA: TfGuid = TfGuid {
+    a: 0x6fddc324u32,
+    b: 0x4e03u16,
+    c: 0x4bfeu16,
+    d: [0xb1u8, 0x85u8, 0x3du8, 0x77u8, 0x76u8, 0x8du8, 0xc9u8, 0x0fu8],
+}
+
+priv const TF_GUID_PIXELFORMAT_32PBGRA: TfGuid = TfGuid {
+    a: 0x6fddc324u32,
+    b: 0x4e03u16,
+    c: 0x4bfeu16,
+    d: [0xb1u8, 0x85u8, 0x3du8, 0x77u8, 0x76u8, 0x8du8, 0xc9u8, 0x10u8],
+}
+
+// IWICMetadataQueryReader: 30989668-E1C9-4597-B395-458EEDB808DF.
+priv const TF_IID_IWIC_METADATA_QUERY_READER: TfGuid = TfGuid {
+    a: 0x30989668u32,
+    b: 0xe1c9u16,
+    c: 0x4597u16,
+    d: [0xb3u8, 0x95u8, 0x45u8, 0x8eu8, 0xedu8, 0xb8u8, 0x08u8, 0xdfu8],
+}
+
+extern service TransformApi {
+    @indirect fn query_interface(fp: u64, this: u64, riid: TfGuid, mut out: u64) -> i32
+    @indirect fn add_ref(fp: u64, this: u64) -> u32
+    @indirect fn release(fp: u64, this: u64) -> u32
+    // IWICBitmapDecoder (GetContainerFormat is vtable slot 5)
+    @indirect fn dec_get_container_format(fp: u64, this: u64, mut guid: TfGuid) -> i32
+    // IWICBitmapFrameDecode (GetMetadataQueryReader 8, GetColorContexts 9)
+    @indirect fn frame_get_metadata_reader(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn frame_get_color_contexts(fp: u64, this: u64, count: u32, @ptr contexts: Option<[u64]>, mut actual: u32) -> i32
+    // IWICMetadataQueryReader (GetMetadataByName is vtable slot 5)
+    @indirect fn reader_get_metadata(fp: u64, this: u64, @ptr name: [u16], mut var: TfPropVariant) -> i32
+    // IWICColorContext (InitializeFromExifColorSpace 5, GetType 6, GetProfileBytes 7)
+    @indirect fn context_initialize_exif(fp: u64, this: u64, value: u32) -> i32
+    @indirect fn context_get_type(fp: u64, this: u64, mut kind: u32) -> i32
+    @indirect fn context_get_profile_bytes(fp: u64, this: u64, size: u32, @ptr buf: Option<[u8]>, mut actual: u32) -> i32
+    // IWICBitmapSource (GetPixelFormat is vtable slot 4)
+    @indirect fn source_get_pixel_format(fp: u64, this: u64, mut guid: TfGuid) -> i32
+    // IWICImagingFactory (CreateFormatConverter 10, CreateBitmapFlipRotator 13, CreateColorContext 15, CreateColorTransformer 16)
+    @indirect fn factory_create_format_converter(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn factory_create_flip_rotator(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn factory_create_color_context(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn factory_create_color_transformer(fp: u64, this: u64, mut out: u64) -> i32
+    // IWICFormatConverter.Initialize (slot 8)
+    @indirect fn converter_initialize(fp: u64, this: u64, source: u64, dst_format: TfGuid, dither: u32,
+                                     palette: u64, alpha_threshold: f64, palette_type: u32) -> i32
+    // IWICColorTransform.Initialize (slot 8)
+    @indirect fn color_transform_initialize(fp: u64, this: u64, source: u64, src_ctx: u64, dst_ctx: u64,
+                                            dst_format: TfGuid) -> i32
+    // IWICBitmapFlipRotator.Initialize (slot 8)
+    @indirect fn flip_rotator_initialize(fp: u64, this: u64, source: u64, options: u32) -> i32
+    fn prop_variant_clear(mut var: TfPropVariant) -> i32 = "PropVariantClear"
+}
+
+// ---- COM helpers ----
+
+priv fn tf_slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let vtable = std.ffi.MutPtr<u64>.from_raw(obj).read()
+    std.ffi.MutPtr<u64>.from_raw(vtable).read_at(index)
+}
+
+priv fn tf_release(obj: u64) needs { TransformApi, std.Unsafe } {
+    if obj != 0u64 {
+        let _ = TransformApi.release(tf_slot(obj, 2u64), obj)
+    }
+}
+
+priv fn tf_add_ref(obj: u64) needs { TransformApi, std.Unsafe } {
+    if obj != 0u64 {
+        let _ = TransformApi.add_ref(tf_slot(obj, 1u64), obj)
+    }
+}
+
+priv fn tf_guid_eq(a: TfGuid, b: TfGuid) -> bool {
+    if a.a != b.a || a.b != b.b || a.c != b.c { return false }
+    for i in 0..8u64 {
+        if a.d[i] != b.d[i] { return false }
+    }
+    true
+}
+
+// ---- metadata ----
+
+// Copies ASCII `s` into `buf` as NUL-terminated UTF-16; returns the unit count including the NUL.
+priv fn tf_wide(s: str, mut buf: [u16]) -> u64 {
+    let cap = if buf.len() > 0u64 { buf.len() - 1u64 } else { 0u64 }
+    let n = std.num.min(s.len(), cap)
+    let i: u64 = 0
+    while i < n {
+        buf[i] = std.text.byte(s, i).to_u16()
+        i += 1u64
+    }
+    if buf.len() > 0u64 { buf[n] = 0u16 }
+    n + 1u64
+}
+
+priv fn tf_read_be32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32) |
+        (bytes[at + 1u64].to_u32() << 16u32) |
+        (bytes[at + 2u64].to_u32() << 8u32) |
+        bytes[at + 3u64].to_u32()
+}
+
+priv fn tf_query_uint_wide(reader: u64, name: [u16]) -> Option<u16> needs { TransformApi, std.Unsafe } {
+    let var = TfPropVariant {}
+    let hr = TransformApi.reader_get_metadata(tf_slot(reader, 5u64), reader, name, mut var)
+    let value: Option<u16> = .None
+    if hr >= 0i32 {
+        if var.vt == TF_VT_UI2 {
+            value = .Some((var.lo & 0xffffu64).to_u16())
+        } else if var.vt == TF_VT_UI4 {
+            let raw = var.lo & 0xffff_ffffu64
+            if raw <= 0xffffu64 { value = .Some(raw.to_u16()) }
+        }
+    }
+    let _ = TransformApi.prop_variant_clear(mut var)
+    value
+}
+
+priv fn tf_query_uint_str(reader: u64, name: str) -> Option<u16> needs { TransformApi, std.Unsafe } {
+    let buf: [u16; 64] = [0u16; 64]
+    let n = tf_wide(name, mut buf)
+    tf_query_uint_wide(reader, buf[0..n])
+}
+
+priv fn tf_query_nested(root: u64, path: [u16], name: [u16]) -> Option<u16> needs { TransformApi, std.Unsafe } {
+    let var = TfPropVariant {}
+    let hr = TransformApi.reader_get_metadata(tf_slot(root, 5u64), root, path, mut var)
+    let result: Option<u16> = .None
+    if hr >= 0i32 && var.vt == TF_VT_UNKNOWN && var.lo != 0u64 {
+        let punk = var.lo
+        let nested: u64 = 0
+        let qi = TransformApi.query_interface(tf_slot(punk, 0u64), punk, TF_IID_IWIC_METADATA_QUERY_READER, mut nested)
+        if qi >= 0i32 && nested != 0u64 {
+            result = tf_query_uint_wide(nested, name)
+            tf_release(nested)
+        }
+    }
+    let _ = TransformApi.prop_variant_clear(mut var)
+    if result is .Some(_) { return result }
+
+    // Fallback: query the slash-joined path directly from the root reader.
+    let full: [u16; 64] = [0u16; 64]
+    let plen = if path.len() > 0u64 { path.len() - 1u64 } else { 0u64 }
+    let nlen = if name.len() > 0u64 { name.len() - 1u64 } else { 0u64 }
+    let cap = TF_WIDE_CAP - 1u64
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < plen && at < cap {
+        full[at] = path[i]
+        at += 1u64
+        i += 1u64
+    }
+    if at < cap {
+        full[at] = 47u16  // '/'
+        at += 1u64
+    }
+    let j: u64 = 0u64
+    while j < nlen && at < cap {
+        full[at] = name[j]
+        at += 1u64
+        j += 1u64
+    }
+    full[at] = 0u16
+    tf_query_uint_wide(root, full[0..at + 1u64])
+}
+
+priv fn tf_read_frame_uint16(frame: u64, policy: str, item: str, blocks: [str]) -> Option<u16> needs { TransformApi, std.Unsafe } {
+    let root: u64 = 0
+    let hr = TransformApi.frame_get_metadata_reader(tf_slot(frame, 8u64), frame, mut root)
+    if hr < 0i32 || root == 0u64 { return .None }
+    let result: Option<u16> = .None
+    let direct = tf_query_uint_str(root, policy)
+    if direct is .Some(v) {
+        result = .Some(v)
+    } else {
+        let item_buf: [u16; 64] = [0u16; 64]
+        let item_len = tf_wide(item, mut item_buf)
+        for block in blocks {
+            let block_buf: [u16; 64] = [0u16; 64]
+            let block_len = tf_wide(block, mut block_buf)
+            let nested = tf_query_nested(root, block_buf[0..block_len], item_buf[0..item_len])
+            if nested is .Some(v) {
+                result = .Some(v)
+                break
+            }
+        }
+    }
+    tf_release(root)
+    result
+}
+
+// ---- ICC profile ----
+
+// Validates the ICC header and returns the declared profile size when valid.
+priv fn tf_parse_icc(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 132u64 { return .None }
+    let declared = tf_read_be32(bytes, 0u64)
+    if declared < 132u32 || declared.to_u64() > bytes.len() { return .None }
+    if !std.bytes.eq(bytes[36..40], b"acsp") { return .None }
+    let count = tf_read_be32(bytes, 128u64).to_u64()
+    let size = declared.to_u64()
+    if count > (size - 132u64) / 12u64 { return .None }
+    .Some(size)
+}
+
+// Returns (offset, length) of a tag inside `data` bounded by the declared profile size.
+priv fn tf_find_icc_tag(data: [u8], size: u64, sig: [u8]) -> Option<(u64, u64)> {
+    if size < 132u64 { return .None }
+    let count = tf_read_be32(data, 128u64).to_u64()
+    if count > (size - 132u64) / 12u64 { return .None }
+    let i: u64 = 0u64
+    while i < count {
+        let entry = 132u64 + i * 12u64
+        if std.bytes.eq(data[entry..entry + 4u64], sig) {
+            let offset = tf_read_be32(data, entry + 4u64).to_u64()
+            let length = tf_read_be32(data, entry + 8u64).to_u64()
+            if offset < 132u64 || offset > size || length > size - offset { return .None }
+            return .Some((offset, length))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tf_trim_space_tab(move bytes: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start < bytes.len() && (bytes[start] == 32u8 || bytes[start] == 9u8) { start += 1u64 }
+    let end: u64 = bytes.len()
+    while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8) { end -= 1u64 }
+    if start == 0u64 && end == bytes.len() { return bytes }
+    bytes[start..end].to_vec()
+}
+
+priv fn tf_lower_ascii(text: [u8], length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = std.num.min(length, text.len())
+    let i: u64 = 0u64
+    while i < n && text[i] != 0u8 {
+        let c = text[i]
+        if c >= 65u8 && c <= 90u8 { c = c + 32u8 }
+        out.push(c)
+        i += 1u64
+    }
+    tf_trim_space_tab(move out)
+}
+
+
+// Lower-cased, trimmed ASCII description of the profile, matching "srgb iec61966-2.1" for sRGB.
+priv fn tf_profile_description(data: [u8], icc_size: u64) -> Vec<u8> {
+    let found = tf_find_icc_tag(data, icc_size, b"desc")
+    let .Some(pair) = found else { return [] }
+    let offset = pair.0
+    let size = pair.1
+    if size < 12u64 { return [] }
+    let tag = data[offset..offset + size]
+    if std.bytes.eq(tag[0..4], b"desc") {
+        let length = tf_read_be32(tag, 8u64).to_u64()
+        let count = if length > size - 12u64 { size - 12u64 } else { length }
+        return tf_lower_ascii(tag[12..12u64 + count], count)
+    }
+    if std.bytes.eq(tag[0..4], b"mluc") {
+        if size < 16u64 { return [] }
+        let records = tf_read_be32(tag, 8u64).to_u64()
+        let record_size = tf_read_be32(tag, 12u64).to_u64()
+        if record_size < 12u64 || records > (size - 16u64) / record_size || records == 0u64 { return [] }
+        // Windows writes en-US first, so the first record is the one used.
+        let length = tf_read_be32(tag, 20u64).to_u64()
+        let offset2 = tf_read_be32(tag, 24u64).to_u64()
+        if offset2 > size || length > size - offset2 { return [] }
+        let text: Vec<u8> = []
+        let i: u64 = 0u64
+        while i + 1u64 < length {
+            let ch = (tag[offset2 + i].to_u32() << 8u32) | tag[offset2 + i + 1u64].to_u32()
+            if ch == 0u32 { break }
+            if ch < 0x80u32 {
+                let c = ch.to_u8()
+                if c >= 65u8 && c <= 90u8 { c = c + 32u8 }
+                text.push(c)
+            }
+            i += 2u64
+        }
+        return tf_trim_space_tab(move text)
+    }
+    []
+}
+
+priv fn tf_is_rgb_space(data: [u8], icc_size: u64) -> bool {
+    icc_size >= 20u64 && std.bytes.eq(data[16..20], b"RGB ")
+}
+
+priv fn tf_context_profile_bytes(context: u64) -> Option<Vec<u8>> needs { TransformApi, std.Unsafe } {
+    let size: u32 = 0u32
+    let hr = TransformApi.context_get_profile_bytes(tf_slot(context, 7u64), context, 0u32, .None, mut size)
+    if size == 0u32 || size > TF_MAX_PROFILE_BYTES { return .None }
+    if hr < 0i32 && hr.to_u32() != TF_WINCODEC_ERR_INSUFFICIENTBUFFER { return .None }
+    let bytes: Vec<u8> = Vec.with_capacity(size.to_u64())
+    bytes.resize_u8(size.to_u64(), 0u8)
+    let actual: u32 = 0u32
+    let hr2 = TransformApi.context_get_profile_bytes(tf_slot(context, 7u64), context, size,
+        .Some(std.Vec.view_of_mut(mut bytes)), mut actual)
+    if hr2 < 0i32 || actual > size { return .None }
+    bytes.resize_u8(actual.to_u64(), 0u8)
+    .Some(move bytes)
+}
+
+priv fn tf_exif_color_space(frame: u64) -> Option<u16> needs { TransformApi, std.Unsafe } {
+    tf_read_frame_uint16(frame, "System.Photo.ColorSpace", "{ushort=40961}",
+        ["/app1/ifd/exif", "/ifd/exif"])
+}
+
+// EXIF orientation of a frame, 1 to 8. 1 when absent, invalid or already applied by the codec.
+pub fn read_orientation(wic: u64, decoder: u64, frame: u64) -> u32 needs { TransformApi, std.Unsafe } {
+    let _ = wic
+    if frame == 0u64 { return 1u32 }
+    if decoder != 0u64 {
+        let container = TfGuid {}
+        let hr = TransformApi.dec_get_container_format(tf_slot(decoder, 5u64), decoder, mut container)
+        if hr >= 0i32 && tf_guid_eq(container, TF_GUID_CONTAINER_FORMAT_HEIF) {
+            return 1u32  // the HEIF decoder already applies the rotation
+        }
+    }
+    let result = tf_read_frame_uint16(frame, "System.Photo.Orientation", "{ushort=274}",
+        ["/app1/ifd", "/ifd"])
+    let .Some(value) = result else { return 1u32 }
+    if value >= 1u16 && value <= 8u16 { value.to_u32() } else { 1u32 }
+}
+
+// The colour profile to convert from. 0 when there is none or it is already sRGB.
+pub fn read_profile(wic: u64, frame: u64) -> u64 needs { TransformApi, std.Unsafe } {
+    if wic == 0u64 || frame == 0u64 { return 0u64 }
+
+    let count: u32 = 0u32
+    let hr0 = TransformApi.frame_get_color_contexts(tf_slot(frame, 9u64), frame, 0u32, .None, mut count)
+    if hr0 >= 0i32 && count > 0u32 {
+        // WIC fills an array of pre-created color context objects rather than allocating them.
+        let raw: Vec<u64> = Vec.with_capacity(count.to_u64())
+        while raw.len() < count.to_u64() { raw.push(0u64) }
+        let created = true
+        let i: u64 = 0u64
+        while i < count.to_u64() {
+            let ctx: u64 = 0u64
+            let hr = TransformApi.factory_create_color_context(tf_slot(wic, 15u64), wic, mut ctx)
+            if hr < 0i32 {
+                created = false
+                break
+            }
+            raw[i] = ctx
+            i += 1u64
+        }
+
+        let selected: u64 = 0u64
+        let already_srgb = false
+        if created {
+            let actual: u32 = 0u32
+            let hr = TransformApi.frame_get_color_contexts(tf_slot(frame, 9u64), frame, count,
+                .Some(std.Vec.view_of_mut(mut raw)), mut actual)
+            if hr >= 0i32 {
+                let total = if actual < count { actual } else { count }
+                let j: u64 = 0u64
+                while j < total.to_u64() && selected == 0u64 && !already_srgb {
+                    let context = raw[j]
+                    raw[j] = 0u64
+                    let keep = false
+                    if context != 0u64 {
+                        let kind: u32 = 0u32
+                        let th = TransformApi.context_get_type(tf_slot(context, 6u64), context, mut kind)
+                        if th >= 0i32 && kind == TF_WIC_COLOR_CONTEXT_PROFILE {
+                            let bytes = tf_context_profile_bytes(context)
+                            if bytes is .Some(b) {
+                                let data = std.Vec.view_of(b)
+                                let parsed = tf_parse_icc(data)
+                                if parsed is .Some(icc_size) {
+                                    if tf_is_rgb_space(data, icc_size) {
+                                        let desc = tf_profile_description(data, icc_size)
+                                        if std.bytes.eq(std.Vec.view_of(desc), b"srgb iec61966-2.1") {
+                                            already_srgb = true
+                                        } else {
+                                            selected = context
+                                            keep = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !keep { tf_release(context) }
+                    j += 1u64
+                }
+            }
+        }
+        for p in raw {
+            if p != 0u64 { tf_release(p) }
+        }
+        if already_srgb {
+            if selected != 0u64 { tf_release(selected) }
+            return 0u64
+        }
+        if selected != 0u64 { return selected }
+    }
+
+    // No embedded profile: EXIF ColorSpace == 2 means Adobe RGB (EXIF defines 1 as sRGB).
+    let space = tf_exif_color_space(frame)
+    if space is .Some(2u16) {
+        let context: u64 = 0u64
+        let hr = TransformApi.factory_create_color_context(tf_slot(wic, 15u64), wic, mut context)
+        if hr >= 0i32 && context != 0u64 {
+            let ih = TransformApi.context_initialize_exif(tf_slot(context, 5u64), context, 2u32)
+            if ih >= 0i32 { return context }
+            tf_release(context)
+        }
+    }
+    0u64
+}
+
+// Wraps `source` so it yields upright sRGB pixels in 32bppPBGRA. Lazy: copies no pixels itself.
+// `out` receives an owned IWICBitmapSource reference (or 0); returns the HRESULT.
+pub fn to_display(wic: u64, source: u64, orientation: u32, profile: u64, mut out: u64) -> i32 needs { TransformApi, std.Unsafe } {
+    // out.Reset()
+    if out != 0u64 {
+        tf_release(out)
+        out = 0u64
+    }
+    if wic == 0u64 || source == 0u64 { return TF_E_INVALIDARG }
+    let ori = if orientation < 1u32 || orientation > 8u32 { 1u32 } else { orientation }
+
+    let source_format = TfGuid {}
+    let hr0 = TransformApi.source_get_pixel_format(tf_slot(source, 4u64), source, mut source_format)
+    if hr0 < 0i32 { return hr0 }
+    let format = source_format
+    let image: u64 = source
+    let owned = false  // whether image holds a reference we must release or transfer
+
+    if profile != 0u64 {
+        if !tf_guid_eq(format, TF_GUID_PIXELFORMAT_32BGRA) {
+            let convert: u64 = 0u64
+            let hr = TransformApi.factory_create_format_converter(tf_slot(wic, 10u64), wic, mut convert)
+            if hr < 0i32 {
+                if owned { tf_release(image) }
+                return hr
+            }
+            let ih = TransformApi.converter_initialize(tf_slot(convert, 8u64), convert, source,
+                TF_GUID_PIXELFORMAT_32BGRA, 0u32, 0u64, 0.0f64, 0u32)
+            if ih < 0i32 {
+                tf_release(convert)
+                if owned { tf_release(image) }
+                return ih
+            }
+            if owned { tf_release(image) }
+            image = convert
+            owned = true
+        }
+
+        let srgb: u64 = 0u64
+        let hr = TransformApi.factory_create_color_context(tf_slot(wic, 15u64), wic, mut srgb)
+        if hr >= 0i32 {
+            hr = TransformApi.context_initialize_exif(tf_slot(srgb, 5u64), srgb, 1u32)
+        }
+        let transform: u64 = 0u64
+        if hr >= 0i32 {
+            hr = TransformApi.factory_create_color_transformer(tf_slot(wic, 16u64), wic, mut transform)
+        }
+        if hr >= 0i32 {
+            hr = TransformApi.color_transform_initialize(tf_slot(transform, 8u64), transform, image,
+                profile, srgb, TF_GUID_PIXELFORMAT_32BGRA)
+        }
+        if hr >= 0i32 {
+            if owned { tf_release(image) }
+            image = transform
+            owned = true
+            format = TF_GUID_PIXELFORMAT_32BGRA
+        } else {
+            // Show the image untransformed rather than failing the whole load.
+            if transform != 0u64 { tf_release(transform) }
+            if owned { tf_release(image) }
+            image = source
+            owned = false
+            let gf = TransformApi.source_get_pixel_format(tf_slot(source, 4u64), source, mut format)
+            if gf < 0i32 {
+                if srgb != 0u64 { tf_release(srgb) }
+                return gf
+            }
+        }
+        if srgb != 0u64 { tf_release(srgb) }
+    }
+
+    if !tf_guid_eq(format, TF_GUID_PIXELFORMAT_32PBGRA) {
+        let convert: u64 = 0u64
+        let hr = TransformApi.factory_create_format_converter(tf_slot(wic, 10u64), wic, mut convert)
+        if hr < 0i32 {
+            if owned { tf_release(image) }
+            return hr
+        }
+        let ih = TransformApi.converter_initialize(tf_slot(convert, 8u64), convert, image,
+            TF_GUID_PIXELFORMAT_32PBGRA, 0u32, 0u64, 0.0f64, 0u32)
+        if ih < 0i32 {
+            tf_release(convert)
+            if owned { tf_release(image) }
+            return ih
+        }
+        if owned { tf_release(image) }
+        image = convert
+        owned = true
+    }
+
+    // WIC applies the flip before the rotation, so the flip axes are swapped for 5 and 7.
+    let options: u32 = 0u32
+    if ori == 2u32 {
+        options = TF_TRANSFORM_FLIP_HORIZONTAL
+    } else if ori == 3u32 {
+        options = TF_TRANSFORM_ROTATE180
+    } else if ori == 4u32 {
+        options = TF_TRANSFORM_FLIP_VERTICAL
+    } else if ori == 5u32 {
+        options = TF_TRANSFORM_ROTATE90 | TF_TRANSFORM_FLIP_VERTICAL
+    } else if ori == 6u32 {
+        options = TF_TRANSFORM_ROTATE90
+    } else if ori == 7u32 {
+        options = TF_TRANSFORM_ROTATE90 | TF_TRANSFORM_FLIP_HORIZONTAL
+    } else if ori == 8u32 {
+        options = TF_TRANSFORM_ROTATE270
+    }
+    if ori != 1u32 {
+        let rotator: u64 = 0u64
+        let hr = TransformApi.factory_create_flip_rotator(tf_slot(wic, 13u64), wic, mut rotator)
+        if hr < 0i32 {
+            if owned { tf_release(image) }
+            return hr
+        }
+        let ih = TransformApi.flip_rotator_initialize(tf_slot(rotator, 8u64), rotator, image, options)
+        if ih < 0i32 {
+            tf_release(rotator)
+            if owned { tf_release(image) }
+            return ih
+        }
+        if owned { tf_release(image) }
+        image = rotator
+        owned = true
+    }
+
+    if !owned { tf_add_ref(image) }
+    out = image
+    0i32
+}

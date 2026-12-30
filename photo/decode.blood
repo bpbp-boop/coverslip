@@ -1,0 +1,27 @@
+namespace transfuse
+
+/// A straight RGBA raster with a pending EXIF-style transform. A viewer can rotate
+/// the fitted viewport instead of allocating a second camera-sized raster.
+pub struct Photo {
+    pub raster: image.Image
+    pub orientation: u32 = 1
+}
+
+pub fn open_photo(bytes: [u8]) -> Option<Photo> needs { std.tasks.Tasks } {
+    if is_avif(bytes) || is_heic(bytes) {
+        let picture = decode_heic(bytes) catch { _ => return .None }
+        return .Some(move picture)
+    }
+    if is_raw(bytes) {
+        let picture = decode_raw(bytes) catch { _ => return .None }
+        return .Some(move picture)
+    }
+    .None
+}
+
+/// For consumers that need every pixel upright, including the codec comparison.
+pub fn decode_photo(bytes: [u8]) -> Option<image.Image> needs { std.tasks.Tasks } {
+    let .Some(photo) = open_photo(bytes) else { return .None }
+    let Photo { raster, orientation } = photo
+    .Some(turned(move raster, orientation.to_u64()))
+}

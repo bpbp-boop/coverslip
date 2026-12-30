@@ -1,0 +1,532 @@
+namespace coverslip
+
+// Win32 clipboard image/file paste and image copy (CF_DIB + optional PNG).
+
+extern service Clipboard {
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn set_clipboard_data(format: u32, mem: u64) -> u64 = "SetClipboardData"
+    fn get_clipboard_data(format: u32) -> u64 = "GetClipboardData"
+    fn register_clipboard_format_w(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_free(mem: u64) -> u64 = "GlobalFree"
+    fn global_lock(mem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(mem: u64) -> i32 = "GlobalUnlock"
+    fn global_size(mem: u64) -> u64 = "GlobalSize"
+    fn sleep(ms: u32) = "Sleep"
+    fn get_temp_path2_w(cap: u32, @ptr buf: [u16]) -> u32 = "GetTempPath2W"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn create_file_w(@ptr name: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn delete_file_w(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn write_file_bytes(h: u64, @ptr buf: [u8], n: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn write_file_raw(h: u64, buf: u64, n: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn drag_query_file_w(drop: u64, index: u32, @ptr path: Option<[u16]>, cap: u32) -> u32 = "DragQueryFileW"
+    fn rtl_move_memory(dst: u64, @ptr src: [u8], count: u64) = "RtlMoveMemory"
+}
+
+priv const CLIPBOARD_CF_DIB: u32 = 8u32
+priv const CLIPBOARD_CF_HDROP: u32 = 15u32
+priv const CLIPBOARD_CF_DIBV5: u32 = 17u32
+priv const CLIPBOARD_GMEM_MOVEABLE: u32 = 0x0002u32
+priv const CLIPBOARD_GENERIC_WRITE: u32 = 0x40000000u32
+priv const CLIPBOARD_CREATE_NEW: u32 = 1u32
+priv const CLIPBOARD_FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100u32
+priv const CLIPBOARD_INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const CLIPBOARD_ERROR_FILE_EXISTS: u32 = 80u32
+priv const CLIPBOARD_ERROR_ALREADY_EXISTS: u32 = 183u32
+priv const CLIPBOARD_KIND_NONE: u32 = 0u32
+priv const CLIPBOARD_KIND_FILE: u32 = 1u32
+priv const CLIPBOARD_KIND_PNG: u32 = 2u32
+priv const CLIPBOARD_KIND_JPEG: u32 = 3u32
+priv const CLIPBOARD_KIND_DIB: u32 = 4u32
+
+@derive(Copy)
+priv struct ClipboardDibInfo {
+    size: u64
+    offset: u32
+}
+
+priv struct ClipboardSource {
+    kind: u32
+    path: str
+    global: u64
+    dib_size: u64
+    dib_offset: u32
+}
+
+// Tries OpenClipboard for about 100 ms, matching the original retry loop.
+priv fn clipboard_open(owner: u64) -> bool needs { Clipboard } {
+    let attempt = 0u32
+    while attempt < 11u32 {
+        if Clipboard.open_clipboard(owner) != 0i32 { return true }
+        if attempt < 10u32 { Clipboard.sleep(10u32) }
+        attempt += 1u32
+    }
+    false
+}
+
+priv fn clipboard_read_u16(p: std.ffi.Ptr<u8>, at: u64) -> u16 needs { std.Unsafe } {
+    p.read_at(at).to_u16() | (p.read_at(at + 1u64).to_u16() << 8u16)
+}
+
+priv fn clipboard_read_u32(p: std.ffi.Ptr<u8>, at: u64) -> u32 needs { std.Unsafe } {
+    p.read_at(at).to_u32()
+        | (p.read_at(at + 1u64).to_u32() << 8u32)
+        | (p.read_at(at + 2u64).to_u32() << 16u32)
+        | (p.read_at(at + 3u64).to_u32() << 24u32)
+}
+
+priv fn clipboard_read_i32(p: std.ffi.Ptr<u8>, at: u64) -> i32 needs { std.Unsafe } {
+    std.u32.cast_signed(clipboard_read_u32(p, at))
+}
+
+priv fn clipboard_masks_valid(p: std.ffi.Ptr<u8>, size: u64, at: u64) -> bool needs { std.Unsafe } {
+    at + 12u64 <= size
+        && clipboard_read_u32(p, at) != 0u32
+        && clipboard_read_u32(p, at + 4u64) != 0u32
+        && clipboard_read_u32(p, at + 8u64) != 0u32
+}
+
+priv fn clipboard_bytes_equal(p: std.ffi.Ptr<u8>, a: u64, b: u64, count: u64) -> bool needs { std.Unsafe } {
+    let i = 0u64
+    while i < count {
+        if p.read_at(a + i) != p.read_at(b + i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn clipboard_mul_wrap(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+// Reads only the header fields that decide where the pixels start; the DIB itself is never decoded here.
+priv fn clipboard_parse_dib(p: std.ffi.Ptr<u8>, size: u64, mut info: ClipboardDibInfo) -> bool needs { std.Unsafe } {
+    if size < 4u64 { return false }
+    let header_size = clipboard_read_u32(p, 0u64)
+    let width = 0u32
+    let height = 0i64
+    let bits = 0u32
+    let compression = 0u32
+    let mask_bytes = 0u32
+    let palette_entries = 0u32
+    let entry_size = 4u64
+    if header_size == 12u32 {
+        if size < 12u64 { return false }
+        let w_raw = clipboard_read_u16(p, 4u64)
+        let h_raw = clipboard_read_u16(p, 6u64)
+        let planes = clipboard_read_u16(p, 8u64)
+        bits = clipboard_read_u16(p, 10u64).to_u32()
+        let w_signed = if w_raw >= 32768u16 { w_raw.to_i64() - 65536i64 } else { w_raw.to_i64() }
+        let h_signed = if h_raw >= 32768u16 { h_raw.to_i64() - 65536i64 } else { h_raw.to_i64() }
+        if w_signed <= 0i64 || h_signed == 0i64 || planes != 1u16 { return false }
+        if bits != 1u32 && bits != 4u32 && bits != 8u32 && bits != 24u32 { return false }
+        width = w_signed.to_u32()
+        height = h_signed
+        entry_size = 3u64
+        if bits <= 8u32 { palette_entries = 1u32 << bits }
+    } else {
+        if header_size != 40u32 && header_size != 52u32 && header_size != 56u32 && header_size != 108u32 && header_size != 124u32 {
+            return false
+        }
+        if size < header_size.to_u64() { return false }
+        let w_signed = clipboard_read_i32(p, 4u64)
+        let h_signed = clipboard_read_i32(p, 8u64)
+        let planes = clipboard_read_u16(p, 12u64)
+        bits = clipboard_read_u16(p, 14u64).to_u32()
+        compression = clipboard_read_u32(p, 16u64)
+        let colors_used = clipboard_read_u32(p, 32u64)
+        if w_signed <= 0i32 || h_signed == 0i32 || planes != 1u16 { return false }
+        if bits != 1u32 && bits != 4u32 && bits != 8u32 && bits != 16u32 && bits != 24u32 && bits != 32u32 {
+            return false
+        }
+        if compression > 6u32 { return false }
+        if compression == 1u32 && bits != 8u32 { return false }
+        if compression == 2u32 && bits != 4u32 { return false }
+        if (compression == 3u32 || compression == 6u32) && bits != 16u32 && bits != 32u32 { return false }
+        if header_size == 40u32 && (compression == 3u32 || compression == 6u32) {
+            mask_bytes = if compression == 6u32 { 16u32 } else { 12u32 }
+        }
+        width = w_signed.to_u32()
+        height = h_signed.to_i64()
+        if bits <= 8u32 {
+            let maximum = 1u32 << bits
+            palette_entries = if colors_used == 0u32 { maximum } else { colors_used }
+            if palette_entries > maximum { return false }
+        } else {
+            palette_entries = colors_used
+        }
+    }
+
+    if compression == 3u32 || compression == 6u32 {
+        if header_size == 40u32 {
+            if size < 40u64 + mask_bytes.to_u64() || !clipboard_masks_valid(p, size, 40u64) { return false }
+        } else {
+            if compression == 6u32 && header_size < 56u32 { return false }
+            if !clipboard_masks_valid(p, size, 40u64) { return false }
+        }
+    }
+
+    let row_bytes = (width.to_u64() * bits.to_u64() + 31u64) / 32u64 * 4u64
+    let rows = if height < 0i64 { (-height).to_u64() } else { height.to_u64() }
+    let palette_bytes = palette_entries.to_u64() * entry_size
+    let extra_masks = mask_bytes.to_u64()
+
+    // Windows synthesises CF_DIBV5 from a 40-byte BI_BITFIELDS CF_DIB by leaving the mask bytes after the new
+    // header. Recognise that layout only when the bytes repeat the header masks and the size is exact.
+    if header_size >= 52u32 && (compression == 3u32 || compression == 6u32) {
+        if compression == 6u32 && header_size < 56u32 { return false }
+        let repeated = if compression == 6u32 { 16u64 } else { 12u64 }
+        let base = header_size.to_u64() + repeated
+        if base <= size && palette_bytes <= size - base {
+            if size - base - palette_bytes == clipboard_mul_wrap(row_bytes, rows)
+                && clipboard_bytes_equal(p, header_size.to_u64(), 40u64, repeated) {
+                extra_masks = repeated
+            }
+        }
+    }
+
+    let at = header_size.to_u64() + extra_masks
+    if at > size { return false }
+    if palette_bytes > size - at { return false }
+    at += palette_bytes
+    if at >= size { return false }  // no pixel data at all
+    if compression == 0u32 || compression == 3u32 || compression == 6u32 {
+        // A CF_DIBV5 may carry a profile after the pixels, so only require the pixels to fit.
+        if row_bytes == 0u64 || rows > (size - at) / row_bytes { return false }
+    }
+    if size > 0xFFFFFFFFu64 - 14u64 { return false }
+    let off_bits = 14u64 + at
+    if off_bits > 0xFFFFFFFFu64 { return false }
+    info.size = size
+    info.offset = off_bits.to_u32()
+    true
+}
+
+priv fn clipboard_read_dib_info(global: u64, mut info: ClipboardDibInfo) -> bool needs { Clipboard, std.Unsafe } {
+    let size = Clipboard.global_size(global)
+    if size == 0u64 { return false }
+    let locked = Clipboard.global_lock(global)
+    if locked == 0u64 { return false }
+    let ok = clipboard_parse_dib(std.ffi.Ptr<u8>.from_raw(locked), size, mut info)
+    let _ = Clipboard.global_unlock(global)
+    ok
+}
+
+priv fn clipboard_one_file(drop: u64) -> str needs { Clipboard, std.Unsafe } {
+    if Clipboard.drag_query_file_w(drop, 0xFFFFFFFFu32, .None, 0u32) != 1u32 { return "" }
+    let length = Clipboard.drag_query_file_w(drop, 0u32, .None, 0u32)
+    if length == 0u32 { return "" }
+    let count = length.to_u64() + 1u64
+    let buf: Vec<u16> = Vec.with_capacity(count)
+    let i = 0u64
+    while i < count {
+        buf.push(0u16)
+        i += 1u64
+    }
+    let got = Clipboard.drag_query_file_w(drop, 0u32, .Some(buf[0u64..count]), length + 1u32)
+    if got != length { return "" }
+    std.utf16.utf16_to_utf8_lossy(buf[0u64..length.to_u64()])
+}
+
+priv fn clipboard_register_format(name: str) -> u32 needs { Clipboard } {
+    let wide = std.utf16.utf8_to_utf16(name)
+    wide.push(0u16)
+    Clipboard.register_clipboard_format_w(wide.view_of())
+}
+
+priv fn clipboard_locate() -> ClipboardSource needs { Clipboard, std.Unsafe } {
+    let drop = Clipboard.get_clipboard_data(CLIPBOARD_CF_HDROP)
+    if drop != 0u64 {
+        let path = clipboard_one_file(drop)
+        if !path.is_empty() {
+            return ClipboardSource {
+                kind: CLIPBOARD_KIND_FILE, path, global: 0u64, dib_size: 0u64, dib_offset: 0u32
+            }
+        }
+    }
+    let formats: [str; 3] = ["PNG", "image/png", "JFIF"]
+    let i = 0u64
+    while i < 3u64 {
+        let format = clipboard_register_format(formats[i])
+        if format != 0u32 {
+            let global = Clipboard.get_clipboard_data(format)
+            if global != 0u64 && Clipboard.global_size(global) != 0u64 {
+                let kind = if i == 2u64 { CLIPBOARD_KIND_JPEG } else { CLIPBOARD_KIND_PNG }
+                return ClipboardSource { kind, path: "", global, dib_size: 0u64, dib_offset: 0u32 }
+            }
+        }
+        i += 1u64
+    }
+    let dib_formats: [u32; 2] = [CLIPBOARD_CF_DIBV5, CLIPBOARD_CF_DIB]
+    let j = 0u64
+    while j < 2u64 {
+        let global = Clipboard.get_clipboard_data(dib_formats[j])
+        if global != 0u64 {
+            let info = ClipboardDibInfo { size: 0u64, offset: 0u32 }
+            if clipboard_read_dib_info(global, mut info) {
+                return ClipboardSource {
+                    kind: CLIPBOARD_KIND_DIB, path: "", global, dib_size: info.size, dib_offset: info.offset
+                }
+            }
+        }
+        j += 1u64
+    }
+    ClipboardSource { kind: CLIPBOARD_KIND_NONE, path: "", global: 0u64, dib_size: 0u64, dib_offset: 0u32 }
+}
+
+priv fn clipboard_temp_folder() -> str needs { Clipboard, std.Unsafe } {
+    let buf: [u16; 261] = [0u16; 261]
+    let first = Clipboard.get_temp_path2_w(261u32, buf[0u64..261u64])
+    if first == 0u32 { return "" }
+    let folder = if first < 261u32 {
+        std.utf16.utf16_to_utf8_lossy(buf[0u64..first.to_u64()])
+    } else {
+        let count = first.to_u64()
+        let big: Vec<u16> = Vec.with_capacity(count)
+        let i = 0u64
+        while i < count {
+            big.push(0u16)
+            i += 1u64
+        }
+        let second = Clipboard.get_temp_path2_w(first, big[0u64..count])
+        if second == 0u32 || second >= first { return "" }
+        std.utf16.utf16_to_utf8_lossy(big[0u64..second.to_u64()])
+    }
+    if folder.is_empty() { return "" }
+    let last = folder.byte(folder.len() - 1u64)
+    if last != 92u8 && last != 47u8 {
+        folder.push("\\")
+    }
+    folder
+}
+
+priv fn clipboard_create_temp_file(extension: str, mut path: str) -> u64 needs { Clipboard, std.Unsafe } {
+    let folder = clipboard_temp_folder()
+    if folder.is_empty() { return CLIPBOARD_INVALID_HANDLE_VALUE }
+    let pid = Clipboard.get_current_process_id()
+    let tick = Clipboard.get_tick_count64()
+    let attempt = 0u32
+    while attempt < 32u32 {
+        let name = if attempt == 0u32 {
+            "coverslip-${pid}-${tick}.${extension}"
+        } else {
+            "coverslip-${pid}-${tick}-${attempt}.${extension}"
+        }
+        let candidate = std.text.concat(folder, name)
+        let wide = std.utf16.utf8_to_utf16(candidate)
+        wide.push(0u16)
+        let file = Clipboard.create_file_w(
+            wide.view_of(), CLIPBOARD_GENERIC_WRITE, 0u32, 0u64, CLIPBOARD_CREATE_NEW,
+            CLIPBOARD_FILE_ATTRIBUTE_TEMPORARY, 0u64
+        )
+        if file != CLIPBOARD_INVALID_HANDLE_VALUE {
+            path = candidate
+            return file
+        }
+        let error = Clipboard.get_last_error()
+        if error != CLIPBOARD_ERROR_FILE_EXISTS && error != CLIPBOARD_ERROR_ALREADY_EXISTS {
+            return CLIPBOARD_INVALID_HANDLE_VALUE
+        }
+        attempt += 1u32
+    }
+    CLIPBOARD_INVALID_HANDLE_VALUE
+}
+
+priv fn clipboard_write_all_raw(file: u64, data: u64, bytes: u64) -> bool needs { Clipboard, std.Unsafe } {
+    let at = 0u64
+    while at < bytes {
+        let remaining = bytes - at
+        let chunk = if remaining > 0x40000000u64 { 0x40000000u32 } else { remaining.to_u32() }
+        let written = 0u32
+        if Clipboard.write_file_raw(file, data + at, chunk, mut written, 0u64) == 0i32 || written != chunk {
+            return false
+        }
+        at += chunk.to_u64()
+    }
+    true
+}
+
+priv fn clipboard_write_all_bytes(file: u64, data: [u8]) -> bool needs { Clipboard, std.Unsafe } {
+    let at = 0u64
+    while at < data.len() {
+        let remaining = data.len() - at
+        let chunk = if remaining > 0x40000000u64 { 0x40000000u32 } else { remaining.to_u32() }
+        let written = 0u32
+        if Clipboard.write_file_bytes(file, data[at..at + chunk.to_u64()], chunk, mut written, 0u64) == 0i32
+            || written != chunk {
+            return false
+        }
+        at += chunk.to_u64()
+    }
+    true
+}
+
+priv fn clipboard_write_global(file: u64, global: u64) -> bool needs { Clipboard, std.Unsafe } {
+    let size = Clipboard.global_size(global)
+    let locked = Clipboard.global_lock(global)
+    if locked == 0u64 { return false }
+    let ok = clipboard_write_all_raw(file, locked, size)
+    let _ = Clipboard.global_unlock(global)
+    ok
+}
+
+priv fn clipboard_delete_path(path: str) needs { Clipboard, std.Unsafe } {
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0u16)
+    let _ = Clipboard.delete_file_w(wide.view_of())
+}
+
+priv fn clipboard_save_global(extension: str, global: u64, mut temporary: bool) -> str needs { Clipboard, std.Unsafe } {
+    let path = ""
+    let file = clipboard_create_temp_file(extension, mut path)
+    if file == CLIPBOARD_INVALID_HANDLE_VALUE { return "" }
+    let ok = clipboard_write_global(file, global)
+    let _ = Clipboard.close_handle(file)
+    if !ok {
+        clipboard_delete_path(path)
+        return ""
+    }
+    temporary = true
+    path
+}
+
+priv fn clipboard_save_dib(global: u64, dib_size: u64, dib_offset: u32, mut temporary: bool) -> str needs { Clipboard, std.Unsafe } {
+    let path = ""
+    let file = clipboard_create_temp_file("bmp", mut path)
+    if file == CLIPBOARD_INVALID_HANDLE_VALUE { return "" }
+    let header: [u8; 14] = [0u8; 14]
+    std.bytes.store_u16_le_slice(mut header, 0u64, 0x4D42u16)
+    std.bytes.store_u32_le_slice(mut header, 2u64, (14u64 + dib_size).to_u32())
+    std.bytes.store_u32_le_slice(mut header, 10u64, dib_offset)
+    let ok = clipboard_write_all_bytes(file, header[0u64..14u64]) && clipboard_write_global(file, global)
+    let _ = Clipboard.close_handle(file)
+    if !ok {
+        clipboard_delete_path(path)
+        return ""
+    }
+    temporary = true
+    path
+}
+
+pub fn can_paste() -> bool needs { Clipboard, std.Unsafe } {
+    if !clipboard_open(0u64) { return false }
+    defer Clipboard.close_clipboard()
+    let source = clipboard_locate()
+    source.kind != CLIPBOARD_KIND_NONE
+}
+
+pub fn paste_image(owner: u64, mut temporary: bool) -> str needs { Clipboard, std.Unsafe } {
+    temporary = false
+    if !clipboard_open(owner) { return "" }
+    defer Clipboard.close_clipboard()
+    let source = clipboard_locate()
+    if source.kind == CLIPBOARD_KIND_FILE { return source.path }
+    if source.kind == CLIPBOARD_KIND_PNG { return clipboard_save_global("png", source.global, mut temporary) }
+    if source.kind == CLIPBOARD_KIND_JPEG { return clipboard_save_global("jpg", source.global, mut temporary) }
+    if source.kind == CLIPBOARD_KIND_DIB {
+        return clipboard_save_dib(source.global, source.dib_size, source.dib_offset, mut temporary)
+    }
+    ""
+}
+
+pub fn copy_image(owner: u64, data: u64, w: u32, h: u32, png: [u8]) -> bool needs { Clipboard, std.Unsafe } {
+    if data == 0u64 || w == 0u32 || h == 0u32 { return false }
+    if w.to_u64() > 2147483647u64 || h.to_u64() > 2147483647u64 { return false }
+
+    let row_bytes = w.to_u64() * 3u64
+    let stride = (row_bytes + 3u64) & ~3u64
+    let pixel_bytes = stride * h.to_u64()
+    let header_bytes = 40u64
+    if pixel_bytes > 0xFFFFFFFFu64 - header_bytes { return false }
+    let dib_bytes = header_bytes + pixel_bytes
+
+    let has_png = png.len() != 0u64
+    let png_format = if has_png { clipboard_register_format("PNG") } else { 0u32 }
+    if has_png && png_format == 0u32 { return false }
+
+    let dib = Clipboard.global_alloc(CLIPBOARD_GMEM_MOVEABLE, dib_bytes)
+    if dib == 0u64 { return false }
+    let png_data = if has_png { Clipboard.global_alloc(CLIPBOARD_GMEM_MOVEABLE, png.len()) } else { 0u64 }
+    if has_png && png_data == 0u64 {
+        let _ = Clipboard.global_free(dib)
+        return false
+    }
+
+    let dib_memory = Clipboard.global_lock(dib)
+    if dib_memory == 0u64 {
+        let _ = Clipboard.global_free(dib)
+        if png_data != 0u64 { let _ = Clipboard.global_free(png_data) }
+        return false
+    }
+    let header: [u8; 40] = [0u8; 40]
+    std.bytes.store_u32_le_slice(mut header, 0u64, 40u32)
+    std.bytes.store_u32_le_slice(mut header, 4u64, w)
+    std.bytes.store_u32_le_slice(mut header, 8u64, h)
+    std.bytes.store_u16_le_slice(mut header, 12u64, 1u16)
+    std.bytes.store_u16_le_slice(mut header, 14u64, 24u16)
+    std.bytes.store_u32_le_slice(mut header, 20u64, pixel_bytes.to_u32())
+    Clipboard.rtl_move_memory(dib_memory, header[0u64..40u64], 40u64)
+
+    let source = std.ffi.Ptr<u32>.from_raw(data)
+    let target = std.ffi.MutPtr<u8>.from_raw(dib_memory + 40u64)
+    let width64 = w.to_u64()
+    let height64 = h.to_u64()
+    let out_stride = stride
+    let padding = out_stride - row_bytes
+    let y = 0u64
+    while y < height64 {
+        let src_row_start = (height64 - 1u64 - y) * width64
+        let dst_row = y * out_stride
+        let x = 0u64
+        while x < width64 {
+            let pixel = source.read_at(src_row_start + x)
+            let dst = dst_row + x * 3u64
+            target.write_at(dst, (pixel & 0xFFu32).to_u8())
+            target.write_at(dst + 1u64, ((pixel >> 8u32) & 0xFFu32).to_u8())
+            target.write_at(dst + 2u64, ((pixel >> 16u32) & 0xFFu32).to_u8())
+            x += 1u64
+        }
+        let pad = 0u64
+        while pad < padding {
+            target.write_at(dst_row + row_bytes + pad, 0u8)
+            pad += 1u64
+        }
+        y += 1u64
+    }
+    let _ = Clipboard.global_unlock(dib)
+
+    if png_data != 0u64 {
+        let png_memory = Clipboard.global_lock(png_data)
+        if png_memory == 0u64 {
+            let _ = Clipboard.global_free(dib)
+            let _ = Clipboard.global_free(png_data)
+            return false
+        }
+        Clipboard.rtl_move_memory(png_memory, png, png.len())
+        let _ = Clipboard.global_unlock(png_data)
+    }
+
+    if !clipboard_open(owner) {
+        let _ = Clipboard.global_free(dib)
+        if png_data != 0u64 { let _ = Clipboard.global_free(png_data) }
+        return false
+    }
+    let ok = false
+    if Clipboard.empty_clipboard() != 0i32 && Clipboard.set_clipboard_data(CLIPBOARD_CF_DIB, dib) != 0u64 {
+        dib = 0u64
+        ok = true
+        if png_data != 0u64 && Clipboard.set_clipboard_data(png_format, png_data) != 0u64 {
+            png_data = 0u64
+        }
+    }
+    let _ = Clipboard.close_clipboard()
+    if dib != 0u64 { let _ = Clipboard.global_free(dib) }
+    if png_data != 0u64 { let _ = Clipboard.global_free(png_data) }
+    ok
+}

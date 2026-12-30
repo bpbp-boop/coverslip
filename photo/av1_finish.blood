@@ -1,0 +1,1096 @@
+/// Provenance: adapted from Atlesque/Transfuse core (MIT), commit 3dce78a (av1_finish.blood); tiles, CDEF, restoration and grain run across threads.
+/// What AV1 does to a picture when all blocks are drawn: smoothing seams, removing ripples, enlarging, restoring and film grain.
+namespace transfuse
+
+/// Returns the planes without margins, before the film grain.
+fn Av1.finish(mut a: Av1) -> Vec<Vec<u16>> needs { std.tasks.Tasks } {
+    let (sx, sy) = (a.r.sx, a.r.sy)
+    let count: u64 = if a.r.mono { 1 } else { 3 }
+    let depth = a.r.depth
+    if a.f.lf[0] > 0 || a.f.lf[1] > 0 {
+        for p in 0..count {
+            if p > 0 && a.f.lf[p + 1] == 0 { continue }
+            let d = a.take(p)
+            for way in 0..2u64 { a.smooth_seams(mut d, p, way) }
+            a.give(p, move d)
+        }
+    }
+    let restored = a.f.restore[0] > 0 || a.f.restore[1] > 0 || a.f.restore[2] > 0
+    let clean: Vec<Vec<u16>> = []
+    if a.f.cdef { clean = a.calm() }
+    let done: Vec<Vec<u16>> = []
+    for p in 0..count {
+        let (px, py): (u64, u64) = if p > 0 { (sx, sy) } else { (0, 0) }
+        let (w, h, wide) = ((a.f.w + px) >> px, (a.f.h + py) >> py, a.wide[p])
+        let seams = a.take(p)
+        let calm: Vec<u16> = if a.f.cdef { let c: Vec<u16> = std.mem.replace(mut clean[p], []); move c } else { [] }
+        let now_src: [u16] = if a.f.cdef { calm.view_of() } else { seams.view_of() }
+        let up = (a.f.up + px) >> px
+        // From here on without the margins.
+        let last = ((a.f.cols * 4) >> px) - 1
+        if restored && a.f.restore[p] > 0 {
+            let out = if up == w {
+                // Without superres the padded planes are already the pixels restoration reads.
+                a.mend(p, now_src, wide, seams.view_of(), wide, up, h)
+            } else {
+                let now2 = av1_widen(now_src, wide, w, up, h, last, depth)
+                let before2 = av1_widen(seams.view_of(), wide, w, up, h, last, depth)
+                a.mend(p, now2.view_of(), up, before2.view_of(), up, up, h)
+            }
+            done.push(move out)
+        } else if up == w {
+            let moved: Vec<u16> = if a.f.cdef { calm } else { seams }
+            done.push(av1_cut(move moved, wide, w, h))
+        } else {
+            done.push(av1_widen(now_src, wide, w, up, h, last, depth))
+        }
+    }
+    done
+}
+
+/// The picture as it is shown, with its grain.
+fn av1_view(move done: Vec<Vec<u16>>, r: Av1Rules, w: u64, h: u64, grain: [Speck]) -> Planes needs { std.tasks.Tasks } {
+    if grain.len() > 0 { av1_grain(mut done, grain[0], r, w, h) }
+    let chroma: u64 = if r.mono { 0 } else if r.sx == 0 { 3 } else if r.sy == 0 { 2 } else { 1 }
+    let out = Planes { w, h, chroma, depth: r.depth, luma: [], cb: [], cr: [], full: r.full, matrix: r.matrix, primaries: r.primaries, transfer: r.transfer, middle: r.middle }
+    if done.len() == 3 { out.cr = done.pop() ?? []; out.cb = done.pop() ?? [] }
+    out.luma = done.pop() ?? []
+    out
+}
+
+priv fn Av1.take(mut a: Av1, p: u64) -> Vec<u16> { if p == 0 { std.mem.replace(mut a.y, []) } else if p == 1 { std.mem.replace(mut a.u, []) } else { std.mem.replace(mut a.v, []) } }
+priv fn Av1.give(mut a: Av1, p: u64, move d: Vec<u16>) { if p == 0 { a.y = move d } else if p == 1 { a.u = move d } else { a.v = move d } }
+
+// --- Seams ---
+
+@inline(always) @overflow(wrap)
+priv fn av1_soft_at(lf: [i64; 4], delta_lf: bool, many: bool, lf_refs0: i64, lf_delta: bool, segments: bool, cells: [Crumb], lfs: [i8], on: [bool], data: [i64], at: u64, i: u64) -> i64 {
+    let seg = cells[at].seg.to_u64()
+    let v = lf[i]
+    if delta_lf { v = std.num.min<i64>(std.num.max<i64>(v + lfs[at * 4 + (if many { i } else { 0 })].to_i64(), 0), 63) }
+    if segments && on[seg * 8 + 1 + i] { v = std.num.min<i64>(std.num.max<i64>(v + data[seg * 8 + 1 + i], 0), 63) }
+    if lf_delta { v = std.num.min<i64>(std.num.max<i64>(v + lf_refs0 * (1i64 << (v >> 5)), 0), 63) }
+    v
+}
+
+/// Smooths the upright seams of a plane, or the level ones.
+priv fn Av1.smooth_seams(a: Av1, mut d: Vec<u16>, p: u64, way: u64) needs { std.tasks.Tasks } {
+    let (sx, sy): (u64, u64) = if p > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
+    let (cols, rows) = (a.f.cols >> sx, a.f.rows >> sy)
+    let wide = a.wide[p]
+    let i = if p == 0 { way } else { p + 1 }
+    let shift = (a.r.depth - 8).to_i32()
+    if way == 0 {
+        // Upright seams: every four rows are on their own.
+        let seam = if p == 0 { a.txs.view_of() } else { a.seam_uv.view_of() }
+        let cells = a.cells.view_of()
+        let lfs = a.lfs.view_of()
+        let on = a.f.on.view_of()
+        let data = a.f.data.view_of()
+        let (lf, delta_lf, many, lf_refs0, lf_delta, segments, sharp) = (a.f.lf, a.f.delta_lf, a.f.delta_lf_many, a.f.lf_refs[0], a.f.lf_delta, a.f.segments, a.f.sharp)
+        let (wlim, hlim) = (a.f.w, a.f.h)
+        let rpc = 4u64
+        std.tasks.par_for_chunks_mut(mut d.view_of_mut(), rpc * 4 * wide, { ci, mut part =>
+            let z0 = ci * rpc
+            for dy in 0..rpc {
+                let y = z0 + dy
+                if y >= rows { break }
+                if (y << sy) * 4 >= hlim { break }
+                for x in 0..cols {
+                    if (x << sx) * 4 >= wlim { break }
+                    if x == 0 { continue }
+                    let at = y * cols + x
+                    let tx = seam[at]
+                    let tx0 = seam[at - 1]
+                    let size = 4u64 << (AV_TW[tx] - 2)
+                    let size0 = 4u64 << (AV_TW[tx0] - 2)
+                    if (x * 4) % size != 0 { continue }
+                    let cell = ((y << sy) | sy) * a.f.cols + ((x << sx) | sx)
+                    let level0 = av1_soft_at(lf, delta_lf, many, lf_refs0, lf_delta, segments, cells, lfs, on, data, cell, i)
+                    let level = if level0 != 0 { level0 } else { av1_soft_at(lf, delta_lf, many, lf_refs0, lf_delta, segments, cells, lfs, on, data, cell - (1u64 << sx), i) }
+                    if level == 0 { continue }
+                    let limit = if sharp > 0 { std.num.min<i64>(std.num.max<i64>(level >> (if sharp > 4 { 2i64 } else { 1i64 }), 1), 9 - sharp) } else { level }
+                    let lim = if limit < 1 { 1i64 } else { limit }
+                    let t = Seam { limit: lim.to_i32() << shift, both: (2 * (level + 2) + lim).to_i32() << shift, edge: (level >> 4).to_i32() << shift, flat: 1i32 << shift, half: 128i32 << shift, size: std.num.min<u64>(std.num.min<u64>(size, size0), if p == 0 { 16 } else { 8 }), luma: p == 0 }
+                    let o = (dy * 4) * wide + x * 4
+                    for k in 0..4u64 { av1_seam(mut part, o + k * wide, 1, t) }
+                }
+            }
+        })
+        return
+    }
+    // Level seams: every four columns are on their own, so columns run in parallel;
+    // each column keeps the row order the filter depends on.
+    let seam = if p == 0 { a.txs.view_of() } else { a.seam_uv.view_of() }
+    let cells = a.cells.view_of()
+    let lfs = a.lfs.view_of()
+    let on = a.f.on.view_of()
+    let data = a.f.data.view_of()
+    let (lf, delta_lf, many, lf_refs0, lf_delta, segments, sharp) = (a.f.lf, a.f.delta_lf, a.f.delta_lf_many, a.f.lf_refs[0], a.f.lf_delta, a.f.segments, a.f.sharp)
+    let (wlim, hlim) = (a.f.w, a.f.h)
+    let fcols = a.f.cols
+    let reach = if p == 0 { 3 } else { 0 }
+    let used_rows = std.num.min<u64>(rows * 4 + reach, d.len() / wide)
+    let raw = (cols + 15) / 16
+    let strip_cols = std.num.max<u64>(4, ((raw + 3) / 4) * 4)
+    let sw = strip_cols * 4
+    let strips = (cols + strip_cols - 1) / strip_cols
+    let strip_size = used_rows * sw
+    let work = Vec.filled(strips * strip_size, 0u16)
+    let dview = d.view_of()
+    std.tasks.par_for_chunks_mut(mut work.view_of_mut(), strip_size, { ci, mut part =>
+        let cs = ci * strip_cols
+        if cs >= cols { return }
+        let ce = std.num.min<u64>(cs + strip_cols, cols)
+        let xbase = cs * 4
+        let copy_cols = std.num.min<u64>(sw, cols * 4 - xbase)
+        for y in 0..used_rows { av1_copy_u16(mut part, y * sw, dview, y * wide + xbase, copy_cols) }
+        for x in cs..ce {
+            if (x << sx) * 4 >= wlim { break }
+            let lx = (x - cs) * 4
+            for y in 1..rows {
+                if (y << sy) * 4 >= hlim { break }
+                let at = y * cols + x
+                let before = at - cols
+                let (tx, tx0) = (seam[at], seam[before])
+                let (size, size0) = (4u64 << (AV_TH[tx] - 2), 4u64 << (AV_TH[tx0] - 2))
+                if (y * 4) % size != 0 { continue }
+                let cell = ((y << sy) | sy) * fcols + ((x << sx) | sx)
+                let level0 = av1_soft_at(lf, delta_lf, many, lf_refs0, lf_delta, segments, cells, lfs, on, data, cell, i)
+                let level = if level0 != 0 { level0 } else { av1_soft_at(lf, delta_lf, many, lf_refs0, lf_delta, segments, cells, lfs, on, data, cell - (fcols << sy), i) }
+                if level == 0 { continue }
+                let limit = if sharp > 0 { std.num.min<i64>(std.num.max<i64>(level >> (if sharp > 4 { 2i64 } else { 1i64 }), 1), 9 - sharp) } else { level }
+                let lim = if limit < 1 { 1i64 } else { limit }
+                let t = Seam { limit: lim.to_i32() << shift, both: (2 * (level + 2) + lim).to_i32() << shift, edge: (level >> 4).to_i32() << shift, flat: 1i32 << shift, half: 128i32 << shift, size: std.num.min<u64>(std.num.min<u64>(size, size0), if p == 0 { 16 } else { 8 }), luma: p == 0 }
+                let o = y * 4 * sw + lx
+                for k in 0..4u64 { av1_seam(mut part, o + k, sw, t) }
+            }
+        }
+    })
+    let workv = work.view_of()
+    std.tasks.par_for_chunks_mut(mut d.view_of_mut(), 16 * wide, { ci, mut part =>
+        let y0 = ci * 16
+        for j in 0..16u64 {
+            let y = y0 + j
+            if y >= used_rows { break }
+            let row = j * wide
+            for s in 0..strips {
+                let dst = s * sw
+                let src = s * strip_size + y * sw
+                av1_copy_u16(mut part, row + dst, workv, src, std.num.min<u64>(sw, cols * 4 - dst))
+            }
+        }
+    })
+}
+
+@derive(Copy)
+struct Seam { limit: i32, both: i32, edge: i32, flat: i32, half: i32, size: u64, luma: bool }
+
+@inline @overflow(wrap)
+priv fn av1_gap(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+/// Copies `n` dots between two planes, 16 at a time.
+@inline @overflow(wrap)
+priv fn av1_copy_u16(mut dst: [u16], doff: u64, src: [u16], soff: u64, n: u64) {
+    let whole = n >> 4
+    for q in 0..whole {
+        let at = q << 4
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(src, soff + at), mut dst, doff + at)
+    }
+    let at = whole << 4
+    for q in at..n { dst[doff + q] = src[soff + q] }
+}
+
+/// Smooths across a seam in front of place `o`, `s` apart.
+@overflow(wrap)
+priv fn av1_seam(mut d: [u16], o: u64, s: u64, t: Seam) {
+    let (p1, p0, q0, q1) = (d[o - 2 * s].to_i32(), d[o - s].to_i32(), d[o].to_i32(), d[o + s].to_i32())
+    if av1_gap(p1, p0) > t.limit || av1_gap(q1, q0) > t.limit || av1_gap(p0, q0) * 2 + av1_gap(p1, q1) / 2 > t.both { return }
+    if t.size >= 8 {
+        let (p2, q2) = (d[o - 3 * s].to_i32(), d[o + 2 * s].to_i32())
+        if av1_gap(p2, p1) > t.limit || av1_gap(q2, q1) > t.limit { return }
+        let flat = av1_gap(p1, p0) <= t.flat && av1_gap(q1, q0) <= t.flat && av1_gap(p2, p0) <= t.flat && av1_gap(q2, q0) <= t.flat
+        if !t.luma {
+            if flat {
+                d[o - 2 * s] = ((p2 * 3 + p1 * 2 + p0 * 2 + q0 + 4) >> 3).to_u16()
+                d[o - s] = ((p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + 4) >> 3).to_u16()
+                d[o] = ((p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + 4) >> 3).to_u16()
+                d[o + s] = ((p0 + q0 * 2 + q1 * 2 + q2 * 3 + 4) >> 3).to_u16()
+                return
+            }
+        } else {
+            let (p3, q3) = (d[o - 4 * s].to_i32(), d[o + 3 * s].to_i32())
+            if av1_gap(p3, p2) > t.limit || av1_gap(q3, q2) > t.limit { return }
+            if flat && av1_gap(p3, p0) <= t.flat && av1_gap(q3, q0) <= t.flat {
+                if t.size >= 16 {
+                    let v: [i32; 14] = [0i32; 14]
+                    for i in 0..14u64 { v[i] = d[o + i * s - 7 * s].to_i32() }
+                    let calm = true
+                    for i in 0..3u64 { if av1_gap(v[i], p0) > t.flat || av1_gap(v[13 - i], q0) > t.flat { calm = false } }
+                    if calm {
+                        for i in 1..13u64 {
+                            let sum: i32 = 8
+                            for j in 0..13u64 {
+                                let k = i + j
+                                let n = v[if k < 6 { 0 } else if k > 19 { 13 } else { k - 6 }]
+                                sum += if j >= 5 && j <= 7 { 2 * n } else { n }
+                            }
+                            d[o + i * s - 7 * s] = (sum >> 4).to_u16()
+                        }
+                        return
+                    }
+                }
+                d[o - 3 * s] = ((p3 * 3 + p2 * 2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+                d[o - 2 * s] = ((p3 * 2 + p2 + p1 * 2 + p0 + q0 + q1 + 4) >> 3).to_u16()
+                d[o - s] = ((p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + 4) >> 3).to_u16()
+                d[o] = ((p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + 4) >> 3).to_u16()
+                d[o + s] = ((p1 + p0 + q0 + q1 * 2 + q2 + q3 * 2 + 4) >> 3).to_u16()
+                d[o + 2 * s] = ((p0 + q0 + q1 + q2 * 2 + q3 * 3 + 4) >> 3).to_u16()
+                return
+            }
+        }
+    }
+    let (lo, hi) = (-t.half, t.half - 1)
+    let rough = av1_gap(p1, p0) > t.edge || av1_gap(q1, q0) > t.edge
+    let f = av1_lim((if rough { av1_lim(p1 - q1, lo, hi) } else { 0 }) + 3 * (q0 - p0), lo, hi)
+    let (f1, f2) = (av1_lim(f + 4, lo, hi) >> 3, av1_lim(f + 3, lo, hi) >> 3)
+    d[o] = av1_lim(q0 - f1, 0, 2 * t.half - 1).to_u16()
+    d[o - s] = av1_lim(p0 + f2, 0, 2 * t.half - 1).to_u16()
+    if !rough {
+        let g = (f1 + 1) >> 1
+        d[o + s] = av1_lim(q1 - g, 0, 2 * t.half - 1).to_u16()
+        d[o - 2 * s] = av1_lim(p1 + g, 0, 2 * t.half - 1).to_u16()
+    }
+}
+
+// --- Ripples ---
+
+/// The two places to look at in each of eight directions, down and across.
+const AV_WAY: [i8; 32] = [-1, 1, -2, 2, 0, 1, -1, 2, 0, 1, 0, 2, 0, 1, 1, 2, 1, 1, 2, 2, 1, 0, 2, 1, 1, 0, 2, 0, 1, 0, 2, -1]
+const AV_WAY_422: [u8; 8] = [7, 0, 2, 4, 5, 6, 6, 6]
+const AV_SHARE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105]
+
+/// Per 8 by 8 square of the picture: which way to calm it and how strongly, or 255 when untouched.
+@derive(Copy)
+struct CdefMeta { lway: u8 = 255, lfirst: i32 = 0, lsecond: i32 = 0, uway: u8 = 0, ufirst: i32 = 0, usecond: i32 = 0 }
+
+/// Removes the ripples around edges, in squares of 8 dots, looking along the edge.
+priv fn Av1.calm(a: Av1) -> Vec<Vec<u16>> needs { std.tasks.Tasks } {
+    let (cols, rows) = (a.f.cols, a.f.rows)
+    let deep = (a.r.depth - 8).to_i32()
+    let cdefw = (cols + 15) >> 4
+    let bw = cols >> 1
+    let bands = rows >> 1
+    let ywide = a.wide[0]
+    let mono = a.r.mono
+    let (sx, sy) = (a.r.sx, a.r.sy)
+    let uv_wide = a.wide[1]
+    let uv_len = if mono { 0 } else { ((rows * 4) >> sy) * uv_wide }
+    let out: Vec<Vec<u16>> = [Vec.filled((rows * 4) * ywide, 0u16), Vec.filled(uv_len, 0u16), Vec.filled(uv_len, 0u16)]
+    let damping = a.f.damping.to_i32()
+    let cdy = a.f.cdef_y
+    let cduv = a.f.cdef_uv
+    let ysrc = a.y.view_of()
+    let cells = a.cells.view_of()
+    let cdefs = a.cdefs.view_of()
+    let meta = Vec.filled(bands * bw, CdefMeta {})
+    std.tasks.par_for_chunks_mut(mut meta.view_of_mut(), bw, { band, mut part =>
+        let r = band * 2
+        for k in 0..part.len() {
+            let c = k * 2
+            let at = r * cols + c
+            let idx = cdefs[(r >> 4) * cdefw + (c >> 4)]
+            if idx >= 0 && !(cells[at].skip && cells[at + 1].skip && cells[at + cols].skip && cells[at + cols + 1].skip) {
+                let i = idx.to_u64()
+                let (dir, rough) = av1_way(ysrc, (r * ywide + c) * 4, ywide, deep)
+                let first0 = cdy[i].to_i32() << deep
+                let way = if first0 == 0 { 0u64 } else { dir }
+                let vv = rough >> 6
+                let first = if rough == 0 { 0 } else { (first0 * (4 + (if vv > 0 { std.num.min<u64>(av1_high(vv.to_u64()), 12).to_i32() } else { 0 })) + 8) >> 4 }
+                part[k].lway = way.to_u8()
+                part[k].lfirst = first
+                part[k].lsecond = cdy[8 + i].to_i32() << deep
+                if !mono {
+                    let fu = cduv[i].to_i32() << deep
+                    let wu = if fu == 0 { 0u64 } else if sx == 1 && sy == 0 { AV_WAY_422[dir].to_u64() } else { dir }
+                    part[k].uway = wu.to_u8()
+                    part[k].ufirst = fu
+                    part[k].usecond = cduv[8 + i].to_i32() << deep
+                }
+            }
+        }
+    })
+    let meta_v = meta.view_of()
+    let end_x = cols * 4
+    let end_y = rows * 4
+    let y_damp = damping + deep
+    std.tasks.par_for_chunks_mut(mut out[0].view_of_mut(), 8 * ywide, { band, mut part =>
+        if band >= bands { return }
+        let r = band * 2
+        let row0 = r * 4
+        for j in 0..8u64 {
+            let src = (row0 + j) * ywide
+            let dst = j * ywide
+            for x in 0..end_x { part[dst + x] = ysrc[src + x] }
+        }
+        let base = band * bw
+        let near = Vec.filled(256, -1i32)
+        for k in 0..bw {
+            let m = meta_v[base + k]
+            if m.lway == 255 { continue }
+            let t = Calm { x: k * 8, y: r * 4, w: 8, h: 8, wide: ywide, end_x, end_y, way: m.lway.to_u64(), first: m.lfirst, second: m.lsecond, damping: y_damp, deep }
+            av1_calm(mut part, ysrc, t, mut near)
+        }
+    })
+    if !mono {
+        let usrc = a.u.view_of()
+        let vsrc = a.v.view_of()
+        let uwide = a.wide[1]
+        let w_uv = 8u64 >> sx
+        let h_uv = 8u64 >> sy
+        let band_h = 8u64 >> sy
+        let uend_x = end_x >> sx
+        let uend_y = end_y >> sy
+        let uv_damp = damping + deep - 1
+        let chunk = band_h * uwide
+        std.tasks.par_for_chunks_mut(mut out[1].view_of_mut(), chunk, { band, mut part =>
+            if band >= bands { return }
+            let r = band * 2
+            let base = band * bw
+            let y = (r * 4) >> sy
+            for j in 0..band_h {
+                let src = (y + j) * uwide
+                let dst = j * uwide
+                for x in 0..uend_x { part[dst + x] = usrc[src + x] }
+            }
+            let near = Vec.filled(256, -1i32)
+            for k in 0..bw {
+                let m = meta_v[base + k]
+                if m.lway == 255 { continue }
+                let t = Calm { x: (k * 8) >> sx, y, w: w_uv, h: h_uv, wide: uwide, end_x: uend_x, end_y: uend_y, way: m.uway.to_u64(), first: m.ufirst, second: m.usecond, damping: uv_damp, deep }
+                av1_calm(mut part, usrc, t, mut near)
+            }
+        })
+        std.tasks.par_for_chunks_mut(mut out[2].view_of_mut(), chunk, { band, mut part =>
+            if band >= bands { return }
+            let r = band * 2
+            let base = band * bw
+            let y = (r * 4) >> sy
+            for j in 0..band_h {
+                let src = (y + j) * uwide
+                let dst = j * uwide
+                for x in 0..uend_x { part[dst + x] = vsrc[src + x] }
+            }
+            let near = Vec.filled(256, -1i32)
+            for k in 0..bw {
+                let m = meta_v[base + k]
+                if m.lway == 255 { continue }
+                let t = Calm { x: (k * 8) >> sx, y, w: w_uv, h: h_uv, wide: uwide, end_x: uend_x, end_y: uend_y, way: m.uway.to_u64(), first: m.ufirst, second: m.usecond, damping: uv_damp, deep }
+                av1_calm(mut part, vsrc, t, mut near)
+            }
+        })
+    }
+    out
+}
+
+@derive(Copy)
+struct Calm { x: u64, y: u64, w: u64, h: u64, wide: u64, end_x: u64, end_y: u64, way: u64, first: i32, second: i32, damping: i32, deep: i32 }
+
+@inline(always) @overflow(wrap)
+priv fn av1_cost_even(s: [i32; 15]) -> i32 {
+    let n: i32 = 0
+    for i in 0..7u64 { n += (s[i] * s[i] + s[14 - i] * s[14 - i]) * AV_SHARE[i + 1] }
+    n + s[7] * s[7] * 105
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_cost_odd(s: [i32; 11]) -> i32 {
+    let n: i32 = 0
+    for j in 3..8u64 { n += s[j] * s[j] }
+    n *= 105
+    for j in 0..3u64 { n += (s[j] * s[j] + s[10 - j] * s[10 - j]) * AV_SHARE[2 * j + 2] }
+    n
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_cost_plain(s: [i32; 8]) -> i32 {
+    let n: i32 = 0
+    for i in 0..8u64 { n += s[i] * s[i] }
+    n * 105
+}
+
+/// Which of eight ways the lines in a square run, and how clearly.
+@overflow(wrap)
+priv fn av1_way(d: [u16], at: u64, wide: u64, deep: i32) -> (u64, i32) {
+    let s0: [i32; 15] = [0i32; 15]
+    let s1: [i32; 11] = [0i32; 11]
+    let s2: [i32; 8] = [0i32; 8]
+    let s3: [i32; 11] = [0i32; 11]
+    let s4: [i32; 15] = [0i32; 15]
+    let s5: [i32; 11] = [0i32; 11]
+    let s6: [i32; 8] = [0i32; 8]
+    let s7: [i32; 11] = [0i32; 11]
+    for i in 0..8u64 {
+        let row = d[at + i * wide..at + i * wide + 8]
+        for j in 0..8u64 {
+            let v = (row[j].to_i32() >> deep) - 128
+            s0[i + j] += v
+            s1[i + j / 2] += v
+            s2[i] += v
+            s3[(i + 3) - j / 2] += v
+            s4[(7 + i) - j] += v
+            s5[(j + 3) - i / 2] += v
+            s6[j] += v
+            s7[i / 2 + j] += v
+        }
+    }
+    let cost: [i32; 8] = [av1_cost_even(s0), av1_cost_odd(s1), av1_cost_plain(s2), av1_cost_odd(s3), av1_cost_even(s4), av1_cost_odd(s5), av1_cost_plain(s6), av1_cost_odd(s7)]
+    let best: u64 = 0
+    for k in 1..8u64 { if cost[k] > cost[best] { best = k } }
+    (best, (cost[best] - cost[(best + 4) & 7]) >> 10)
+}
+
+/// How much a neighbour counts: less when it is too different.
+@inline @overflow(wrap)
+priv fn av1_pull(diff: i32, most: i32, shift: i32) -> i32 {
+    let n = if diff < 0 { -diff } else { diff }
+    let v = most - (n >> shift)
+    if v <= 0 { return 0 }
+    if v > n { v = n }
+    if diff < 0 { -v } else { v }
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_calm_pair(a: i32, b: i32, x: i32, most: i32, shift: i32, weight: i32, lo: i32, hi: i32, check: bool) -> (i32, i32, i32) {
+    if most == 0 { return (0, lo, hi) }
+    let (s, l, h) = (0i32, lo, hi)
+    if !check || a >= 0 {
+        s += weight * av1_pull(a - x, most, shift)
+        if a < l { l = a }
+        if a > h { h = a }
+    }
+    if !check || b >= 0 {
+        s += weight * av1_pull(b - x, most, shift)
+        if b < l { l = b }
+        if b > h { h = b }
+    }
+    (s, l, h)
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_pull_vec(diff: simd<i32, 8>, most: i32, shift: i32) -> simd<i32, 8> {
+    let zero = std.simd.i32x8.splat(0)
+    let n = std.simd.i32x8.max(diff, zero - diff)
+    let v0 = std.simd.i32x8.splat(most) - (n >> std.simd.i32x8.splat(shift))
+    let v1 = std.simd.i32x8.min(std.simd.i32x8.max(v0, zero), n)
+    std.simd.i32x8.select(diff < zero, zero - v1, v1)
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_calm_pair_vec(a: simd<i32, 8>, b: simd<i32, 8>, x: simd<i32, 8>, most: i32, shift: i32, weight: i32, sum: simd<i32, 8>, lo: simd<i32, 8>, hi: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    if most == 0 { return (sum, lo, hi) }
+    let pa = av1_pull_vec(a - x, most, shift)
+    let pb = av1_pull_vec(b - x, most, shift)
+    let s2 = sum + (pa + pb) * std.simd.i32x8.splat(weight)
+    let l2 = std.simd.i32x8.min(lo, std.simd.i32x8.min(a, b))
+    let h2 = std.simd.i32x8.max(hi, std.simd.i32x8.max(a, b))
+    (s2, l2, h2)
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_calm_lines(mut to: [u16], near: [i32], t: Calm, check: bool) {
+    let (s0, s1, s2, s3, s4, s5) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64)
+    let w0 = t.way & 7
+    let w1 = (t.way + 6) & 7
+    let w2 = (t.way + 2) & 7
+    s0 = std.num.max<i64>(-34, std.num.min<i64>(34, AV_WAY[w0 * 4].to_i64() * 16 + AV_WAY[w0 * 4 + 1].to_i64()))
+    s1 = std.num.max<i64>(-34, std.num.min<i64>(34, AV_WAY[w0 * 4 + 2].to_i64() * 16 + AV_WAY[w0 * 4 + 3].to_i64()))
+    s2 = std.num.max<i64>(-34, std.num.min<i64>(34, AV_WAY[w1 * 4].to_i64() * 16 + AV_WAY[w1 * 4 + 1].to_i64()))
+    s3 = std.num.max<i64>(-34, std.num.min<i64>(34, AV_WAY[w1 * 4 + 2].to_i64() * 16 + AV_WAY[w1 * 4 + 3].to_i64()))
+    s4 = std.num.max<i64>(-34, std.num.min<i64>(34, AV_WAY[w2 * 4].to_i64() * 16 + AV_WAY[w2 * 4 + 1].to_i64()))
+    s5 = std.num.max<i64>(-34, std.num.min<i64>(34, AV_WAY[w2 * 4 + 2].to_i64() * 16 + AV_WAY[w2 * 4 + 3].to_i64()))
+    let odd = ((t.first >> t.deep) & 1) == 1
+    let wa = if odd { 3i32 } else { 4i32 }
+    let wb = if odd { 3i32 } else { 2i32 }
+    let shift1 = std.num.max<i32>(t.damping - av1_high(std.num.max<i32>(t.first, 1).to_u64()).to_i32(), 0)
+    let shift2 = std.num.max<i32>(t.damping - av1_high(std.num.max<i32>(t.second, 1).to_u64()).to_i32(), 0)
+    if !check && t.w <= 8 && t.h <= 8 {
+        let zero = std.simd.i32x8.splat(0)
+        let one = std.simd.i32x8.splat(1)
+        let eight = std.simd.i32x8.splat(8)
+        let four = std.simd.i32x8.splat(4)
+        let (sh1, sh2) = (shift1, shift2)
+        for j in 0..t.h {
+            let at = ((j + 4) * 16 + 4).to_i64()
+            let x = std.simd.i32x8.load_slice(near, at.to_u64())
+            let (q0, l0, h0) = av1_calm_pair_vec(std.simd.i32x8.load_slice(near, (at + s0).to_u64()), std.simd.i32x8.load_slice(near, (at - s0).to_u64()), x, t.first, sh1, wa, zero, x, x)
+            let (q1, l1, h1) = av1_calm_pair_vec(std.simd.i32x8.load_slice(near, (at + s1).to_u64()), std.simd.i32x8.load_slice(near, (at - s1).to_u64()), x, t.first, sh1, wb, q0, l0, h0)
+            let (q2, l2, h2) = av1_calm_pair_vec(std.simd.i32x8.load_slice(near, (at + s2).to_u64()), std.simd.i32x8.load_slice(near, (at - s2).to_u64()), x, t.second, sh2, 2, q1, l1, h1)
+            let (q3, l3, h3) = av1_calm_pair_vec(std.simd.i32x8.load_slice(near, (at + s3).to_u64()), std.simd.i32x8.load_slice(near, (at - s3).to_u64()), x, t.second, sh2, 1, q2, l2, h2)
+            let (q4, l4, h4) = av1_calm_pair_vec(std.simd.i32x8.load_slice(near, (at + s4).to_u64()), std.simd.i32x8.load_slice(near, (at - s4).to_u64()), x, t.second, sh2, 2, q3, l3, h3)
+            let (q5, l5, h5) = av1_calm_pair_vec(std.simd.i32x8.load_slice(near, (at + s5).to_u64()), std.simd.i32x8.load_slice(near, (at - s5).to_u64()), x, t.second, sh2, 1, q4, l4, h4)
+            let adj = q5 + eight - std.simd.i32x8.select(q5 < zero, one, zero)
+            let v = std.simd.i32x8.min(std.simd.i32x8.max(x + (adj >> four), l5), h5)
+            let arr = std.simd.i32x8.to_array(v)
+            let o = j * t.wide + t.x
+            for i in 0..t.w { to[o + i] = arr[i].to_u16() }
+        }
+        return
+    }
+    for j in 0..8u64 {
+        if j >= t.h { break }
+        let o = j * t.wide + t.x
+        for i in 0..8u64 {
+            if i >= t.w { break }
+            let at = ((j + 4) * 16 + i + 4).to_i64()
+            let x = near[at.to_u64()]
+            let lo = x
+            let hi = x
+            let (q0, l0, h0) = av1_calm_pair(near[(at + s0).to_u64()], near[(at - s0).to_u64()], x, t.first, shift1, wa, lo, hi, check)
+            let (q1, l1, h1) = av1_calm_pair(near[(at + s1).to_u64()], near[(at - s1).to_u64()], x, t.first, shift1, wb, l0, h0, check)
+            let (q2, l2, h2) = av1_calm_pair(near[(at + s2).to_u64()], near[(at - s2).to_u64()], x, t.second, shift2, 2, l1, h1, check)
+            let (q3, l3, h3) = av1_calm_pair(near[(at + s3).to_u64()], near[(at - s3).to_u64()], x, t.second, shift2, 1, l2, h2, check)
+            let (q4, l4, h4) = av1_calm_pair(near[(at + s4).to_u64()], near[(at - s4).to_u64()], x, t.second, shift2, 2, l3, h3, check)
+            let (q5, l5, h5) = av1_calm_pair(near[(at + s5).to_u64()], near[(at - s5).to_u64()], x, t.second, shift2, 1, l4, h4, check)
+            let sum = q0 + q1 + q2 + q3 + q4 + q5
+            to[o + i] = av1_lim(x + ((8 + sum - (if sum < 0 { 1 } else { 0 })) >> 4), l5, h5).to_u16()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn av1_calm(mut to: [u16], d: [u16], t: Calm, mut near: Vec<i32>) {
+    if t.first == 0 && t.second == 0 { return }
+    let ncol = t.w + 4
+    let nrow = t.h + 4
+    let interior = t.x >= 2 && t.x + t.w + 2 <= t.end_x && t.y >= 2 && t.y + t.h + 2 <= t.end_y
+    if interior {
+        for j in 0..nrow {
+            let start = (t.y + j - 2) * t.wide + t.x - 2
+            let row = d[start..start + ncol]
+            let base = (j + 2) * 16 + 2
+            let dst = near.slice_mut(base, base + ncol)
+            for i in 0..ncol { dst[i] = row[i].to_i32() }
+        }
+        av1_calm_lines(mut to, near.view_of(), t, false)
+    } else {
+        let clean = near.slice_mut(0, 256)
+        for q in 0..256u64 { clean[q] = -1i32 }
+        for j in 0..nrow {
+            if t.y + j < 2 || t.y + j >= t.end_y + 2 { continue }
+            let o = (t.y + j - 2) * t.wide
+            let base = (j + 2) * 16 + 2
+            let dst = near.slice_mut(base, base + ncol)
+            for i in 0..ncol {
+                if t.x + i >= 2 && t.x + i < t.end_x + 2 { dst[i] = d[o + t.x + i - 2].to_i32() }
+            }
+        }
+        av1_calm_lines(mut to, near.view_of(), t, true)
+    }
+}
+
+// --- Size and restoration ---
+
+/// Cuts the margins off a plane already sized `wide` by moving its rows down into its own buffer.
+priv fn av1_cut(move v: Vec<u16>, wide: u64, w: u64, h: u64) -> Vec<u16> {
+    if wide > w {
+        for y in 1..h { v.copy_within(y * w, y * wide, w) }
+    }
+    v.truncate(w * h)
+    v
+}
+
+/// Cuts off the margins, and stretches pictures that were stored narrower.
+@overflow(wrap)
+priv fn av1_widen(d: [u16], wide: u64, w: u64, up: u64, h: u64, last: u64, depth: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(up * h)
+    if w == up {
+        for y in 0..h {
+            let row = d[y * wide..y * wide + w]
+            for x in row { out.push(x) }
+        }
+        return out
+    }
+    let (iw, iup) = (w.to_i64(), up.to_i64())
+    let step = ((iw << 14) + iup / 2) / iup
+    let off = iup * step - (iw << 14)
+    let from = ((-((iup - iw) << 13) + iup / 2) / iup + 128 - off / 2) & 16383
+    let most = (1i32 << depth.to_i32()) - 1
+    for y in 0..h {
+        for x in 0..iup {
+            let s = from + x * step
+            let k = (((s & 16383) >> 8) * 8).to_u64()
+            let first = (s >> 14) - 4
+            let sum: i32 = 64
+            for i in 0..8u64 {
+                let p = first + i.to_i64()
+                sum += AV_WIDEN[k + i].to_i32() * d[y * wide + (if p < 0 { 0 } else { std.num.min<u64>(p.to_u64(), last) })].to_i32()
+            }
+            out.push(av1_lim(sum >> 7, 0, most).to_u16())
+        }
+    }
+    out
+}
+
+/// Restores a plane in stripes of 64 rows. Rows outside a stripe are used as they were before ripples were removed.
+priv fn Av1.mend(a: Av1, p: u64, now: [u16], nwide: u64, before: [u16], bwide: u64, w: u64, h: u64) -> Vec<u16> needs { std.tasks.Tasks } {
+    let out = Vec.filled(w * h, 0u16)
+    let sy: u64 = if p > 0 { a.r.sy } else { 0 }
+    let (across, down) = a.units(p)
+    let unit = a.f.unit[p]
+    let tall = 64u64 >> sy
+    let lead = 8u64 >> sy
+    let depth = a.r.depth
+    let mendv = a.menders[p].view_of()
+    let nowv = now
+    let beforev = before
+    // Smaller chunks spread the stripes evenly across workers; each chunk owns its own scratch.
+    let step = std.num.max<u64>(tall / 8, 1)
+    let uw = std.num.max<u64>(unit, w - (across - 1) * unit)
+    let win_len = (step + 6) * (uw + 6)
+    let tmp_len = (step + 6) * uw
+    let sum_len = step * uw
+    let box_len = (step + 2) * (uw + 2)
+    let cols_len = (uw + 6) * 2
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), step * w, { ci, mut part =>
+        let chunk_row = ci * step
+        if chunk_row >= h { return }
+        let chunk_end = std.num.min<u64>(chunk_row + step, h)
+        let win = Vec.filled(win_len, 0i32)
+        let tmp = Vec.filled(tmp_len, 0i32)
+        let sum = Vec.filled(sum_len, 0i32)
+        let av = Vec.filled(box_len, 0i32)
+        let bv = Vec.filled(box_len, 0i32)
+        let cv = Vec.filled(cols_len, 0u32)
+        let (kmin, kmax) = ((chunk_row + lead) / tall, (chunk_end - 1 + lead) / tall)
+        for k in kmin..kmax + 1 {
+            let from = if k == 0 { 0 } else { k * tall - lead }
+            let to = std.num.min<u64>((k + 1) * tall - lead, h)
+            let r0 = std.num.max<u64>(from, chunk_row)
+            let r1 = std.num.min<u64>(to, chunk_end)
+            if r0 >= r1 { continue }
+            let cnt = r1 - r0
+            let local_y = r0 - chunk_row
+            let row = std.num.min<u64>(down - 1, k * tall / unit)
+            for i in 0..across {
+                let m = mendv[row * across + i]
+                let x0 = i * unit
+                let x1 = if i + 1 == across { w } else { x0 + unit }
+                if m.kind == 0 {
+                    for y in 0..cnt {
+                        av1_copy_u16(mut part, (local_y + y) * w + x0, nowv, (r0 + y) * nwide + x0, x1 - x0)
+                    }
+                    continue
+                }
+                let wide = x1 - x0 + 6
+                if x0 >= 3 && x1 + 2 < w {
+                    for y in 0..cnt + 6 {
+                        let yo = (r0 - from) + y
+                        let v = (if yo < 3 { from.to_i64() - std.num.min<u64>(3 - yo, 2).to_i64() } else { (std.num.min<u64>(from + yo - 3, to + 1)).to_i64() })
+                        let inside0 = v >= from.to_i64() && v < to.to_i64()
+                        let at = (if v < 0 { 0 } else { std.num.min<u64>(v.to_u64(), h - 1) })
+                        let inside = inside0 || at >= from && at < to
+                        let bn = at * nwide + x0 - 3
+                        let bb = at * bwide + x0 - 3
+                        let yw = y * wide
+                        if inside { for x in 0..wide { win[yw + x] = nowv[bn + x].to_i32() } }
+                        else { for x in 0..wide { win[yw + x] = beforev[bb + x].to_i32() } }
+                    }
+                } else {
+                    for y in 0..cnt + 6 {
+                        let yo = (r0 - from) + y
+                        let v = (if yo < 3 { from.to_i64() - std.num.min<u64>(3 - yo, 2).to_i64() } else { (std.num.min<u64>(from + yo - 3, to + 1)).to_i64() })
+                        let inside0 = v >= from.to_i64() && v < to.to_i64()
+                        let at = (if v < 0 { 0 } else { std.num.min<u64>(v.to_u64(), h - 1) })
+                        let inside = inside0 || at >= from && at < to
+                        let yw = y * wide
+                        for x in 0..wide {
+                            let c = std.num.min<u64>(if x0 + x < 3 { 0 } else { x0 + x - 3 }, w - 1)
+                            win[yw + x] = (if inside { nowv[at * nwide + c] } else { beforev[at * bwide + c] }).to_i32()
+                        }
+                    }
+                }
+                let t = Plot { x: x0, y: local_y, w: x1 - x0, h: cnt, wide: w, depth }
+                if m.kind == 1 { av1_wiener(mut part, win.view_of(), mut tmp, m, t) } else { av1_guided(mut part, win.view_of(), mut sum, mut av, mut bv, mut cv, m, t) }
+            }
+        }
+    })
+    out
+}
+
+@overflow(wrap)
+priv fn av1_wiener(mut d: [u16], win: [i32], mut tmp: [i32], m: Mender, t: Plot) {
+    let (down, side): ([i32; 4], [i32; 4]) = ([0i32; 4], [0i32; 4])
+    down[3] = 128
+    side[3] = 128
+    for i in 0..3u64 {
+        down[i] = m.c[i].to_i32()
+        side[i] = m.c[3 + i].to_i32()
+        down[3] -= 2 * down[i]
+        side[3] -= 2 * side[i]
+    }
+    let (r0, r1) = if t.depth == 12 { (5i32, 9i32) } else { (3i32, 11i32) }
+    let off = 1i32 << (t.depth.to_i32() + 6 - r0)
+    let limit = (1i32 << (t.depth.to_i32() + 8 - r0)) - 1 - off
+    let most = (1i32 << t.depth.to_i32()) - 1
+    let wide = t.w + 6
+    let whole = (t.w >> 3) << 3
+    let (s0, s1, s2, s3) = (std.simd.i32x8.splat(side[0]), std.simd.i32x8.splat(side[1]), std.simd.i32x8.splat(side[2]), std.simd.i32x8.splat(side[3]))
+    let (round0, sh0) = (std.simd.i32x8.splat(1i32 << (r0 - 1)), std.simd.i32x8.splat(r0))
+    for y in 0..t.h + 6 {
+        let row = y * wide
+        let outrow = y * t.w
+        let x = 0u64
+        while x < whole {
+            let v0 = std.simd.i32x8.load_slice(win, row + x)
+            let v1 = std.simd.i32x8.load_slice(win, row + x + 1)
+            let v2 = std.simd.i32x8.load_slice(win, row + x + 2)
+            let v3 = std.simd.i32x8.load_slice(win, row + x + 3)
+            let v4 = std.simd.i32x8.load_slice(win, row + x + 4)
+            let v5 = std.simd.i32x8.load_slice(win, row + x + 5)
+            let v6 = std.simd.i32x8.load_slice(win, row + x + 6)
+            let s = s0 * (v0 + v6) + s1 * (v1 + v5) + s2 * (v2 + v4) + s3 * v3
+            std.simd.i32x8.store_slice(std.simd.i32x8.clamp((s + round0) >> sh0, -off, limit), mut tmp, outrow + x)
+            x += 8
+        }
+        while x < t.w {
+            let o = row + x
+            let s = side[0] * (win[o] + win[o + 6]) + side[1] * (win[o + 1] + win[o + 5]) + side[2] * (win[o + 2] + win[o + 4]) + side[3] * win[o + 3]
+            tmp[outrow + x] = av1_lim((s + (1i32 << (r0 - 1))) >> r0, -off, limit)
+            x += 1
+        }
+    }
+    let n = t.w
+    let (d0, d1, d2, d3) = (std.simd.i32x8.splat(down[0]), std.simd.i32x8.splat(down[1]), std.simd.i32x8.splat(down[2]), std.simd.i32x8.splat(down[3]))
+    let (round1, sh1) = (std.simd.i32x8.splat(1i32 << (r1 - 1)), std.simd.i32x8.splat(r1))
+    for y in 0..t.h {
+        let row = y * n
+        let outrow = (t.y + y) * t.wide + t.x
+        let x = 0u64
+        while x < whole {
+            let v0 = std.simd.i32x8.load_slice(tmp, row + x)
+            let v1 = std.simd.i32x8.load_slice(tmp, row + n + x)
+            let v2 = std.simd.i32x8.load_slice(tmp, row + 2 * n + x)
+            let v3 = std.simd.i32x8.load_slice(tmp, row + 3 * n + x)
+            let v4 = std.simd.i32x8.load_slice(tmp, row + 4 * n + x)
+            let v5 = std.simd.i32x8.load_slice(tmp, row + 5 * n + x)
+            let v6 = std.simd.i32x8.load_slice(tmp, row + 6 * n + x)
+            let s = d0 * (v0 + v6) + d1 * (v1 + v5) + d2 * (v2 + v4) + d3 * v3
+            let arr = std.simd.i32x8.to_array(std.simd.i32x8.clamp((s + round1) >> sh1, 0, most))
+            for i in 0..8u64 { d[outrow + x + i] = arr[i].to_u16() }
+            x += 8
+        }
+        while x < t.w {
+            let o = row + x
+            let s = down[0] * (tmp[o] + tmp[o + 6 * n]) + down[1] * (tmp[o + n] + tmp[o + 5 * n]) + down[2] * (tmp[o + 2 * n] + tmp[o + 4 * n]) + down[3] * tmp[o + 3 * n]
+            d[outrow + x] = av1_lim((s + (1i32 << (r1 - 1))) >> r1, 0, most).to_u16()
+            x += 1
+        }
+    }
+}
+
+/// How strong each of the 16 self guided filters is: two sizes and two strengths.
+const AV_GUIDE: [u8; 64] = [
+    2, 12, 1, 4, 2, 15, 1, 6, 2, 18, 1, 8, 2, 21, 1, 9, 2, 24, 1, 10, 2, 29, 1, 11, 2, 36, 1, 12, 2, 45, 1, 13,
+    2, 56, 1, 14, 2, 68, 1, 15, 0, 0, 1, 5, 0, 0, 1, 8, 0, 0, 1, 11, 0, 0, 1, 14, 2, 30, 0, 0, 2, 75, 0, 0
+]
+/// The self-guided gain for each strength: `(z * 256 + z / 2) / (z + 1)`, or 256 at and above 255.
+const AV_BOX: [u16; 256] = [
+    1, 128, 171, 192, 205, 213, 219, 224, 228, 230, 233, 235, 236, 238, 239, 240,
+    241, 242, 243, 243, 244, 244, 245, 245, 246, 246, 247, 247, 247, 247, 248, 248,
+    248, 248, 249, 249, 249, 249, 249, 250, 250, 250, 250, 250, 250, 250, 251, 251,
+    251, 251, 251, 251, 251, 251, 251, 251, 252, 252, 252, 252, 252, 252, 252, 252,
+    252, 252, 252, 252, 252, 252, 252, 252, 252, 253, 253, 253, 253, 253, 253, 253,
+    253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253,
+    253, 253, 253, 253, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 256,
+]
+
+/// Smooths where the picture is even and leaves edges alone.
+@overflow(wrap)
+priv fn av1_guided(mut d: [u16], win: [i32], mut sum: [i32], mut av: [i32], mut bv: [i32], mut cv: [u32], m: Mender, t: Plot) {
+    let set = m.set.to_u64() * 4
+    let (w0, w1) = (m.c[0].to_i32(), m.c[1].to_i32())
+    let wide = t.w + 6
+    for y in 0..t.h { for x in 0..t.w { sum[y * t.w + x] = win[(y + 3) * wide + x + 3] * 16 * 128 } }
+    for pass in 0..2u64 {
+        let r = AV_GUIDE[set + pass * 2].to_u64()
+        if r == 0 { continue }
+        let share = if pass == 0 { w0 } else { 128 - w0 - w1 }
+        if share == 0 { continue }
+        av1_box(mut sum, win, mut av, mut bv, mut cv, t, r, AV_GUIDE[set + pass * 2 + 1].to_u64(), pass == 0, share)
+    }
+    let most = (1i32 << t.depth.to_i32()) - 1
+    for y in 0..t.h { for x in 0..t.w { d[(t.y + y) * t.wide + t.x + x] = av1_lim((sum[y * t.w + x] + 1024) >> 11, 0, most).to_u16() } }
+}
+
+@overflow(wrap)
+priv fn av1_box(mut sum: [i32], win: [i32], mut a: [i32], mut b: [i32], mut cols: [u32], t: Plot, r: u64, eps: u64, half: bool, share: i32) {
+    let wide = t.w + 6
+    let across = t.w + 2
+    let n = (2 * r + 1) * (2 * r + 1)
+    let n2e = n * n * eps
+    let s = ((1u64 << 20) + n2e / 2) / n2e
+    let deep = t.depth - 8
+    let one = (4096 + n / 2) / n
+    for x in 0..wide {
+        let (p, q): (u32, u32) = (0, 0)
+        for k in 2 - r..3 + r { let v = win[k * wide + x].to_u32(); p += v * v; q += v }
+        cols[x * 2] = p
+        cols[x * 2 + 1] = q
+    }
+    let step = if half { 2u64 } else { 1u64 }
+    let y = 0u64
+    while y < t.h + 2 {
+        let (hp, hq): (u64, u64) = (0, 0)
+        for k in 2 - r..3 + r { hp += cols[k * 2].to_u64(); hq += cols[k * 2 + 1].to_u64() }
+        for x in 0..across {
+            let (p, q) = (hp, hq)
+            let v = if deep == 0 { p } else { (p + (1u64 << (2 * deep - 1))) >> (2 * deep) }
+            let e = if deep == 0 { q } else { (q + (1u64 << (deep - 1))) >> deep }
+            let gap = if v * n > e * e { v * n - e * e } else { 0 }
+            let z = (gap * s + (1u64 << 19)) >> 20
+            let a2: u64 = if z >= 255 { 256 } else { AV_BOX[z].to_u64() }
+            a[y * across + x] = a2.to_i32()
+            b[y * across + x] = (((256 - a2) * q * one + 2048) >> 12).to_i32()
+            if x + 1 < across {
+                let drop = (x + 2 - r) * 2
+                let take = (x + 3 + r) * 2
+                hp = hp - cols[drop].to_u64() + cols[take].to_u64()
+                hq = hq - cols[drop + 1].to_u64() + cols[take + 1].to_u64()
+            }
+        }
+        let ny = y + step
+        if ny >= t.h + 2 { break }
+        let old_start = y + 2 - r
+        let old_end = y + 2 + r
+        let new_start = ny + 2 - r
+        let new_end = ny + 2 + r
+        if new_start > old_end + 1 {
+            for k in old_start..old_end + 1 { for x in 0..wide { let v = win[k * wide + x].to_u32(); cols[x * 2] -= v * v; cols[x * 2 + 1] -= v } }
+            for k in new_start..new_end + 1 { for x in 0..wide { let v = win[k * wide + x].to_u32(); cols[x * 2] += v * v; cols[x * 2 + 1] += v } }
+        } else {
+            for k in old_start..new_start { for x in 0..wide { let v = win[k * wide + x].to_u32(); cols[x * 2] -= v * v; cols[x * 2 + 1] -= v } }
+            for k in old_end + 1..new_end + 1 { for x in 0..wide { let v = win[k * wide + x].to_u32(); cols[x * 2] += v * v; cols[x * 2 + 1] += v } }
+        }
+        y = ny
+    }
+    for y in 0..t.h {
+        let o = y * across
+        for x in 0..t.w {
+            let p = o + across + x + 1
+            let v = win[(y + 3) * wide + x + 3]
+            let f = if !half {
+                let (k, l) = (a[p] + a[p - 1] + a[p + 1] + a[p - across] + a[p + across], a[p - across - 1] + a[p - across + 1] + a[p + across - 1] + a[p + across + 1])
+                let (g, h) = (b[p] + b[p - 1] + b[p + 1] + b[p - across] + b[p + across], b[p - across - 1] + b[p - across + 1] + b[p + across - 1] + b[p + across + 1])
+                ((k * 4 + l * 3) * v + g * 4 + h * 3 + 256) >> 9
+            } else if y % 2 == 0 {
+                let (k, l) = (a[p - across] + a[p + across], a[p - across - 1] + a[p - across + 1] + a[p + across - 1] + a[p + across + 1])
+                let (g, h) = (b[p - across] + b[p + across], b[p - across - 1] + b[p - across + 1] + b[p + across - 1] + b[p + across + 1])
+                ((k * 6 + l * 5) * v + g * 6 + h * 5 + 256) >> 9
+            } else { ((a[p] * 6 + (a[p - 1] + a[p + 1]) * 5) * v + b[p] * 6 + (b[p - 1] + b[p + 1]) * 5 + 128) >> 8 }
+            sum[y * t.w + x] += share * (f - v * 16)
+        }
+    }
+}
+
+// --- Film grain ---
+
+@inline @overflow(wrap)
+priv fn av1_random(mut r: u64, bits: u64) -> u64 {
+    r = (r >> 1) | (((r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1) << 15)
+    (r >> (16 - bits)) & ((1u64 << bits) - 1)
+}
+@inline @overflow(wrap)
+priv fn av1_round(v: i32, n: i32) -> i32 { if n == 0 { v } else { (v + (1i32 << (n - 1))) >> n } }
+
+/// A sheet of noise in which neighbours look alike.
+@overflow(wrap)
+priv fn av1_noise(g: Speck, seed: u64, some: bool, w: u64, h: u64, coeffs: [i64], luma: [i32], sx: u64, sy: u64, depth: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.filled(82 * 73, 0i32)
+    let bell = av1_numbers(AV_GRAIN)
+    let shift = (12 - depth + g.soft).to_i32()
+    let r = seed
+    if some { for y in 0..h { for x in 0..w {
+        let i = av1_random(mut r, 11) * 2
+        let v = bell[i].to_i32() | (bell[i + 1].to_i32() << 8)
+        out[y * 82 + x] = av1_round(if v > 32767 { v - 65536 } else { v }, shift)
+    } } }
+    let half = 128i32 << (depth - 8).to_i32()
+    let lag = g.lag
+    for y in 3..h { for x in 3..w - 3 {
+        let (sum, pos): (i32, u64) = (0, 0)
+        for j in 0..lag + 1 { for i in 0..2 * lag + 1 {
+            if j == lag && i >= lag { break }
+            sum += out[(y + j - lag) * 82 + x + i - lag] * coeffs[pos].to_i32()
+            pos += 1
+        } }
+        if luma.len() > 0 {
+            let v: i32 = 0
+            let at = (((y - 3) << sy) + 3) * 82 + ((x - 3) << sx) + 3
+            for j in 0..sy + 1 { for i in 0..sx + 1 { v += luma[at + j * 82 + i] } }
+            sum += av1_round(v, (sx + sy).to_i32()) * coeffs[pos].to_i32()
+        }
+        out[y * 82 + x] = av1_lim(out[y * 82 + x] + av1_round(sum, g.shift.to_i32()), -half, half - 1)
+    } }
+    out
+}
+
+/// How strong the noise is for each brightness.
+priv fn av1_curve(points: [(u64, u64)]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.filled(257, 0i32)
+    if points.len() == 0 { return out }
+    for x in 0..points[0].0 { out[x] = points[0].1.to_i32() }
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        if b.0 <= a.0 { continue }
+        let dx = (b.0 - a.0).to_i64()
+        let delta = (b.1.to_i64() - a.1.to_i64()) * ((65536 + (dx >> 1)) / dx)
+        for x in 0..dx { out[a.0 + x.to_u64()] = (a.1.to_i64() + ((x * delta + 32768) >> 16)).to_i32() }
+    }
+    let last = points[points.len() - 1]
+    for x in last.0..257 { out[x] = last.1.to_i32() }
+    out
+}
+
+@inline @overflow(wrap)
+priv fn av1_shade(curve: [i32], v: i32, deep: i32) -> i32 {
+    let i = (v >> deep).to_u64()
+    if deep == 0 || i == 255 { return curve[i] }
+    curve[i] + av1_round((curve[i + 1] - curve[i]) * (v & ((1i32 << deep) - 1)), deep)
+}
+
+priv fn av1_grain(mut d: Vec<Vec<u16>>, g: Speck, r: Av1Rules, w: u64, h: u64) needs { std.tasks.Tasks } {
+    let deep = (r.depth - 8).to_i32()
+    let luma = av1_noise(g, g.seed, g.luma.len() > 0, 82, 73, g.cy, [], 0, 0, r.depth)
+    let some = g.luma.len() > 0
+    let (lo, hi): (i32, i32) = if g.narrow { (16i32 << deep, 235i32 << deep) } else { (0, (256i32 << deep) - 1) }
+    let half = 128i32 << deep
+    if !r.mono {
+        let hi = if g.narrow && r.matrix != 0 { 240i32 << deep } else { hi }
+        for p in 1..3u64 {
+            if !g.from_luma && (if p == 1 { g.cb.len() } else { g.cr.len() }) == 0 { continue }
+            let (cw, ch): (u64, u64) = (if r.sx == 1 { 44 } else { 82 }, if r.sy == 1 { 38 } else { 73 })
+            let none: Vec<i32> = []
+            let noise = if p == 1 { av1_noise(g, g.seed ^ 0xb524, true, cw, ch, g.cu, if some { luma } else { none }, r.sx, r.sy, r.depth) } else { av1_noise(g, g.seed ^ 0x49d8, true, cw, ch, g.cv, if some { luma } else { none }, r.sx, r.sy, r.depth) }
+            let curve = if g.from_luma { av1_curve(g.luma) } else if p == 1 { av1_curve(g.cb) } else { av1_curve(g.cr) }
+            let (pw, ph) = ((w + r.sx) >> r.sx, (h + r.sy) >> r.sy)
+            let k = p * 3 - 3
+            let (own, light, off) = (g.mult[k].to_i32(), g.mult[k + 1].to_i32(), g.mult[k + 2].to_i32() << deep)
+            let oldp = std.mem.replace(mut d[p], [])
+            let lview = d[0].view_of()
+            let cv = curve.view_of()
+            let from_luma = g.from_luma
+            let (sx, sy, scaling) = (r.sx, r.sy, g.scaling.to_i32())
+            let most = (256i32 << deep) - 1
+            let wide = pw + 64
+            let step = 32u64 >> sy
+            let overlap_rows = 2u64 >> sy
+            let nv = noise.view_of()
+            std.tasks.par_for_chunks_mut(mut oldp.view_of_mut(), pw * 8, { ci, mut part =>
+                let row_a = Vec.filled(wide, 0i32)
+                let row_b = Vec.filled(wide, 0i32)
+                let y0 = ci * 8
+                for jj in 0..8u64 {
+                    let y = y0 + jj
+                    if y >= ph { break }
+                    let rowk = y / step
+                    let i = y - rowk * step
+                    let seed = g.seed ^ (((rowk * 37 + 178) & 255) << 8) ^ ((rowk * 173 + 105) & 255)
+                    av1_sheet_row(g.overlap, nv, mut row_a, seed, i, wide, w, sx, sy, half)
+                    let blend = g.overlap && rowk > 0 && i < overlap_rows
+                    if blend {
+                        let pk = rowk - 1
+                        let pseed = g.seed ^ (((pk * 37 + 178) & 255) << 8) ^ ((pk * 173 + 105) & 255)
+                        av1_sheet_row(g.overlap, nv, mut row_b, pseed, i + step, wide, w, sx, sy, half)
+                    }
+                    let row = jj * pw
+                    for x in 0..pw {
+                        let sh = row_a[x]
+                        if blend { sh = av1_meet(row_b[x], sh, i, sy, half) }
+                        let at = (y << sy) * w + (x << sx)
+                        let v0 = lview[at].to_i32()
+                        let at1 = if sx == 1 { if (x << 1) + 1 < w { at + 1 } else { at } } else { at }
+                        let v1 = if sx == 1 { (v0 + lview[at1].to_i32() + 1) >> 1 } else { v0 }
+                        let was = part[row + x].to_i32()
+                        let v = if from_luma { v1 } else { av1_lim(((v1 * light + was * own) >> 6) + off, 0, most) }
+                        part[row + x] = av1_lim(was + av1_round(av1_shade(cv, v, deep) * sh, scaling), lo, hi).to_u16()
+                    }
+                }
+            })
+            d[p] = move oldp
+        }
+    }
+    if some {
+        let curve = av1_curve(g.luma)
+        let cv = curve.view_of()
+        let scaling = g.scaling.to_i32()
+        let nv = luma.view_of()
+        let wide = w + 64
+        let step = 32u64
+        std.tasks.par_for_chunks_mut(mut d[0].view_of_mut(), w * 16, { ci, mut part =>
+            let row_a = Vec.filled(wide, 0i32)
+            let row_b = Vec.filled(wide, 0i32)
+            let y0 = ci * 16
+            for jj in 0..16u64 {
+                let y = y0 + jj
+                if y >= h { break }
+                let rowk = y / step
+                let i = y - rowk * step
+                let seed = g.seed ^ (((rowk * 37 + 178) & 255) << 8) ^ ((rowk * 173 + 105) & 255)
+                av1_sheet_row(g.overlap, nv, mut row_a, seed, i, wide, w, 0, 0, half)
+                let blend = g.overlap && rowk > 0 && i < 2
+                if blend {
+                    let pk = rowk - 1
+                    let pseed = g.seed ^ (((pk * 37 + 178) & 255) << 8) ^ ((pk * 173 + 105) & 255)
+                    av1_sheet_row(g.overlap, nv, mut row_b, pseed, i + step, wide, w, 0, 0, half)
+                }
+                let row = jj * w
+                for x in 0..w {
+                    let sh = row_a[x]
+                    if blend { sh = av1_meet(row_b[x], sh, i, 0, half) }
+                    let idx = row + x
+                    let v = part[idx].to_i32()
+                    part[idx] = av1_lim(v + av1_round(av1_shade(cv, v, deep) * sh, scaling), lo, hi).to_u16()
+                }
+            }
+        })
+    }
+}
+
+/// Fills one grain-sheet row from the pieces of one strip, blended where they meet.
+@overflow(wrap)
+priv fn av1_sheet_row(overlap: bool, noise: [i32], mut row: [i32], seed: u64, i: u64, wide: u64, w: u64, sx: u64, sy: u64, half: i32) {
+    let s = seed
+    let x: u64 = 0
+    while x < (w + 1) / 2 {
+        let v = av1_random(mut s, 8)
+        let (ox, oy) = (if sx == 1 { 6 + (v >> 4) } else { 9 + (v >> 4) * 2 }, if sy == 1 { 6 + (v & 15) } else { 9 + (v & 15) * 2 })
+        let at = if sx == 1 { x } else { x * 2 }
+        let lim = std.num.min<u64>(34u64 >> sx, wide - at)
+        let src = (oy + i) * 82 + ox
+        let nr = noise[src..src + lim]
+        for j in 0..lim {
+            let n = nr[j]
+            if overlap && x > 0 { n = av1_meet(row[at + j], n, j, sx, half) }
+            row[at + j] = n
+        }
+        x += 16
+    }
+}
+
+/// Blends the first two dots of a piece with the last two of the one before, or one dot at half size.
+@inline @overflow(wrap)
+priv fn av1_meet(old: i32, new: i32, i: u64, small: u64, half: i32) -> i32 {
+    if i >= (2u64 >> small) { return new }
+    let v = if small == 1 { old * 23 + new * 22 } else if i == 0 { old * 27 + new * 17 } else { old * 17 + new * 27 }
+    av1_lim((v + 16) >> 5, -half, half - 1)
+}

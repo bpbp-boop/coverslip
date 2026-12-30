@@ -1,0 +1,212 @@
+namespace coverslip
+
+@repr(C) @derive(Copy)
+struct WindowClass {
+    size: u32 = 80, style: u32 = 8, proc: u64, class_bytes: i32 = 0, extra: i32 = 0
+    instance: u64, icon: u64, cursor: u64, brush: u64 = 0, menu: u64 = 0, name: u64, small_icon: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct WindowMessage {
+    hwnd: u64 = 0, id: u32 = 0, wp: u64 = 0, lp: i64 = 0, time: u32 = 0
+    x: i32 = 0, y: i32 = 0, reserved: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct WindowPoint { x: i32 = 0, y: i32 = 0 }
+
+@repr(C) @derive(Copy)
+struct WindowRect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@repr(C) @derive(Copy)
+struct MonitorBounds { size: u32 = 40, screen: WindowRect = WindowRect {}, work: WindowRect = WindowRect {}, flags: u32 = 0 }
+
+@repr(C) @derive(Copy)
+struct Placement {
+    size: u32 = 44, flags: u32 = 0, show: u32 = 0
+    minimum: WindowPoint = WindowPoint {}, maximum: WindowPoint = WindowPoint {}, rect: WindowRect = WindowRect {}
+}
+
+extern service MainApi {
+    @c_symbol("coverslip_window")
+    fn proc_address() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    fn dll_search(flags: u32) -> i32 = "SetDefaultDllDirectories"
+    fn feature(code: u32) -> i32 = "IsProcessorFeaturePresent"
+    fn dpi(context: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn instance(name: u64) -> u64 = "GetModuleHandleW"
+    fn icon(instance: u64, id: u64) -> u64 = "LoadIconW"
+    fn cursor(instance: u64, id: u64) -> u64 = "LoadCursorW"
+    fn set_cursor(cursor: u64) -> u64 = "SetCursor"
+    fn copy_name(@ptr mut dst: [u16], @ptr src: [u16]) -> u64 = "lstrcpyW"
+    fn register(wc: WindowClass) -> u16 = "RegisterClassExW"
+    fn create(ex: u32, atom: u64, @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow"
+    fn show(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn foreground(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn title(hwnd: u64, @ptr name: [u16]) -> i32 = "SetWindowTextW"
+    fn get(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn set(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn set_pos(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn attribute(hwnd: u64, attr: u32, mut value: i32, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn get_placement(hwnd: u64, mut p: Placement) -> i32 = "GetWindowPlacement"
+    fn place(hwnd: u64, p: Placement) -> i32 = "SetWindowPlacement"
+    fn monitor(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn bounds(monitor: u64, mut m: MonitorBounds) -> i32 = "GetMonitorInfoW"
+    fn timer(hwnd: u64, number: u64, ms: u32, proc: u64) -> u64 = "SetTimer"
+    fn cancel(hwnd: u64, number: u64) -> i32 = "KillTimer"
+    fn wake(flags: u32) -> u32 = "SetThreadExecutionState"
+    fn invalidate(hwnd: u64, r: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn key(key: i32) -> i16 = "GetKeyState"
+    fn capture(hwnd: u64) -> u64 = "SetCapture"
+    fn captured() -> u64 = "GetCapture"
+    fn release() -> i32 = "ReleaseCapture"
+    fn client_point(hwnd: u64, mut p: WindowPoint) -> i32 = "ScreenToClient"
+    fn screen_point(hwnd: u64, mut p: WindowPoint) -> i32 = "ClientToScreen"
+    fn popup() -> u64 = "CreatePopupMenu"
+    fn append(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn choose(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, hwnd: u64, rect: u64) -> u32 = "TrackPopupMenu"
+    fn free_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn file(drop: u64, index: u32, @ptr mut path: [u16], count: u32) -> u32 = "DragQueryFileW"
+    fn finish(drop: u64) = "DragFinish"
+    fn full_path(@ptr name: [u16], count: u32, @ptr mut out: [u16], part: u64) -> u32 = "GetFullPathNameW"
+    fn delete_file(@ptr name: [u16]) -> i32 = "DeleteFileW"
+    fn message(hwnd: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
+    fn beep(kind: u32) -> i32 = "MessageBeep"
+    fn next(mut m: WindowMessage, hwnd: u64, low: u32, high: u32) -> i32 = "GetMessageW"
+    fn translate(m: WindowMessage) -> i32 = "TranslateMessage"
+    fn dispatch(m: WindowMessage) -> i64 = "DispatchMessageW"
+    fn post(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn quit(code: i32) = "PostQuitMessage"
+    fn default_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW"
+    fn read_quality(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut q: u32, mut size: u32) -> i32 = "RegGetValueW"
+    fn write_quality(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, mut q: u32, size: u32) -> i32 = "RegSetKeyValueW"
+    fn read_placement(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut p: Placement, mut size: u32) -> i32 = "RegGetValueW"
+    fn write_placement(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, p: Placement, size: u32) -> i32 = "RegSetKeyValueW"
+}
+
+const USER_KEY: u64 = 0xffffffff80000001
+const SETTINGS_KEY: str = "Software\\Coverslip"
+const FRAME: u64 = 0x00cf0000
+const SHOW_TIMER: u64 = 1
+const FRAME_TIMER: u64 = 2
+const SLIDE_TIMER: u64 = 3
+const REDRAW_TIMER: u64 = 4
+const RESULT_TIMER: u64 = 5
+
+priv fn attribute(hwnd: u64, attr: u32, value: i32) needs { MainApi } {
+    let v = value
+    let _ = MainApi.attribute(hwnd, attr, mut v, 4)
+}
+
+priv fn reveal(mut s: Viewer) needs { MainApi } {
+    if !s.cloaked { return }
+    let _ = MainApi.cancel(s.v.hwnd, SHOW_TIMER)
+    attribute(s.v.hwnd, 13, 0)
+    s.cloaked = false
+    let _ = MainApi.foreground(s.v.hwnd)
+}
+
+priv fn restore_window(hwnd: u64) -> bool needs { MainApi } {
+    let p = Placement {}
+    let n = 44u32
+    if MainApi.read_placement(USER_KEY, wire.wide(SETTINGS_KEY), wire.wide("Placement"), 8, 0, mut p, mut n) != 0
+        || n != 44 || p.size != 44 { return false }
+    let maximized = p.show == 3
+    p.show = 0
+    let _ = MainApi.place(hwnd, p)
+    maximized
+}
+
+priv fn remember_window(s: Viewer) needs { MainApi } {
+    let p = s.placement
+    if !s.fullscreen && MainApi.get_placement(s.v.hwnd, mut p) == 0 { return }
+    let _ = MainApi.write_placement(USER_KEY, wire.wide(SETTINGS_KEY), wire.wide("Placement"), 3, p, 44)
+}
+
+priv fn toggle_fullscreen(mut s: Viewer) needs { MainApi } {
+    let hwnd = s.v.hwnd
+    let style = MainApi.get(hwnd, -16)
+    if !s.fullscreen {
+        let m = MonitorBounds {}
+        if MainApi.bounds(MainApi.monitor(hwnd, 2), mut m) == 0 || MainApi.get_placement(hwnd, mut s.placement) == 0 { return }
+        let r = m.screen
+        let _ = MainApi.set(hwnd, -16, style & 0xffffffffff30ffff)
+        let _ = MainApi.set_pos(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x220)
+    } else {
+        let _ = MainApi.set(hwnd, -16, style | FRAME)
+        let _ = MainApi.place(hwnd, s.placement)
+        let _ = MainApi.set_pos(hwnd, 0, 0, 0, 0, 0, 0x227)
+    }
+    s.fullscreen = !s.fullscreen
+}
+
+priv fn toggle_slides(mut s: Viewer) needs { MainApi } {
+    s.slideshow = !s.slideshow
+    if s.fullscreen != s.slideshow { toggle_fullscreen(mut s) }
+    let _ = MainApi.wake(if s.slideshow { 0x80000002u32 } else { 0x80000000u32 })
+    if s.slideshow { let _ = MainApi.timer(s.v.hwnd, SLIDE_TIMER, 5000, 0) }
+    else { let _ = MainApi.cancel(s.v.hwnd, SLIDE_TIMER) }
+}
+
+priv fn create_window() -> u64 needs { MainApi } {
+    let instance = MainApi.instance(0)
+    let title = wire.wide("Coverslip")
+    let name = Vec.filled(title.len(), 0u16)
+    let wc = WindowClass { instance, proc: MainApi.proc_address().raw(), cursor: MainApi.cursor(0, 32512),
+                           icon: MainApi.icon(instance, 1), name: MainApi.copy_name(mut name, title) }
+    let atom = MainApi.register(wc)
+    if atom == 0 { return 0 }
+    MainApi.create(0x10, atom.to_u64(), name, FRAME.to_u32(), -2147483648, -2147483648, 1200, 800, 0, 0, instance, 0)
+}
+
+priv fn run_viewer(arg: str) -> u8 needs { MainApi, Files, Client, LoaderApi, View, std.Unsafe } {
+    let _ = MainApi.dll_search(0x800)
+    if arg == "--register" { return if register_app() { 0 } else { 1 } }
+    if arg == "--unregister" { return if unregister_app() { 0 } else { 1 } }
+    if MainApi.feature(40) == 0 {
+        let _ = MainApi.message(0, wire.wide("Coverslip needs a processor with AVX2."), wire.wide("Coverslip"), 16)
+        return 1
+    }
+    let _ = MainApi.dpi(-4)
+    let s = Viewer {}
+    if !loader_start(mut s.loader) { return 1 }
+    let hwnd = create_window()
+    if hwnd == 0 { loader_stop(mut s.loader); return 1 }
+    s.v.hwnd = hwnd
+    attribute(hwnd, 20, 1)
+    let maximized = restore_window(hwnd)
+    loader_attach(mut s.loader, hwnd)
+    if arg != "" {
+        let path = Vec.filled(32768, 0u16)
+        let n = MainApi.full_path(wire.wide(arg), 32768, mut path, 0)
+        if n == 0 || n >= 32768 { loader_stop(mut s.loader); return 1 }
+        s.cloaked = true
+        attribute(hwnd, 13, 1)
+        let _ = MainApi.timer(hwnd, SHOW_TIMER, 150, 0)
+        open_file(mut s, wire.text(path), false)
+    }
+    let .Ok(id) = std.hot.try_box_new(move s) else { return 1 }
+    let _ = MainApi.set(hwnd, -21, id)
+    if maximized || arg == "" { let _ = MainApi.show(hwnd, if maximized { 3i32 } else { 10i32 }) }
+    else { let _ = MainApi.set_pos(hwnd, 0, 0, 0, 0, 0, 0x57) }
+    let m = WindowMessage {}
+    while MainApi.next(mut m, 0, 0, 0) > 0 {
+        let _ = MainApi.translate(m)
+        let _ = MainApi.dispatch(m)
+    }
+    if std.hot.try_box_into_inner<Viewer>(id) is .Some(last) {
+        loader_stop(mut last.loader)
+        view_clear(mut last.v)
+        forget_temporary(mut last)
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, MainApi, Files, Client, LoaderApi, View } {
+            let args = std.os.args()
+            if args.len() > 0 { run_viewer(args[0]) } else { run_viewer("") }
+        }
+    }
+}

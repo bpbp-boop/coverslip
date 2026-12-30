@@ -1,0 +1,1130 @@
+/// HEIC: the photos iPhones take. A box of boxes around one or more HEVC pictures, often 48 tiles of 512 pixels. AVIF is the same box around AV1 pictures.
+/// Provenance: adapted from Atlesque/Transfuse core (MIT), commit 3dce78a (heic.blood); tiles decode in parallel, colour and orientation are row-parallel.
+namespace transfuse
+
+/// One picture, part of a picture or note in the file.
+struct Item { id: u64, kind: Vec<u8> = [], idat: bool = false, parts: Vec<(u64, u64)> = [], props: Vec<u64> = [] }
+
+/// A property or box: where its contents are.
+@derive(Copy)
+struct Piece { from: u64, to: u64 }
+
+/// `from` points at others: the tiles of a grid, or the picture that this one is the transparency of.
+struct Link { kind: Vec<u8>, from: u64, to: Vec<u64> }
+
+struct Heif { items: Vec<Item>, props: Vec<Piece>, links: Vec<Link>, main: u64, idat: Piece }
+
+/// A grid: its tiles in rows and columns, the whole size and the size of each tile.
+@derive(Copy)
+struct Grid { on: bool = false, rows: u64 = 0, cols: u64 = 0, w: u64 = 0, h: u64 = 0, tw: u64 = 0, th: u64 = 0 }
+
+pub fn is_heic(d: [u8]) -> bool { !is_avif(d) && branded(d, [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"]) }
+pub fn is_avif(d: [u8]) -> bool { branded(d, [b"avif", b"avis"]) }
+
+/// Whether the file says it follows one of these rules, each with a name of four letters.
+priv fn branded(d: [u8], brands: [[u8]]) -> bool {
+    if d.len() < 16 || !starts(d[4..d.len()], b"ftyp") { return false }
+    let end = std.num.min<u64>(HIGH.u32(d, 0), std.num.min<u64>(d.len(), 256))
+    let at: u64 = 8
+    while at + 4 <= end {
+        if at != 12 { for brand in brands { if starts(d[at..end], brand) { return true } } }
+        at += 4
+    }
+    false
+}
+
+/// A box inside a box inside a box.
+priv fn boxed_in(d: [u8], from: u64, to: u64, path: [[u8]]) -> Option<Piece> {
+    let at = Piece { from, to }
+    for name in path {
+        let next: Option<Piece> = .None
+        for b in boxes(d, at.from, at.to) { if next is .None { if named(d, b, name) { next = .Some(b) } } }
+        let .Some(b) = next else { return .None }
+        at = b
+    }
+    .Some(at)
+}
+
+/// The first picture of a film without a still one: where its rules and its data are.
+priv fn first_shot(d: [u8]) -> Planes needs { std.tasks.Tasks } fails { Error } {
+    let .Some(film) = boxed_in(d, 0, d.len(), [b"moov"]) else { fail heic_bad() }
+    for track in boxes(d, film.from, film.to) {
+        if !named(d, track, b"trak") { continue }
+        let .Some(table) = boxed_in(d, track.from, track.to, [b"mdia", b"minf", b"stbl"]) else { continue }
+        let .Some(kinds) = boxed_in(d, table.from, table.to, [b"stsd"]) else { continue }
+        let .Some(kind) = boxed_in(d, kinds.from + 8, kinds.to, [b"av01"]) else { continue }
+        let .Some(rules) = boxed_in(d, kind.from + 78, kind.to, [b"av1C"]) else { continue }
+        let .Some(sizes) = boxed_in(d, table.from, table.to, [b"stsz"]) else { continue }
+        let place = boxed_in(d, table.from, table.to, [b"stco"])
+        let wide = place is .None
+        if wide { place = boxed_in(d, table.from, table.to, [b"co64"]) }
+        let .Some(o) = place else { continue }
+        if sizes.to < sizes.from + 16 || o.to < o.from + 16 || rules.to < rules.from + 4 { continue }
+        let size = HIGH.u32(d, sizes.from + 4)
+        if size == 0 { size = HIGH.u32(d, sizes.from + 12) }
+        let from = HIGH.u32(d, o.from + (if wide { 12 } else { 8 }))
+        if wide && HIGH.u32(d, o.from + 8) > 0 || from > d.len() || size > d.len() - from { fail heic_bad() }
+        let data: Vec<u8> = Vec.with_capacity<u8>((rules.to - rules.from - 4) + size)
+        data.push_bytes(d[rules.from + 4..rules.to])
+        data.push_bytes(d[from..from + size])
+        return read_av1(data)?
+    }
+    fail heic_bad()
+}
+
+priv fn heic_bad() -> Error { Error { message: "This picture is damaged and can't be read." } }
+
+/// The boxes between two places, as their four-letter names and contents.
+priv fn boxes(d: [u8], from: u64, to: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at = from
+    while at + 8 <= to {
+        let size = HIGH.u32(d, at)
+        let head: u64 = 8
+        if size == 1 && at + 16 <= to {
+            if HIGH.u32(d, at + 8) > 0 { break }
+            size = HIGH.u32(d, at + 12)
+            head = 16
+        }
+        if size == 0 { size = to - at }
+        if size < head || at + size > to { break }
+        out.push(Piece { from: at + head, to: at + size })
+        at += size
+    }
+    out
+}
+
+/// The name in front of a box's contents. Boxes over 4 GB, with a longer front, don't occur here.
+priv fn named(d: [u8], p: Piece, name: [u8]) -> bool { p.from >= 8 && starts(d[p.from - 4..p.to], name) }
+
+priv fn heic_number(d: [u8], mut at: u64, size: u64) -> u64 {
+    let v = if size == 8 { (std.num.min<u64>(HIGH.u32(d, at), 1) << 32) | HIGH.u32(d, at + 4) } else if size == 4 { HIGH.u32(d, at) } else if size == 2 { HIGH.u16(d, at) } else { 0 }
+    at += size
+    v
+}
+
+priv fn read_heif(d: [u8]) -> Heif fails { Error } {
+    let h = Heif { items: [], props: [], links: [], main: 0, idat: Piece { from: 0, to: 0 } }
+    for top in boxes(d, 0, d.len()) {
+        if !named(d, top, b"meta") { continue }
+        let inside = boxes(d, top.from + 4, top.to)
+        for b in inside {
+            if named(d, b, b"iinf") {
+                let first = b.from + (if HIGH.u16(d, b.from) >> 8 == 0 { 6 } else { 8 })
+                for e in boxes(d, std.num.min<u64>(first, b.to), b.to) {
+                    let version = if e.from < e.to { d[e.from] } else { 0 }
+                    if version < 2 || e.to < e.from + 12 { continue }
+                    let at = e.from + 4
+                    let id = heic_number(d, mut at, if version == 2 { 2 } else { 4 })
+                    h.items.push(Item { id, kind: d[at + 2..at + 6].to_vec() })
+                }
+            }
+        }
+        for b in inside {
+            if b.from + 6 > b.to { continue }
+            let version = d[b.from]
+            let at = b.from + 4
+            if named(d, b, b"pitm") { h.main = heic_number(d, mut at, if version == 0 { 2 } else { 4 }) }
+            if named(d, b, b"idat") { h.idat = b }
+            if named(d, b, b"iloc") {
+                let sizes = heic_number(d, mut at, 2)
+                let count = heic_number(d, mut at, if version < 2 { 2 } else { 4 })
+                for _ in 0..std.num.min<u64>(count, 65536) {
+                    if at >= b.to { break }
+                    let id = heic_number(d, mut at, if version < 2 { 2 } else { 4 })
+                    let way = if version > 0 { heic_number(d, mut at, 2) & 15 } else { 0 }
+                    at += 2
+                    let base = heic_number(d, mut at, (sizes >> 4) & 15)
+                    let parts: Vec<(u64, u64)> = []
+                    for _ in 0..heic_number(d, mut at, 2) {
+                        if at >= b.to { break }
+                        if version > 0 { at += sizes & 15 }
+                        let from = base + heic_number(d, mut at, sizes >> 12)
+                        parts.push((from, heic_number(d, mut at, (sizes >> 8) & 15)))
+                    }
+                    for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].parts = parts.clone(); h.items[i].idat = way == 1 } }
+                }
+            }
+            if named(d, b, b"iref") {
+                let wide: u64 = if version == 0 { 2 } else { 4 }
+                for r in boxes(d, at, b.to) {
+                    let p = r.from
+                    let link = Link { kind: d[r.from - 4..r.from].to_vec(), from: heic_number(d, mut p, wide), to: [] }
+                    for _ in 0..heic_number(d, mut p, 2) { if p >= r.to { break }; link.to.push(heic_number(d, mut p, wide)) }
+                    h.links.push(move link)
+                }
+            }
+            if named(d, b, b"iprp") {
+                for c in boxes(d, b.from, b.to) {
+                    if named(d, c, b"ipco") { h.props = boxes(d, c.from, c.to) }
+                    if named(d, c, b"ipma") && c.from + 8 <= c.to {
+                        let p = c.from + 4
+                        let long = (d[c.from + 3] & 1) == 1
+                        for _ in 0..heic_number(d, mut p, 4) {
+                            if p >= c.to { break }
+                            let id = heic_number(d, mut p, if d[c.from] == 0 { 2 } else { 4 })
+                            if p >= c.to { break }
+                            let n = d[p].to_u64()
+                            p += 1
+                            let props: Vec<u64> = []
+                            for _ in 0..n {
+                                if p + (if long { 2 } else { 1 }) > c.to { break }
+                                props.push(if long { HIGH.u16(d, p) & 32767 } else { (d[p] & 127).to_u64() })
+                                p += if long { 2 } else { 1 }
+                            }
+                            for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].props = props.clone() } }
+                        }
+                    }
+                }
+            }
+        }
+        return h
+    }
+    fail heic_bad()
+}
+
+priv fn Heif.item(h: Heif, id: u64) -> Option<u64> {
+    for i in 0..h.items.len() { if h.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The first property with this name.
+priv fn Heif.prop(h: Heif, d: [u8], i: u64, name: [u8]) -> Option<Piece> {
+    for p in h.items[i].props { if p > 0 && p <= h.props.len() && named(d, h.props[p - 1], name) { return .Some(h.props[p - 1]) } }
+    .None
+}
+
+/// Appends the item's bytes to `out`, checking the file's bounds first.
+priv fn Heif.collect(h: Heif, d: [u8], i: u64, mut out: Vec<u8>) fails { Error } {
+    for part in h.items[i].parts {
+        let from = part.0 + (if h.items[i].idat { h.idat.from } else { 0 })
+        let end = if h.items[i].idat { h.idat.to } else { d.len() }
+        let to = if part.1 == 0 { end } else { from + part.1 }
+        if from > to || to > end || out.len() + (to - from) > d.len() { fail heic_bad() }
+        out.push_bytes(d[from..to])
+    }
+}
+
+priv fn Heif.bytes(h: Heif, d: [u8], i: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    h.collect(d, i, mut out)?
+    out
+}
+
+/// The parts that a grid is made of.
+priv fn Heif.tiles(h: Heif, i: u64) -> Vec<u64> {
+    for l in h.links { if l.from == h.items[i].id && starts(l.kind, b"dimg") { return l.to.clone() } }
+    []
+}
+
+/// The picture that says how transparent another one is.
+priv fn Heif.veil_of(h: Heif, d: [u8], id: u64) -> Option<u64> {
+    for l in h.links {
+        if !starts(l.kind, b"auxl") || !l.to.contains(id) { continue }
+        let .Some(a) = h.item(l.from) else { continue }
+        let .Some(c) = h.prop(d, a, b"auxC") else { continue }
+        if c.from + 4 <= c.to && (starts(d[c.from + 4..c.to], b"urn:mpeg:hevc:2015:auxid:1") || starts(d[c.from + 4..c.to], b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha")) { return .Some(l.from) }
+    }
+    .None
+}
+
+/// The grid's shape, or an off grid for a single picture.
+priv fn Heif.grid_of(h: Heif, d: [u8], i: u64) -> Grid fails { Error } {
+    let kind = h.items[i].kind.view_of()
+    if !starts(kind, b"grid") { return Grid {} }
+    let g = h.bytes(d, i)?
+    if g.len() < 8 { fail heic_bad() }
+    let (rows, cols) = (g[2].to_u64() + 1, g[3].to_u64() + 1)
+    let wide = (g[1] & 1) == 1
+    let (w, t) = if wide { (HIGH.u32(g, 4), HIGH.u32(g, 8)) } else { (HIGH.u16(g, 4), HIGH.u16(g, 6)) }
+    if w == 0 || t == 0 || w > 65535 || t > 65535 { fail heic_bad() }
+    if w * t > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${w} × ${t} pixels)." } }
+    Grid { on: true, rows, cols, w, h: t }
+}
+
+/// The items that make up a grid, in row order. With `veil`, each tile's transparency instead.
+priv fn Heif.tile_items(h: Heif, d: [u8], i: u64, veil: bool, g: Grid) -> Vec<u64> fails { Error } {
+    let tiles = h.tiles(i)
+    if veil {
+        for k in 0..tiles.len() { tiles[k] = h.veil_of(d, tiles[k]) ?? tiles[k] }
+    }
+    if tiles.len() < g.rows * g.cols { fail heic_bad() }
+    let out: Vec<u64> = Vec.with_capacity<u64>(g.rows * g.cols)
+    for k in 0..g.rows * g.cols {
+        let .Some(at) = h.item(tiles[k]) else { fail heic_bad() }
+        out.push(at)
+    }
+    out
+}
+
+/// Decodes one picture item: an HEVC picture or an AV1 one, never a grid.
+priv fn Heif.planes_single(h: Heif, d: [u8], i: u64, pipe: bool) -> Planes needs { std.tasks.Tasks } fails { Error } {
+    let kind = h.items[i].kind.view_of()
+    if starts(kind, b"hvc1") || starts(kind, b"hev1") {
+        let .Some(c) = h.prop(d, i, b"hvcC") else { fail heic_bad() }
+        if c.to < c.from + 23 { fail heic_bad() }
+        let nals: Vec<(u64, u64)> = []
+        let data: Vec<u8> = Vec.with_capacity<u8>((c.to - c.from) + 4096)
+        data.push_bytes(d[c.from..c.to])
+        let size = (data[21] & 3).to_u64() + 1
+        let at: u64 = 23
+        for _ in 0..data[22].to_u64() {
+            let n = HIGH.u16(data, at + 1)
+            at += 3
+            for _ in 0..n {
+                let long = HIGH.u16(data, at)
+                at += 2
+                if at + long > data.len() { fail heic_bad() }
+                nals.push((at, at + long))
+                at += long
+            }
+        }
+        at = data.len()
+        h.collect(d, i, mut data)?
+        while at + size <= data.len() {
+            let long: u64 = 0
+            for k in 0..size { long = long * 256 + data[at + k].to_u64() }
+            at += size
+            if long > data.len() - at { fail heic_bad() }
+            nals.push((at, at + long))
+            at += long
+        }
+        if pipe { return read_hevc_pipe(data, nals)? }
+        return read_hevc(data, nals)?
+    }
+    if starts(kind, b"av01") {
+        let .Some(c) = h.prop(d, i, b"av1C") else { fail heic_bad() }
+        if c.to < c.from + 4 { fail heic_bad() }
+        let data: Vec<u8> = Vec.with_capacity<u8>((c.to - c.from - 4) + 4096)
+        data.push_bytes(d[c.from + 4..c.to])
+        h.collect(d, i, mut data)?
+        return read_av1(data)?
+    }
+    fail Error { message: "This kind of picture isn't supported yet." }
+}
+
+/// Checks that every tile has the first one's shape and colour depth, and that together they cover the grid.
+fn check_grid(g: Grid, tiles: [Planes]) -> Grid fails { Error } {
+    if tiles.len() == 0 { fail heic_bad() }
+    let tw = tiles[0].w
+    let th = tiles[0].h
+    let chroma = tiles[0].chroma
+    let depth = tiles[0].depth
+    if tw * g.cols < g.w || th * g.rows < g.h { fail heic_bad() }
+    let sx = if chroma == 1 || chroma == 2 { 1u64 } else { 0u64 }
+    let sy = if chroma == 1 { 1u64 } else { 0u64 }
+    if (tw & sx) != 0 || (th & sy) != 0 { fail heic_bad() }
+    for p in tiles {
+        if p.w != tw || p.h != th || p.chroma != chroma || p.depth != depth { fail heic_bad() }
+    }
+    Grid { on: true, rows: g.rows, cols: g.cols, w: g.w, h: g.h, tw, th }
+}
+
+fn meta_of(p: Planes) -> Planes {
+    Planes { w: p.w, h: p.h, chroma: p.chroma, depth: p.depth, luma: [], cb: [], cr: [], full: p.full, matrix: p.matrix, primaries: p.primaries, transfer: p.transfer, middle: p.middle }
+}
+
+fn meta_grid(g: Grid, t: Planes) -> Planes {
+    Planes { w: g.w, h: g.h, chroma: t.chroma, depth: t.depth, luma: [], cb: [], cr: [], full: t.full, matrix: t.matrix, primaries: t.primaries, transfer: t.transfer, middle: t.middle }
+}
+
+// --- Colour conversion ---
+
+struct Paint {
+    chroma: u64 = 0, depth: u64 = 8, full: bool = false, middle: bool = false, deep: bool = false,
+    cy: i32 = 0, base: i32 = 0, zero: i32 = 0,
+    raw_matrix: u64 = 0, m: u64 = 0, plain: i32 = 0, rv: i32 = 0, gu: i32 = 0, bu: i32 = 0, gv: i32 = 0,
+    srgb: bool = false
+}
+
+struct Tables { light: Vec<f32> = [], shade: Vec<u8> = [], k: [f32; 9] = [0.0f32; 9] }
+
+fn paint_of(p: Planes, srgb: bool) -> Paint {
+    let deep = p.transfer == 16 || p.transfer == 18 || p.transfer == 8
+    let most = ((1u64 << p.depth) - 1).to_f64()
+    let step = (1u64 << (p.depth - 8)).to_f64()
+    let one: f64 = 1048576.0
+    let (floor, light, tint): (f64, f64, f64) = if p.full { (0.0, 255.0 / most * one, 255.0 / most * one) } else { (16.0 * step, 255.0 / (219.0 * step) * one, 255.0 / (224.0 * step) * one) }
+    let cy = light.to_i32()
+    let base = ((if deep { 2048.0 } else { 0.5 * one }) - floor * light).to_i32()
+    let m = if p.matrix < 12 { p.matrix } else if p.primaries == 9 { 9 } else if p.primaries == 1 { 1 } else { 6 }
+    let (kr, kb): (f64, f64) = if m == 1 { (0.2126, 0.0722) } else if m == 9 || m == 10 { (0.2627, 0.0593) } else if m == 7 { (0.212, 0.087) } else { (0.299, 0.114) }
+    let kg = 1.0 - kr - kb
+    let rv = (2.0 * (1.0 - kr) * tint / 16.0).to_i32()
+    let bu = (2.0 * (1.0 - kb) * tint / 16.0).to_i32()
+    let gu = (2.0 * (1.0 - kb) * kb / kg * tint / 16.0).to_i32()
+    let gv = (2.0 * (1.0 - kr) * kr / kg * tint / 16.0).to_i32()
+    let plain = (tint / 16.0).to_i32()
+    let zero = 1i32 << (p.depth + 3).to_i32()
+    Paint { chroma: p.chroma, depth: p.depth, full: p.full, middle: p.middle, deep, cy, base, zero, raw_matrix: p.matrix, m, plain, rv, gu, bu, gv, srgb }
+}
+
+fn tables_of(m: [f64; 9], gamma: f64, srgb: bool) -> Tables {
+    if !srgb { return Tables {} }
+    let light: Vec<f32> = Vec.with_capacity<f32>(256)
+    for i in 0..256u64 {
+        let v = i.to_f64() / 255.0
+        light.push((if gamma > 0.0 { std.f64.pow(v, gamma) } else if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32())
+    }
+    let shade: Vec<u8> = Vec.with_capacity<u8>(8193)
+    for i in 0..8193u64 {
+        let v = i.to_f64() / 8192.0
+        shade.push(((if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8())
+    }
+    let k: [f32; 9] = [0.0f32; 9]
+    for i in 0..9u64 { k[i] = m[i].to_f32() * 8192.0 }
+    Tables { light: move light, shade: move shade, k }
+}
+
+@inline @overflow(wrap)
+fn byte_of(v: i32) -> u8 { let b = v >> 20; if b < 0i32 { 0 } else if b > 255i32 { 255 } else { b.to_u8() } }
+
+@inline @overflow(wrap)
+fn write_pixel(mut dst: [u8], o: u64, r: i32, g: i32, b: i32, pt: Paint, tab: Tables) {
+    if !pt.srgb {
+        dst[o] = byte_of(r)
+        dst[o + 1] = byte_of(g)
+        dst[o + 2] = byte_of(b)
+        return
+    }
+    let (rb, gb, bb) = (byte_of(r), byte_of(g), byte_of(b))
+    let (lr, lg, lb) = (tab.light[rb.to_u64()], tab.light[gb.to_u64()], tab.light[bb.to_u64()])
+    let k = tab.k
+    let v0 = k[0] * lr + k[1] * lg + k[2] * lb + 0.5
+    let v1 = k[3] * lr + k[4] * lg + k[5] * lb + 0.5
+    let v2 = k[6] * lr + k[7] * lg + k[8] * lb + 0.5
+    dst[o] = tab.shade[(if v0 < 0.0f32 { 0.0f32 } else if v0 > 8192.0f32 { 8192.0f32 } else { v0 }).to_u64()]
+    dst[o + 1] = tab.shade[(if v1 < 0.0f32 { 0.0f32 } else if v1 > 8192.0f32 { 8192.0f32 } else { v1 }).to_u64()]
+    dst[o + 2] = tab.shade[(if v2 < 0.0f32 { 0.0f32 } else if v2 > 8192.0f32 { 8192.0f32 } else { v2 }).to_u64()]
+}
+
+@inline @overflow(wrap)
+fn push_bright(mut bright: Vec<u16>, r: i32, g: i32, b: i32) {
+    let vals: [i32; 3] = [r, g, b]
+    for v in vals {
+        let n = v >> 12
+        bright.push((if n < 0i32 { 0 } else if n > 65280i32 { 65280 } else { n }).to_u16())
+    }
+}
+
+@inline @overflow(wrap)
+fn chroma_far(y: u64, sy: u64, ch: u64) -> u64 {
+    let near = y >> sy
+    if sy == 0 { near } else if (y & 1) == 1 { std.num.min<u64>(near + 1, ch - 1) } else if near > 0 { near - 1 } else { 0 }
+}
+
+@overflow(wrap)
+fn fill_chroma(p: Planes, y: u64, sy: u64, cw: u64, ch: u64, mut us: Vec<i32>, mut vs: Vec<i32>) {
+    let near = y >> sy
+    let far = chroma_far(y, sy, ch)
+    let uv = us.view_of_mut()
+    let vv = vs.view_of_mut()
+    for i in 0..cw {
+        uv[i] = 3i32 * p.cb[near * cw + i].to_i32() + p.cb[far * cw + i].to_i32()
+        vv[i] = 3i32 * p.cr[near * cw + i].to_i32() + p.cr[far * cw + i].to_i32()
+    }
+    uv[cw] = uv[cw - 1]
+    vv[cw] = vv[cw - 1]
+}
+
+@overflow(wrap)
+fn fill_chroma_grid(tiles: [Planes], g: Grid, sx: u64, sy: u64, cw: u64, ch: u64, y: u64, mut us: Vec<i32>, mut vs: Vec<i32>) {
+    let uv = us.view_of_mut()
+    let vv = vs.view_of_mut()
+    let ctw = g.tw >> sx
+    let cth = g.th >> sy
+    let near = y >> sy
+    let far = chroma_far(y, sy, ch)
+    let (nr, nloc) = (near / cth, near % cth)
+    let (fr, floc) = (far / cth, far % cth)
+    let cols = g.cols
+    let spans = (cw + ctw - 1) / ctw
+    for tc in 0..spans {
+        let i0 = tc * ctw
+        let i1 = std.num.min<u64>(i0 + ctw, cw)
+        let tn = tiles[nr * cols + tc].cb
+        let tf = tiles[fr * cols + tc].cb
+        let vn = tiles[nr * cols + tc].cr
+        let vf = tiles[fr * cols + tc].cr
+        let (bn, bf) = (nloc * ctw, floc * ctw)
+        for k in 0..i1 - i0 {
+            uv[i0 + k] = 3i32 * tn[bn + k].to_i32() + tf[bf + k].to_i32()
+            vv[i0 + k] = 3i32 * vn[bn + k].to_i32() + vf[bf + k].to_i32()
+        }
+    }
+    uv[cw] = uv[cw - 1]
+    vv[cw] = vv[cw - 1]
+}
+
+@inline @overflow(wrap)
+fn paint_pixel(mut dst: [u8], l: [u16], us: [i32], vs: [i32], x: u64, lx: u64, pt: Paint, tab: Tables) {
+    let sx = if pt.chroma < 3 { 1u64 } else { 0u64 }
+    let i = x >> sx
+    let j = if sx == 0 { i } else if (x & 1) == 1 { i + 1 } else if pt.middle && i > 0 { i - 1 } else { i }
+    let (u, v) = if pt.middle { (3i32 * us[i] + us[j] - pt.zero, 3i32 * vs[i] + vs[j] - pt.zero) } else { (2i32 * (us[i] + us[j]) - pt.zero, 2i32 * (vs[i] + vs[j]) - pt.zero) }
+    let lv = l[lx].to_i32() * pt.cy + pt.base
+    let (r, g, b) = if pt.m == 8 { (lv + (v - u) * pt.plain, lv + u * pt.plain, lv - (u + v) * pt.plain) } else { (lv + v * pt.rv, lv - u * pt.gu - v * pt.gv, lv + u * pt.bu) }
+    write_pixel(mut dst, lx * 4, r, g, b, pt, tab)
+}
+
+@inline @overflow(wrap)
+fn paint_luma8(l: [u16], lx: u64, cy: i32, base: i32) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([l[lx].to_i32(), l[lx + 1].to_i32(), l[lx + 2].to_i32(), l[lx + 3].to_i32(), l[lx + 4].to_i32(), l[lx + 5].to_i32(), l[lx + 6].to_i32(), l[lx + 7].to_i32()]) * std.simd.i32x8.splat(cy) + std.simd.i32x8.splat(base)
+}
+
+@inline @overflow(wrap)
+fn paint_chroma8_3(us: [i32], vs: [i32], x: u64, zero: i32) -> (simd<i32, 8>, simd<i32, 8>) {
+    let four = std.simd.i32x8.splat(4)
+    let z = std.simd.i32x8.splat(zero)
+    (std.simd.i32x8.load_slice(us, x) * four - z, std.simd.i32x8.load_slice(vs, x) * four - z)
+}
+
+@inline @overflow(wrap)
+fn paint_chroma8_2(us: [i32], vs: [i32], i0: u64, middle: bool, zero: i32) -> (simd<i32, 8>, simd<i32, 8>) {
+    let z = std.simd.i32x4.splat(zero)
+    let ua = std.simd.i32x4.load_slice(us, i0)
+    let ube = std.simd.i32x4.load_slice(us, i0 - 1)
+    let ubo = std.simd.i32x4.load_slice(us, i0 + 1)
+    let va = std.simd.i32x4.load_slice(vs, i0)
+    let vbe = std.simd.i32x4.load_slice(vs, i0 - 1)
+    let vbo = std.simd.i32x4.load_slice(vs, i0 + 1)
+    let ue = if middle { ua * 3 + ube - z } else { ua * 4 - z }
+    let uo = if middle { ua * 3 + ubo - z } else { (ua + ubo) * 2 - z }
+    let ve = if middle { va * 3 + vbe - z } else { va * 4 - z }
+    let vo = if middle { va * 3 + vbo - z } else { (va + vbo) * 2 - z }
+    let (uea, uoa, vea, voa) = (std.simd.i32x4.to_array(ue), std.simd.i32x4.to_array(uo), std.simd.i32x4.to_array(ve), std.simd.i32x4.to_array(vo))
+    (std.simd.i32x8.from_array([uea[0], uoa[0], uea[1], uoa[1], uea[2], uoa[2], uea[3], uoa[3]]), std.simd.i32x8.from_array([vea[0], voa[0], vea[1], voa[1], vea[2], voa[2], vea[3], voa[3]]))
+}
+
+@inline @overflow(wrap)
+fn paint_pack8(r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let rb = std.simd.i32x8.clamp(r >> 20i32, 0, 255)
+    let gb = std.simd.i32x8.clamp(g >> 20i32, 0, 255)
+    let bb = std.simd.i32x8.clamp(b >> 20i32, 0, 255)
+    rb | (gb << 8i32) | (bb << 16i32) | std.simd.i32x8.splat(-16777216i32)
+}
+
+@inline @overflow(wrap)
+fn paint_segment(mut dst: [u8], l: [u16], us: [i32], vs: [i32], x0: u64, len: u64, pt: Paint, tab: Tables) {
+    let sx = if pt.chroma < 3 { 1u64 } else { 0u64 }
+    if pt.srgb || pt.m == 8 || pt.chroma == 0 {
+        for lx in 0..len {
+            let x = x0 + lx
+            let i = x >> sx
+            let j = if sx == 0 { i } else if (x & 1) == 1 { i + 1 } else if pt.middle && i > 0 { i - 1 } else { i }
+            let (u, v) = if pt.middle { (3i32 * us[i] + us[j] - pt.zero, 3i32 * vs[i] + vs[j] - pt.zero) } else { (2i32 * (us[i] + us[j]) - pt.zero, 2i32 * (vs[i] + vs[j]) - pt.zero) }
+            let lv = l[lx].to_i32() * pt.cy + pt.base
+            let (r, g, b) = if pt.m == 8 { (lv + (v - u) * pt.plain, lv + u * pt.plain, lv - (u + v) * pt.plain) } else { (lv + v * pt.rv, lv - u * pt.gu - v * pt.gv, lv + u * pt.bu) }
+            write_pixel(mut dst, lx * 4, r, g, b, pt, tab)
+        }
+        return
+    }
+    let lx = 0u64
+    let rv = std.simd.i32x8.splat(pt.rv)
+    let gu = std.simd.i32x8.splat(pt.gu)
+    let gv = std.simd.i32x8.splat(pt.gv)
+    let bu = std.simd.i32x8.splat(pt.bu)
+    if sx == 1 {
+        while lx + 8 <= len && ((x0 + lx) < 2 || ((x0 + lx) & 1) != 0) {
+            paint_pixel(mut dst, l, us, vs, x0 + lx, lx, pt, tab)
+            lx += 1
+        }
+    }
+    while lx + 8 <= len {
+        let x = x0 + lx
+        let lv = paint_luma8(l, lx, pt.cy, pt.base)
+        let (u8, v8) = if sx == 0 { paint_chroma8_3(us, vs, x, pt.zero) } else { paint_chroma8_2(us, vs, x >> 1, pt.middle, pt.zero) }
+        let r = lv + v8 * rv
+        let g = lv - u8 * gu - v8 * gv
+        let b = lv + u8 * bu
+        std.simd.i32x8.store(paint_pack8(r, g, b), mut dst, lx * 4)
+        lx += 8
+    }
+    for k in lx..len { paint_pixel(mut dst, l, us, vs, x0 + k, k, pt, tab) }
+}
+
+fn bad_matrix() -> Error { Error { message: "This picture stores its colours in a way that isn't supported yet." } }
+
+fn row_bands(h: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let bands = std.num.max<u64>(1, std.tasks.Tasks.width() * 2)
+    let rows = std.num.max<u64>(1, (h + bands - 1) / bands)
+    (rows, rows)
+}
+
+/// Paints one decoded picture into RGBA, converting to sRGB in the same pass when asked.
+fn paint_single(mut out: Vec<u8>, p: Planes, pt: Paint, tab: Tables) needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = (p.w, p.h)
+    let stride = w * 4
+    let (band, _) = row_bands(h)
+    let chunk_len = band * stride
+    let sx = if pt.chroma < 3 { 1u64 } else { 0u64 }
+    let sy = if pt.chroma == 1 { 1u64 } else { 0u64 }
+    let (cw, ch) = ((w + sx) >> sx, (h + sy) >> sy)
+    if pt.chroma == 0 {
+        std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+            let rows = chunk.len() / stride
+            let y0 = ci * band
+            for rr in 0..rows {
+                let y = y0 + rr
+                let base = y * w
+                for x in 0..w {
+                    let v = p.luma[base + x].to_i32() * pt.cy + pt.base
+                    write_pixel(mut chunk[rr * stride..(rr + 1) * stride], x * 4, v, v, v, pt, tab)
+                }
+            }
+        })
+        return
+    }
+    if pt.raw_matrix == 0 && pt.chroma == 3 {
+        std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+            let rows = chunk.len() / stride
+            let y0 = ci * band
+            for rr in 0..rows {
+                let y = y0 + rr
+                let base = y * w
+                for x in 0..w {
+                    let i = base + x
+                    let l = p.luma[i].to_i32() * pt.cy + pt.base
+                    let r = p.cr[i].to_i32() * pt.cy + pt.base
+                    let b = p.cb[i].to_i32() * pt.cy + pt.base
+                    write_pixel(mut chunk[rr * stride..(rr + 1) * stride], x * 4, r, l, b, pt, tab)
+                }
+            }
+        })
+        return
+    }
+    if pt.raw_matrix == 11 || pt.raw_matrix > 13 { fail bad_matrix() }
+    std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+        let rows = chunk.len() / stride
+        let y0 = ci * band
+        let us = Vec.filled(cw + 1, 0i32)
+        let vs = Vec.filled(cw + 1, 0i32)
+        for rr in 0..rows {
+            let y = y0 + rr
+            fill_chroma(p, y, sy, cw, ch, mut us, mut vs)
+            paint_segment(mut chunk[rr * stride..(rr + 1) * stride], p.luma[y * w..(y + 1) * w], us, vs, 0, w, pt, tab)
+        }
+    })
+}
+
+/// Paints a grid of decoded tiles straight into RGBA, without stitching a whole-picture plane.
+fn paint_grid(mut out: Vec<u8>, tiles: [Planes], g: Grid, pt: Paint, tab: Tables) needs { std.tasks.Tasks } fails { Error } {
+    let (w, h, tw, th) = (g.w, g.h, g.tw, g.th)
+    let stride = w * 4
+    let (band, _) = row_bands(h)
+    let chunk_len = band * stride
+    let sx = if pt.chroma < 3 { 1u64 } else { 0u64 }
+    let sy = if pt.chroma == 1 { 1u64 } else { 0u64 }
+    let (cw, ch) = ((w + sx) >> sx, (h + sy) >> sy)
+    if pt.chroma == 0 {
+        std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+            let rows = chunk.len() / stride
+            let y0 = ci * band
+            for rr in 0..rows {
+                let y = y0 + rr
+                let ty = y / th
+                let yloc = y % th
+                for tc in 0..g.cols {
+                    let x0 = tc * tw
+                    if x0 >= w { break }
+                    let seg = std.num.min<u64>(tw, w - x0)
+                    let l = tiles[ty * g.cols + tc].luma
+                    let base = yloc * tw
+                    for lx in 0..seg {
+                        let v = l[base + lx].to_i32() * pt.cy + pt.base
+                        write_pixel(mut chunk[rr * stride..(rr + 1) * stride], (x0 + lx) * 4, v, v, v, pt, tab)
+                    }
+                }
+            }
+        })
+        return
+    }
+    if pt.raw_matrix == 0 && pt.chroma == 3 {
+        std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+            let rows = chunk.len() / stride
+            let y0 = ci * band
+            for rr in 0..rows {
+                let y = y0 + rr
+                let ty = y / th
+                let yloc = y % th
+                for tc in 0..g.cols {
+                    let x0 = tc * tw
+                    if x0 >= w { break }
+                    let seg = std.num.min<u64>(tw, w - x0)
+                    let t = tiles[ty * g.cols + tc]
+                    let base = yloc * tw
+                    for lx in 0..seg {
+                        let i = base + lx
+                        let l = t.luma[i].to_i32() * pt.cy + pt.base
+                        let r = t.cr[i].to_i32() * pt.cy + pt.base
+                        let b = t.cb[i].to_i32() * pt.cy + pt.base
+                        write_pixel(mut chunk[rr * stride..(rr + 1) * stride], (x0 + lx) * 4, r, l, b, pt, tab)
+                    }
+                }
+            }
+        })
+        return
+    }
+    if pt.raw_matrix == 11 || pt.raw_matrix > 13 { fail bad_matrix() }
+    std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+        let rows = chunk.len() / stride
+        let y0 = ci * band
+        let us = Vec.filled(cw + 1, 0i32)
+        let vs = Vec.filled(cw + 1, 0i32)
+        for rr in 0..rows {
+            let y = y0 + rr
+            fill_chroma_grid(tiles, g, sx, sy, cw, ch, y, mut us, mut vs)
+            let ty = y / th
+            let yloc = y % th
+            for tc in 0..g.cols {
+                let x0 = tc * tw
+                if x0 >= w { break }
+                let seg = std.num.min<u64>(tw, w - x0)
+                let l = tiles[ty * g.cols + tc].luma
+                let base = yloc * tw
+                paint_segment(mut chunk[rr * stride + x0 * 4..rr * stride + (x0 + seg) * 4], l[base..base + seg], us, vs, x0, seg, pt, tab)
+            }
+        }
+    })
+}
+
+/// The colours for very bright screens, kept in 65281 steps.
+fn bright_single(p: Planes, pt: Paint) -> Vec<u16> fails { Error } {
+    let (w, h) = (p.w, p.h)
+    let out: Vec<u16> = Vec.with_capacity<u16>(w * h * 3)
+    let sx = if pt.chroma < 3 { 1u64 } else { 0u64 }
+    let sy = if pt.chroma == 1 { 1u64 } else { 0u64 }
+    let (cw, ch) = ((w + sx) >> sx, (h + sy) >> sy)
+    if pt.chroma == 0 {
+        for i in 0..w * h { let v = p.luma[i].to_i32() * pt.cy + pt.base; push_bright(mut out, v, v, v) }
+        return out
+    }
+    if pt.raw_matrix == 0 && pt.chroma == 3 {
+        for i in 0..w * h {
+            let l = p.luma[i].to_i32() * pt.cy + pt.base
+            let r = p.cr[i].to_i32() * pt.cy + pt.base
+            let b = p.cb[i].to_i32() * pt.cy + pt.base
+            push_bright(mut out, r, l, b)
+        }
+        return out
+    }
+    if pt.raw_matrix == 11 || pt.raw_matrix > 13 { fail bad_matrix() }
+    let us = Vec.filled(cw + 1, 0i32)
+    let vs = Vec.filled(cw + 1, 0i32)
+    for y in 0..h {
+        fill_chroma(p, y, sy, cw, ch, mut us, mut vs)
+        for x in 0..w {
+            let i = x >> sx
+            let j = if sx == 0 { i } else if (x & 1) == 1 { i + 1 } else if pt.middle && i > 0 { i - 1 } else { i }
+            let (u, v) = if pt.middle { (3i32 * us[i] + us[j] - pt.zero, 3i32 * vs[i] + vs[j] - pt.zero) } else { (2i32 * (us[i] + us[j]) - pt.zero, 2i32 * (vs[i] + vs[j]) - pt.zero) }
+            let lv = p.luma[y * w + x].to_i32() * pt.cy + pt.base
+            let (r, g, b) = if pt.m == 8 { (lv + (v - u) * pt.plain, lv + u * pt.plain, lv - (u + v) * pt.plain) } else { (lv + v * pt.rv, lv - u * pt.gu - v * pt.gv, lv + u * pt.bu) }
+            push_bright(mut out, r, g, b)
+        }
+    }
+    out
+}
+
+fn bright_grid(tiles: [Planes], g: Grid, pt: Paint) -> Vec<u16> fails { Error } {
+    let (w, h, tw, th) = (g.w, g.h, g.tw, g.th)
+    let out: Vec<u16> = Vec.with_capacity<u16>(w * h * 3)
+    let sx = if pt.chroma < 3 { 1u64 } else { 0u64 }
+    let sy = if pt.chroma == 1 { 1u64 } else { 0u64 }
+    let (cw, ch) = ((w + sx) >> sx, (h + sy) >> sy)
+    if pt.chroma == 0 {
+        for y in 0..h {
+            let ty = y / th
+            let yloc = y % th
+            for tc in 0..g.cols {
+                let x0 = tc * tw
+                if x0 >= w { break }
+                let seg = std.num.min<u64>(tw, w - x0)
+                let l = tiles[ty * g.cols + tc].luma
+                let base = yloc * tw
+                for lx in 0..seg { let v = l[base + lx].to_i32() * pt.cy + pt.base; push_bright(mut out, v, v, v) }
+            }
+        }
+        return out
+    }
+    if pt.raw_matrix == 0 && pt.chroma == 3 {
+        for y in 0..h {
+            let ty = y / th
+            let yloc = y % th
+            for tc in 0..g.cols {
+                let x0 = tc * tw
+                if x0 >= w { break }
+                let seg = std.num.min<u64>(tw, w - x0)
+                let t = tiles[ty * g.cols + tc]
+                let base = yloc * tw
+                for lx in 0..seg {
+                    let i = base + lx
+                    let l = t.luma[i].to_i32() * pt.cy + pt.base
+                    let r = t.cr[i].to_i32() * pt.cy + pt.base
+                    let b = t.cb[i].to_i32() * pt.cy + pt.base
+                    push_bright(mut out, r, l, b)
+                }
+            }
+        }
+        return out
+    }
+    if pt.raw_matrix == 11 || pt.raw_matrix > 13 { fail bad_matrix() }
+    let us = Vec.filled(cw + 1, 0i32)
+    let vs = Vec.filled(cw + 1, 0i32)
+    for y in 0..h {
+        fill_chroma_grid(tiles, g, sx, sy, cw, ch, y, mut us, mut vs)
+        let ty = y / th
+        let yloc = y % th
+        for tc in 0..g.cols {
+            let x0 = tc * tw
+            if x0 >= w { break }
+            let seg = std.num.min<u64>(tw, w - x0)
+            let l = tiles[ty * g.cols + tc].luma
+            let base = yloc * tw
+            for lx in 0..seg {
+                let x = x0 + lx
+                let i = x >> sx
+                let j = if sx == 0 { i } else if (x & 1) == 1 { i + 1 } else if pt.middle && i > 0 { i - 1 } else { i }
+                let (u, v) = if pt.middle { (3i32 * us[i] + us[j] - pt.zero, 3i32 * vs[i] + vs[j] - pt.zero) } else { (2i32 * (us[i] + us[j]) - pt.zero, 2i32 * (vs[i] + vs[j]) - pt.zero) }
+                let lv = l[base + lx].to_i32() * pt.cy + pt.base
+                let (r, gg, b) = if pt.m == 8 { (lv + (v - u) * pt.plain, lv + u * pt.plain, lv - (u + v) * pt.plain) } else { (lv + v * pt.rv, lv - u * pt.gu - v * pt.gv, lv + u * pt.bu) }
+                push_bright(mut out, r, gg, b)
+            }
+        }
+    }
+    out
+}
+
+/// Brings pictures for very bright screens, or stored as plain light, to a normal screen. What is brighter than paper becomes white.
+priv fn dimmed(bright: [u16], m: [f64], curve: u64) -> Vec<u8> {
+    let t = Hues { curve }
+    let light: Vec<f32> = Vec.with_capacity<f32>(65536)
+    for i in 0..65536u64 { light.push(t.unpack(std.f64.min(i.to_f64() / 65280.0, 1.0)).to_f32()) }
+    let srgb = Hues { curve: 13 }
+    let shade: Vec<u8> = Vec.with_capacity<u8>(8193)
+    // Dark steps are finer: the table goes by the square root.
+    for i in 0..8193u64 { let v = i.to_f64() / 8192.0; shade.push((srgb.pack(v * v, 0.0) * 255.0 + 0.5).to_u8()) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(bright.len() / 3 * 4)
+    let k: [f32; 9] = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    if m.len() == 9 { for i in 0..9u64 { k[i] = m[i].to_f32() } }
+    let i: u64 = 0
+    while i + 2 < bright.len() {
+        let (r, g, b) = (light[bright[i].to_u64()], light[bright[i + 1].to_u64()], light[bright[i + 2].to_u64()])
+        for c in 0..3u64 {
+            let v = k[c * 3] * r + k[c * 3 + 1] * g + k[c * 3 + 2] * b
+            out.push(shade[(std.f32.sqrt(if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }) * 8192.0 + 0.5).to_u64()])
+        }
+        out.push(255)
+        i += 3
+    }
+    out
+}
+
+fn alpha_single(mut out: Vec<u8>, luma: [u16], w: u64, h: u64, depth: u64) needs { std.tasks.Tasks } {
+    let stride = w * 4
+    let (band, _) = row_bands(h)
+    let chunk_len = band * stride
+    let most = (1u64 << depth) - 1
+    std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+        let rows = chunk.len() / stride
+        let y0 = ci * band
+        for rr in 0..rows {
+            let y = y0 + rr
+            for x in 0..w {
+                chunk[rr * stride + x * 4 + 3] = (luma[y * w + x].to_u64() * 255 / most).to_u8()
+            }
+        }
+    })
+}
+
+fn alpha_grid(mut out: Vec<u8>, tiles: [Planes], g: Grid, depth: u64) needs { std.tasks.Tasks } {
+    let (w, h, tw, th) = (g.w, g.h, g.tw, g.th)
+    let stride = w * 4
+    let (band, _) = row_bands(h)
+    let chunk_len = band * stride
+    let most = (1u64 << depth) - 1
+    std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+        let rows = chunk.len() / stride
+        let y0 = ci * band
+        for rr in 0..rows {
+            let y = y0 + rr
+            let ty = y / th
+            let yloc = y % th
+            for tc in 0..g.cols {
+                let x0 = tc * tw
+                if x0 >= w { break }
+                let seg = std.num.min<u64>(tw, w - x0)
+                let l = tiles[ty * g.cols + tc].luma
+                let base = yloc * tw
+                for lx in 0..seg {
+                    chunk[rr * stride + (x0 + lx) * 4 + 3] = (l[base + lx].to_u64() * 255 / most).to_u8()
+                }
+            }
+        }
+    })
+}
+
+/// Turns a picture in parallel, without one push per byte.
+fn turned(move src: image.Image, way: u64) -> image.Image needs { std.tasks.Tasks } {
+    if way < 2 || way > 8 { return src }
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let (nw, nh) = if way >= 5 { (h, w) } else { (w, h) }
+    let stride = nw * 4
+    let (band, _) = row_bands(nh)
+    let chunk_len = band * stride
+    let out: Vec<u8> = Vec.filled(nw * nh * 4, 0u8)
+    let px = src.pixels.view_of()
+    std.tasks.par_for_chunks_mut(mut out, chunk_len, |ci, chunk| {
+        let rows = chunk.len() / stride
+        let y0 = ci * band
+        // A rotated output row reads a column of the source. Traverse small tiles so
+        // adjacent rows can share those cache lines before they are evicted.
+        let left: u64 = 0
+        while left < nw {
+            let right = std.num.min<u64>(left + 32, nw)
+            for rr in 0..rows {
+                let y = y0 + rr
+                let (sx, sy) = match way {
+                    2 => (w - 1 - left, y)
+                    3 => (w - 1 - left, h - 1 - y)
+                    4 => (left, h - 1 - y)
+                    5 => (y, left)
+                    6 => (y, h - 1 - left)
+                    7 => (w - 1 - y, h - 1 - left)
+                    _ => (w - 1 - y, left)
+                }
+                let from = sy * w + sx
+                let step: u64 = if way >= 5 { w } else { 1 }
+                let reverse = way == 2 || way == 3 || way == 6 || way == 7
+                for x in left..right {
+                    let offset = (x - left) * step
+                    let s = if reverse { from - offset } else { from + offset }
+                    std.bytes.store_u32_le_slice(mut chunk, rr * stride + x * 4, std.bytes.load_u32_le(px, s * 4))
+                }
+            }
+            left = right
+        }
+    })
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }
+}
+
+/// Undoes the darkening of half transparent dots.
+priv fn uncover(mut px: Vec<u8>) {
+    for k in 0..px.len() / 4 {
+        let a = px[k * 4 + 3].to_u64()
+        if a > 0 && a < 255 { for c in 0..3u64 { px[k * 4 + c] = std.num.min<u64>((px[k * 4 + c].to_u64() * 255 + a / 2) / a, 255).to_u8() } }
+    }
+}
+
+/// Cuts a picture to its clean part: a size, and how far its middle is from the picture's.
+fn clipped(move src: image.Image, c: [u8], way: u32) -> image.Image {
+    let v: [f64; 4] = [0.0f64; 4]
+    for k in 0..4u64 {
+        let below = HIGH.u32(c, k * 8 + 4)
+        if below == 0 { return src }
+        v[k] = HIGH.u32(c, k * 8).to_u32().to_i32().to_f64() / below.to_f64()
+    }
+    let (width, height) = if way >= 5 { (src.h, src.w) } else { (src.w, src.h) }
+    let (w, h) = (width.to_f64(), height.to_f64())
+    let (x, y) = ((w - v[0]) / 2.0 + v[2], (h - v[1]) / 2.0 + v[3])
+    if v[0] < 1.0 || v[1] < 1.0 || x < 0.0 || y < 0.0 || x + v[0] > w || y + v[1] > h { return src }
+    let visible = wire.Region { x: (x + 0.5).to_u32(), y: (y + 0.5).to_u32(), w: v[0].to_u32(), h: v[1].to_u32() }
+    if visible.w == width && visible.h == height { return src }
+    // The clean aperture is specified in the axes after all preceding transforms.
+    // Map it back instead of turning the full raster, and compact the rows in place.
+    let inverse = if way == 6 { 8u32 } else if way == 8 { 6u32 } else { way }
+    let r = wire.turn_region(visible, width, height, inverse)
+    let stride = src.w.to_u64() * 4
+    let row = r.w.to_u64() * 4
+    let start = r.y.to_u64() * stride + r.x.to_u64() * 4
+    let length = row * r.h.to_u64()
+    if row == stride {
+        if start > 0 { src.pixels.copy_within(0, start, length) }
+    } else {
+        for j in 0..r.h.to_u64() { src.pixels.copy_within(j * row, start + j * stride, row) }
+    }
+    src.pixels.truncate(length)
+    src.w = r.w
+    src.h = r.h
+    src
+}
+
+/// How a colour profile's red, green and blue mix into sRGB's, and its gamma (0 for sRGB's own curve). Empty when there is nothing to do.
+fn icc_matrix(d: [u8]) -> (Vec<f64>, f64) {
+    let ink: Vec<f64> = Vec.filled(9, 0.0f64)
+    let found: u64 = 0
+    let gamma: f64 = 0.0
+    if d.len() < 132 { return ([], 0.0) }
+    for i in 0..std.num.min<u64>(HIGH.u32(d, 128), 100) {
+        let t = 132 + i * 12
+        if t + 12 > d.len() { break }
+        let from = HIGH.u32(d, t + 4)
+        if from + 20 > d.len() { continue }
+        for c in 0..3u64 {
+            if starts(d[t..t + 4], [b"rXYZ", b"gXYZ", b"bXYZ"][c]) {
+                for k in 0..3u64 { ink[k * 3 + c] = HIGH.u32(d, from + 8 + k * 4).to_u32().to_i32().to_f64() / 65536.0 }
+                found += 1
+            }
+        }
+        if starts(d[t..t + 4], b"rTRC") {
+            if starts(d[from..d.len()], b"curv") && HIGH.u32(d, from + 8) == 1 { gamma = HIGH.u16(d, from + 12).to_f64() / 256.0 }
+            if starts(d[from..d.len()], b"para") && HIGH.u16(d, from + 8) == 0 { gamma = HIGH.u32(d, from + 12).to_f64() / 65536.0 }
+        }
+    }
+    if found != 3 { return ([], 0.0) }
+    // The three together must be about as bright as white, or the profile is nonsense.
+    if std.f64.abs(ink[3] + ink[4] + ink[5] - 1.0) > 0.2 { return ([], 0.0) }
+    // From the profile's common ground, light at 5000 K, to sRGB.
+    let back: [f64; 9] = [3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.033454, 0.0719453, -0.2289914, 1.4052427]
+    let out: Vec<f64> = Vec.filled(9, 0.0f64)
+    let same = gamma == 0.0
+    for r in 0..3u64 { for c in 0..3u64 {
+        for k in 0..3u64 { out[r * 3 + c] = out[r * 3 + c] + back[r * 3 + k] * ink[k * 3 + c] }
+        let off = out[r * 3 + c] - (if r == c { 1.0 } else { 0.0 })
+        if off > 0.004 || off < -0.004 { same = false }
+    } }
+    if same { ([], 0.0) } else { (move out, gamma) }
+}
+
+fn decode_heic(d: [u8]) -> Photo needs { std.tasks.Tasks } fails { Error } {
+    let still = boxed_in(d, 0, d.len(), [b"meta"]) is .Some(_)
+    let h = if still { read_heif(d)? } else { Heif { items: [Item { id: 0 }], props: [], links: [], main: 0, idat: Piece { from: 0, to: 0 } } }
+    let .Some(i) = h.item(h.main) else { fail heic_bad() }
+    let main_tiles: Vec<Planes> = []
+    let veil_tiles: Vec<Planes> = []
+    let main_grid = Grid {}
+    let veil_grid = Grid {}
+    let meta: Planes = Planes { w: 0, h: 0, chroma: 0, depth: 8, luma: [], cb: [], cr: [], full: true, matrix: 2, primaries: 2 }
+    let veil_meta: Planes = meta
+    let has_veil = false
+    if !still {
+        let p = first_shot(d)?
+        meta = meta_of(p)
+        main_tiles.push(move p)
+    } else {
+        main_grid = h.grid_of(d, i)?
+        let veil = h.veil_of(d, h.main)
+        let shared = false
+        if main_grid.on && veil is .None && h.tiles(i).len() > 0 {
+            shared = true
+            for k in h.tiles(i) { if h.veil_of(d, k) is .None { shared = false } }
+        }
+        let main_items: Vec<u64> = []
+        if main_grid.on {
+            let items = h.tile_items(d, i, false, main_grid)?
+            for x in items { main_items.push(x) }
+        } else { main_items.push(i) }
+        let veil_items: Vec<u64> = []
+        if shared {
+            veil_grid = main_grid
+            let items = h.tile_items(d, i, true, main_grid)?
+            for x in items { veil_items.push(x) }
+            has_veil = true
+        } else if veil is .Some(v) {
+            has_veil = true
+            let at = h.item(v) ?? i
+            let vg = h.grid_of(d, at)?
+            veil_grid = vg
+            if vg.on {
+                let items = h.tile_items(d, at, false, vg)?
+                for x in items { veil_items.push(x) }
+            } else { veil_items.push(at) }
+        }
+        let planes: Vec<Planes> = []
+        if !main_grid.on && !has_veil && main_items.len() == 1 {
+            planes.push(h.planes_single(d, main_items[0], true)?)
+        } else {
+            let jobs: Vec<u64> = Vec.with_capacity<u64>(main_items.len() + veil_items.len())
+            for x in main_items { jobs.push(x) }
+            for x in veil_items { jobs.push(x) }
+            let maxc = std.num.max<u64>(std.num.min<u64>(std.tasks.Tasks.width(), jobs.len()), 1)
+            let decoded = std.tasks.all_n(jobs.len(), maxc, |k| try h.planes_single(d, jobs[k], false))
+            planes = match move decoded { .Ok(v) => v, .Err(e) => fail e }
+        }
+        let k: u64 = 0
+        for p in move planes {
+            if k < main_items.len() { main_tiles.push(move p) } else { veil_tiles.push(move p) }
+            k += 1
+        }
+        if main_grid.on {
+            main_grid = check_grid(main_grid, main_tiles.view_of())?
+            meta = meta_grid(main_grid, main_tiles[0])
+        } else {
+            meta = meta_of(main_tiles[0])
+        }
+        if has_veil {
+            if veil_grid.on {
+                veil_grid = check_grid(veil_grid, veil_tiles.view_of())?
+                veil_meta = meta_grid(veil_grid, veil_tiles[0])
+            } else {
+                veil_meta = meta_of(veil_tiles[0])
+            }
+        }
+    }
+    let matrix: Vec<f64> = []
+    let gamma: f64 = 0.0
+    for k in h.items[i].props {
+        if k == 0 || k > h.props.len() || !named(d, h.props[k - 1], b"colr") { continue }
+        let c = h.props[k - 1]
+        if starts(d[c.from..c.to], b"nclx") && c.to >= c.from + 11 {
+            meta.primaries = HIGH.u16(d, c.from + 4)
+            meta.transfer = HIGH.u16(d, c.from + 6)
+            meta.matrix = HIGH.u16(d, c.from + 8)
+            meta.full = d[c.from + 10] >= 128
+        } else if starts(d[c.from..c.to], b"prof") || starts(d[c.from..c.to], b"rICC") {
+            let (m, g) = icc_matrix(d[c.from + 4..c.to])
+            matrix = m
+            gamma = g
+        }
+    }
+    if matrix.len() == 0 {
+        // Display P3 and Rec. 2020 without a profile.
+        if meta.primaries == 12 { matrix = [1.22494, -0.22494, 0.0, -0.042057, 1.042057, 0.0, -0.019638, -0.078636, 1.098274] }
+        if meta.primaries == 9 { matrix = [1.660491, -0.587641, -0.07285, -0.12455, 1.1329, -0.008349, -0.018151, -0.100579, 1.11873] }
+    }
+    let deep = meta.transfer == 16 || meta.transfer == 18 || meta.transfer == 8
+    let srgb = false
+    if !deep {
+        if matrix.len() == 0 && (meta.transfer == 4 || meta.transfer == 5) { matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+        if gamma == 0.0 && (meta.transfer == 4 || meta.transfer == 5) { gamma = if meta.transfer == 4 { 2.2 } else { 2.8 } }
+        srgb = matrix.len() == 9
+    }
+    let m9: [f64; 9] = [0.0f64; 9]
+    if srgb { for k in 0..9u64 { m9[k] = matrix[k] } }
+    let tab = tables_of(m9, gamma, srgb)
+    let pt = paint_of(meta, srgb)
+    let (w, hh) = (meta.w, meta.h)
+    let pixels: Vec<u8> = []
+    if deep {
+        let bright = if main_grid.on { bright_grid(main_tiles.view_of(), main_grid, pt)? } else { bright_single(main_tiles[0], pt)? }
+        main_tiles.clear()
+        pixels = dimmed(bright, matrix, meta.transfer)
+    } else {
+        pixels = Vec.filled(w * hh * 4, 255u8)
+        if main_grid.on { paint_grid(mut pixels, main_tiles.view_of(), main_grid, pt, tab)? }
+        else { paint_single(mut pixels, main_tiles[0], pt, tab)? }
+        main_tiles.clear()
+    }
+    // Transparency is a second picture, in greys. A grid can have one per tile.
+    if has_veil && veil_meta.w == meta.w && veil_meta.h == meta.h {
+        if veil_grid.on { alpha_grid(mut pixels, veil_tiles.view_of(), veil_grid, veil_meta.depth) }
+        else { alpha_single(mut pixels, veil_tiles[0].luma, veil_meta.w, veil_meta.h, veil_meta.depth) }
+        // Some pictures are stored as if laid over black.
+        for m in h.links { if starts(m.kind, b"prem") && m.from == h.main { uncover(mut pixels) } }
+    }
+    veil_tiles.clear()
+    let out = image.Image { w: w.to_u32(), h: hh.to_u32(), pixels: move pixels }
+    // Preserve property order, but never materialize a rotated intermediate image.
+    let way = 1u32
+    for k in h.items[i].props {
+        if k == 0 || k > h.props.len() { continue }
+        let c = h.props[k - 1]
+        if c.from >= c.to { continue }
+        if named(d, c, b"irot") { way = wire.combine(way, [1u32, 8, 3, 6][(d[c.from] & 3).to_u64()]) }
+        else if named(d, c, b"imir") { way = wire.combine(way, if (d[c.from] & 1) == 1 { 2 } else { 4 }) }
+        else if named(d, c, b"clap") && c.to - c.from >= 32 {
+            let t = clipped(move out, d[c.from..c.to], way)
+            out = move t
+        }
+    }
+    Photo { raster: move out, orientation: way }
+}

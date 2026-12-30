@@ -1,0 +1,758 @@
+namespace coverslip_codec
+
+// Shared Windows COM / WIC helpers for the sandboxed decoder executable. Every COM interface is an
+// opaque raw pointer held as u64; methods are reached through the vtable with @indirect calls.
+
+// ---- Win32 / WIC structures ----
+
+// Windows GUID layout (16 bytes, align 4).
+@repr(C) @derive(Copy, Eq)
+pub struct WicGuid {
+    pub d1: u32 = 0
+    pub d2: u16 = 0
+    pub d3: u16 = 0
+    pub d4: [u8; 8] = [0u8; 8]
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct WicRect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+// x64 PROPVARIANT / VARIANT (24 bytes): vt/reserved at offset 0, 16-byte union at offset 8.
+@repr(C) @derive(Copy)
+pub struct WicPropVariant {
+    pub vt: u16 = 0
+    pub reserved1: u16 = 0
+    pub reserved2: u16 = 0
+    pub reserved3: u16 = 0
+    pub lo: u64 = 0
+    pub hi: u64 = 0
+}
+
+// PROPBAG2 (40 bytes on x64).
+@repr(C) @derive(Copy)
+pub struct WicPropBag2 {
+    pub dw_type: u32 = 0
+    pub vt: u16 = 0
+    pub cf_type: u16 = 0
+    pub dw_hint: u32 = 0
+    pub pad: u32 = 0
+    pub name: u64 = 0
+    pub clsid: WicGuid = WicGuid {}
+}
+
+// STATSTG (80 bytes on x64).
+@repr(C) @derive(Copy)
+pub struct WicStatStg {
+    pub name: u64 = 0
+    pub typ: u32 = 0
+    pub pad0: u32 = 0
+    pub size: u64 = 0
+    pub mtime_lo: u32 = 0
+    pub mtime_hi: u32 = 0
+    pub ctime_lo: u32 = 0
+    pub ctime_hi: u32 = 0
+    pub atime_lo: u32 = 0
+    pub atime_hi: u32 = 0
+    pub mode: u32 = 0
+    pub locks: u32 = 0
+    pub clsid: WicGuid = WicGuid {}
+    pub state_bits: u32 = 0
+    pub reserved: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct WicPowerThrottling {
+    pub version: u32 = 1
+    pub control: u32 = 1
+    pub state: u32 = 0
+}
+
+// ---- GUIDs ----
+
+pub const WIC_CLSID_IMAGING_FACTORY: WicGuid = WicGuid {
+    d1: 0x317d06e8, d2: 0x5f24, d3: 0x433d,
+    d4: [0xbd, 0xf7, 0x79, 0xce, 0x68, 0xd8, 0xab, 0xc2],
+}
+
+pub const WIC_IID_UNKNOWN: WicGuid = WicGuid {
+    d1: 0, d2: 0, d3: 0,
+    d4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+}
+
+pub const WIC_IID_FACTORY: WicGuid = WicGuid {
+    d1: 0xec5ec8a9, d2: 0xc395, d3: 0x4314,
+    d4: [0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70],
+}
+pub const WIC_IID_BITMAP_DECODER: WicGuid = WicGuid {
+    d1: 0x9edde9e7, d2: 0x8dee, d3: 0x47ea,
+    d4: [0x99, 0xdf, 0xe6, 0xfa, 0xf2, 0xed, 0x44, 0xbf],
+}
+pub const WIC_IID_FRAME_DECODE: WicGuid = WicGuid {
+    d1: 0x3b16811b, d2: 0x6a43, d3: 0x4ec9,
+    d4: [0xa8, 0x13, 0x3d, 0x93, 0x0c, 0x13, 0xb9, 0x40],
+}
+pub const WIC_IID_BITMAP_SOURCE: WicGuid = WicGuid {
+    d1: 0x00000120, d2: 0xa8f2, d3: 0x4877,
+    d4: [0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94],
+}
+pub const WIC_IID_BITMAP: WicGuid = WicGuid {
+    d1: 0x00000121, d2: 0xa8f2, d3: 0x4877,
+    d4: [0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94],
+}
+pub const WIC_IID_BITMAP_LOCK: WicGuid = WicGuid {
+    d1: 0x00000123, d2: 0xa8f2, d3: 0x4877,
+    d4: [0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94],
+}
+pub const WIC_IID_FORMAT_CONVERTER: WicGuid = WicGuid {
+    d1: 0x00000301, d2: 0xa8f2, d3: 0x4877,
+    d4: [0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94],
+}
+pub const WIC_IID_BITMAP_SCALER: WicGuid = WicGuid {
+    d1: 0x00000302, d2: 0xa8f2, d3: 0x4877,
+    d4: [0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94],
+}
+pub const WIC_IID_BITMAP_CLIPPER: WicGuid = WicGuid {
+    d1: 0xe4fbcf03, d2: 0x223d, d3: 0x4e81,
+    d4: [0x93, 0x33, 0xd6, 0x35, 0x55, 0x6d, 0xd1, 0xb5],
+}
+pub const WIC_IID_BITMAP_FLIP_ROTATOR: WicGuid = WicGuid {
+    d1: 0x5009834f, d2: 0x2d6a, d3: 0x41ce,
+    d4: [0x9e, 0x1b, 0x17, 0xc5, 0xaf, 0xf7, 0xa7, 0x82],
+}
+pub const WIC_IID_COLOR_CONTEXT: WicGuid = WicGuid {
+    d1: 0x3c613a02, d2: 0x34b2, d3: 0x44ea,
+    d4: [0x9a, 0x7c, 0x45, 0xae, 0xa9, 0xc6, 0xfd, 0x6d],
+}
+pub const WIC_IID_COLOR_TRANSFORM: WicGuid = WicGuid {
+    d1: 0xb66f034f, d2: 0xd0e2, d3: 0x40ab,
+    d4: [0xb4, 0x36, 0x6d, 0xe3, 0x9e, 0x32, 0x1a, 0x94],
+}
+pub const WIC_IID_STREAM: WicGuid = WicGuid {
+    d1: 0x135ff860, d2: 0x22b7, d3: 0x4ddf,
+    d4: [0xb0, 0xf6, 0x21, 0x8f, 0x4f, 0x29, 0x9a, 0x43],
+}
+pub const WIC_IID_METADATA_QUERY_READER: WicGuid = WicGuid {
+    d1: 0x30989668, d2: 0xe1c9, d3: 0x4597,
+    d4: [0xb3, 0x95, 0x45, 0x8e, 0xed, 0xb8, 0x08, 0xdf],
+}
+pub const WIC_IID_METADATA_QUERY_WRITER: WicGuid = WicGuid {
+    d1: 0xa721791a, d2: 0x0def, d3: 0x4d06,
+    d4: [0xbd, 0x91, 0x21, 0x18, 0xbf, 0x1d, 0xb1, 0x0b],
+}
+pub const WIC_IID_BITMAP_ENCODER: WicGuid = WicGuid {
+    d1: 0x00000103, d2: 0xa8f2, d3: 0x4877,
+    d4: [0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94],
+}
+pub const WIC_IID_FRAME_ENCODE: WicGuid = WicGuid {
+    d1: 0x00000105, d2: 0xa8f2, d3: 0x4877,
+    d4: [0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94],
+}
+pub const WIC_IID_METADATA_BLOCK_READER: WicGuid = WicGuid {
+    d1: 0xfeaa2a8d, d2: 0xb3f3, d3: 0x43e4,
+    d4: [0xb2, 0x5c, 0xd1, 0xde, 0x99, 0x0a, 0x1a, 0xe1],
+}
+pub const WIC_IID_METADATA_BLOCK_WRITER: WicGuid = WicGuid {
+    d1: 0x08fb9676, d2: 0xb444, d3: 0x41e8,
+    d4: [0x8d, 0xbe, 0x6a, 0x53, 0xa5, 0x42, 0xbf, 0xf1],
+}
+pub const WIC_IID_METADATA_READER: WicGuid = WicGuid {
+    d1: 0x9204fe99, d2: 0xd8fc, d3: 0x4fd5,
+    d4: [0xa0, 0x01, 0x95, 0x36, 0xb0, 0x67, 0xa8, 0x99],
+}
+pub const WIC_IID_METADATA_WRITER: WicGuid = WicGuid {
+    d1: 0xf7836e16, d2: 0x3be0, d3: 0x470b,
+    d4: [0x86, 0xbb, 0x16, 0x0d, 0x0a, 0xec, 0xd7, 0xde],
+}
+pub const WIC_IID_COMPONENT_FACTORY: WicGuid = WicGuid {
+    d1: 0x412d0c3a, d2: 0x9650, d3: 0x44fa,
+    d4: [0xaf, 0x5b, 0xdd, 0x2a, 0x06, 0xc8, 0xe8, 0xfb],
+}
+pub const WIC_IID_PERSIST_STREAM: WicGuid = WicGuid {
+    d1: 0x00675040, d2: 0x6908, d3: 0x45f8,
+    d4: [0x86, 0xa3, 0x49, 0xc7, 0xdf, 0xd6, 0xd9, 0xad],
+}
+pub const WIC_IID_PROPERTY_BAG2: WicGuid = WicGuid {
+    d1: 0x22f55882, d2: 0x280b, d3: 0x11d0,
+    d4: [0xa8, 0xa9, 0x00, 0xa0, 0xc9, 0x0c, 0x20, 0x04],
+}
+pub const WIC_IID_STREAM_BASE: WicGuid = WicGuid {
+    d1: 0x0000000c, d2: 0x0000, d3: 0x0000,
+    d4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+}
+pub const WIC_IID_ENUM_STRING: WicGuid = WicGuid {
+    d1: 0x00000101, d2: 0x0000, d3: 0x0000,
+    d4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+}
+
+// Container formats.
+pub const WIC_CONTAINER_BMP: WicGuid = WicGuid {
+    d1: 0x0af1d87e, d2: 0xfcfe, d3: 0x4188,
+    d4: [0xbd, 0xeb, 0xa7, 0x90, 0x64, 0x71, 0xcb, 0xe3],
+}
+pub const WIC_CONTAINER_PNG: WicGuid = WicGuid {
+    d1: 0x1b7cfaf4, d2: 0x713f, d3: 0x473c,
+    d4: [0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf],
+}
+pub const WIC_CONTAINER_JPEG: WicGuid = WicGuid {
+    d1: 0x19e4a5aa, d2: 0x5662, d3: 0x4fc5,
+    d4: [0xa0, 0xc0, 0x17, 0x58, 0x02, 0x8e, 0x10, 0x57],
+}
+pub const WIC_CONTAINER_TIFF: WicGuid = WicGuid {
+    d1: 0x163bcc30, d2: 0xe2e9, d3: 0x4f0b,
+    d4: [0x96, 0x1d, 0xa3, 0xe9, 0xfd, 0xb7, 0x88, 0xa3],
+}
+pub const WIC_CONTAINER_GIF: WicGuid = WicGuid {
+    d1: 0x1f8a5601, d2: 0x7d4d, d3: 0x4cbd,
+    d4: [0x9c, 0x82, 0x1b, 0xc8, 0xd4, 0xee, 0xb9, 0xa5],
+}
+pub const WIC_CONTAINER_HEIF: WicGuid = WicGuid {
+    d1: 0xe1e62521, d2: 0x6787, d3: 0x405b,
+    d4: [0xa3, 0x39, 0x50, 0x07, 0x15, 0xb5, 0x76, 0x3f],
+}
+
+// Pixel formats.
+pub const WIC_PIXEL_32BGRA: WicGuid = WicGuid {
+    d1: 0x6fddc324, d2: 0x4e03, d3: 0x4bfe,
+    d4: [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f],
+}
+pub const WIC_PIXEL_32PBGRA: WicGuid = WicGuid {
+    d1: 0x6fddc324, d2: 0x4e03, d3: 0x4bfe,
+    d4: [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10],
+}
+pub const WIC_PIXEL_24BGR: WicGuid = WicGuid {
+    d1: 0x6fddc324, d2: 0x4e03, d3: 0x4bfe,
+    d4: [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c],
+}
+pub const WIC_PIXEL_24RGB: WicGuid = WicGuid {
+    d1: 0x6fddc324, d2: 0x4e03, d3: 0x4bfe,
+    d4: [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0d],
+}
+pub const WIC_PIXEL_8GRAY: WicGuid = WicGuid {
+    d1: 0x6fddc324, d2: 0x4e03, d3: 0x4bfe,
+    d4: [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x08],
+}
+
+// Metadata formats.
+pub const WIC_META_XMP: WicGuid = WicGuid {
+    d1: 0xbb5acc38, d2: 0xf216, d3: 0x4cec,
+    d4: [0xa6, 0xc5, 0x5f, 0x6e, 0x73, 0x97, 0x63, 0xa9],
+}
+pub const WIC_META_IPTC: WicGuid = WicGuid {
+    d1: 0x4fab0914, d2: 0xe129, d3: 0x4087,
+    d4: [0xa1, 0xd1, 0xbc, 0x81, 0x2d, 0x45, 0xa7, 0xb5],
+}
+pub const WIC_META_APP13: WicGuid = WicGuid {
+    d1: 0x326556a2, d2: 0xf502, d3: 0x4354,
+    d4: [0x9c, 0xc0, 0x8e, 0x3f, 0x48, 0xea, 0xf6, 0xb5],
+}
+
+// ---- constants ----
+
+pub const WIC_E_OUTOFMEMORY: i32 = -2147024882i32
+pub const WIC_E_INVALIDARG: i32 = -2147024809i32
+pub const WIC_BITMAP_CACHE_ON_LOAD: u32 = 2u32
+pub const WIC_BITMAP_LOCK_READ: u32 = 1u32
+pub const WIC_BITMAP_LOCK_WRITE: u32 = 2u32
+pub const WIC_DECODE_ON_DEMAND: u32 = 0u32
+pub const WIC_ENCODER_NO_CACHE: u32 = 2u32
+pub const WIC_INTERP_NEAREST: u32 = 0u32
+pub const WIC_INTERP_LINEAR: u32 = 1u32
+pub const WIC_INTERP_CUBIC: u32 = 2u32
+pub const WIC_INTERP_FANT: u32 = 3u32
+pub const WIC_INTERP_HIGH_QUALITY_CUBIC: u32 = 4u32
+pub const WIC_PALETTE_CUSTOM: u32 = 0u32
+pub const WIC_DITHER_NONE: u32 = 0u32
+pub const WIC_PROPBAG_EMPTY: u32 = 1u32
+
+// ---- FFI service ----
+
+pub extern service DecodeApi {
+    // COM / OLE32.
+    @indirect fn i_qi(fp: u64, this: u64, riid: WicGuid, mut out: u64) -> i32
+    @indirect fn i_add_ref(fp: u64, this: u64) -> u32
+    @indirect fn i_release(fp: u64, this: u64) -> u32
+    // IWICImagingFactory.
+    @indirect fn i_factory_decoder_from_stream(fp: u64, this: u64, stream: u64, vendor: u64, options: u32, mut out: u64) -> i32
+    @indirect fn i_factory_create_encoder(fp: u64, this: u64, container: WicGuid, vendor: u64, mut out: u64) -> i32
+    @indirect fn i_factory_format_converter(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_factory_bitmap_scaler(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_factory_bitmap_clipper(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_factory_flip_rotator(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_factory_create_stream(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_factory_color_context(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_factory_color_transformer(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_factory_create_bitmap(fp: u64, this: u64, w: u32, h: u32, fmt: WicGuid, cache: u32, mut out: u64) -> i32
+    @indirect fn i_factory_bitmap_from_source(fp: u64, this: u64, src: u64, cache: u32, mut out: u64) -> i32
+    @indirect fn i_factory_bitmap_from_memory(fp: u64, this: u64, w: u32, h: u32, fmt: WicGuid, stride: u32, size: u32, buf: u64, mut out: u64) -> i32
+    // IWICStream (InitializeFromMemory is slot 16).
+    @indirect fn i_stream_init_memory(fp: u64, this: u64, @ptr buf: [u8], size: u32) -> i32
+    @indirect fn i_stream_init_mapping(fp: u64, this: u64, buf: u64, size: u32) -> i32
+    // IWICBitmapDecoder / IWICBitmapFrameDecode.
+    @indirect fn i_decoder_get_container_format(fp: u64, this: u64, mut guid: WicGuid) -> i32
+    @indirect fn i_decoder_get_frame(fp: u64, this: u64, index: u32, mut out: u64) -> i32
+    @indirect fn i_frame_get_metadata_reader(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_frame_get_color_contexts(fp: u64, this: u64, count: u32, @ptr contexts: Option<[u64]>, mut actual: u32) -> i32
+    // IWICBitmapSource.
+    @indirect fn i_source_get_size(fp: u64, this: u64, mut w: u32, mut h: u32) -> i32
+    @indirect fn i_source_get_pixel_format(fp: u64, this: u64, mut fmt: WicGuid) -> i32
+    @indirect fn i_source_get_resolution(fp: u64, this: u64, mut x: f64, mut y: f64) -> i32
+    @indirect fn i_source_copy_pixels(fp: u64, this: u64, rect: WicRect, stride: u32, size: u32, buf: u64) -> i32
+    @indirect fn i_source_copy_pixels_all(fp: u64, this: u64, stride: u32, size: u32, buf: u64) -> i32
+    // IWICBitmap / IWICBitmapLock.
+    @indirect fn i_bitmap_lock(fp: u64, this: u64, rect: WicRect, flags: u32, mut out: u64) -> i32
+    @indirect fn i_lock_get_stride(fp: u64, this: u64, mut stride: u32) -> i32
+    @indirect fn i_lock_get_data(fp: u64, this: u64, mut size: u32, mut data: u64) -> i32
+    // Converters and transforms (all Initialize at slot 8).
+    @indirect fn i_converter_init(fp: u64, this: u64, src: u64, dst: WicGuid, dither: u32, palette: u64, alpha_threshold: f64, palette_kind: u32) -> i32
+    @indirect fn i_scaler_init(fp: u64, this: u64, src: u64, w: u32, h: u32, mode: u32) -> i32
+    @indirect fn i_clipper_init(fp: u64, this: u64, src: u64, rect: WicRect) -> i32
+    @indirect fn i_rotator_init(fp: u64, this: u64, src: u64, options: u32) -> i32
+    @indirect fn i_color_transform_init(fp: u64, this: u64, src: u64, src_ctx: u64, dst_ctx: u64, dst: WicGuid) -> i32
+    // IWICColorContext.
+    @indirect fn i_context_init_exif(fp: u64, this: u64, value: u32) -> i32
+    @indirect fn i_context_get_type(fp: u64, this: u64, mut kind: u32) -> i32
+    @indirect fn i_context_get_profile(fp: u64, this: u64, size: u32, @ptr buf: Option<[u8]>, mut actual: u32) -> i32
+    // IWICBitmapEncoder / IWICBitmapFrameEncode.
+    @indirect fn i_encoder_init(fp: u64, this: u64, stream: u64, cache: u32) -> i32
+    @indirect fn i_encoder_create_frame(fp: u64, this: u64, mut frame: u64, mut props: u64) -> i32
+    @indirect fn i_encoder_commit(fp: u64, this: u64) -> i32
+    @indirect fn i_frame_encode_init(fp: u64, this: u64, props: u64) -> i32
+    @indirect fn i_frame_encode_set_size(fp: u64, this: u64, w: u32, h: u32) -> i32
+    @indirect fn i_frame_encode_set_resolution(fp: u64, this: u64, x: f64, y: f64) -> i32
+    @indirect fn i_frame_encode_set_pixel_format(fp: u64, this: u64, mut fmt: WicGuid) -> i32
+    @indirect fn i_frame_encode_set_color_contexts(fp: u64, this: u64, count: u32, @ptr contexts: Option<[u64]>) -> i32
+    @indirect fn i_frame_encode_write_source(fp: u64, this: u64, src: u64, rect: u64) -> i32
+    @indirect fn i_frame_encode_commit(fp: u64, this: u64) -> i32
+    @indirect fn i_frame_encode_get_metadata_writer(fp: u64, this: u64, mut out: u64) -> i32
+    // IPropertyBag2.
+    @indirect fn i_propbag_write(fp: u64, this: u64, count: u32, bag: WicPropBag2, value: WicPropVariant) -> i32
+    // IStream.
+    @indirect fn i_stream_read(fp: u64, this: u64, buf: u64, bytes: u32, mut got: u32) -> i32
+    @indirect fn i_stream_write(fp: u64, this: u64, buf: u64, bytes: u32, mut put: u32) -> i32
+    @indirect fn i_stream_seek(fp: u64, this: u64, dist: i64, origin: u32, mut newpos: i64) -> i32
+    @indirect fn i_stream_set_size(fp: u64, this: u64, size: u64) -> i32
+    @indirect fn i_stream_commit(fp: u64, this: u64, flags: u32) -> i32
+    @indirect fn i_stream_stat(fp: u64, this: u64, mut stat: WicStatStg, flags: u32) -> i32
+    // Metadata.
+    @indirect fn i_reader_get_metadata(fp: u64, this: u64, @ptr name: [u16], mut var: WicPropVariant) -> i32
+    @indirect fn i_reader_get_enumerator(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn i_writer_set_metadata(fp: u64, this: u64, @ptr name: [u16], var: WicPropVariant) -> i32
+    @indirect fn i_writer_remove_metadata(fp: u64, this: u64, @ptr name: [u16]) -> i32
+    @indirect fn i_enum_next(fp: u64, this: u64, count: u32, mut out: u64, mut fetched: u32) -> i32
+    @indirect fn i_block_reader_count(fp: u64, this: u64, mut count: u32) -> i32
+    @indirect fn i_block_reader_get(fp: u64, this: u64, index: u32, mut out: u64) -> i32
+    @indirect fn i_block_reader_container(fp: u64, this: u64, mut guid: WicGuid) -> i32
+    @indirect fn i_block_writer_add(fp: u64, this: u64, writer: u64) -> i32
+    @indirect fn i_block_writer_init(fp: u64, this: u64, reader: u64) -> i32
+    @indirect fn i_meta_reader_format(fp: u64, this: u64, mut guid: WicGuid) -> i32
+    @indirect fn i_meta_reader_count(fp: u64, this: u64, mut count: u32) -> i32
+    @indirect fn i_meta_reader_get_index(fp: u64, this: u64, index: u32, mut schema: WicPropVariant, mut id: WicPropVariant, mut value: WicPropVariant) -> i32
+    @indirect fn i_persist_save_ex(fp: u64, this: u64, stream: u64, options: u32, clear_dirty: i32) -> i32
+    @indirect fn i_component_meta_reader(fp: u64, this: u64, fmt: WicGuid, vendor: u64, options: u32, stream: u64, mut out: u64) -> i32
+    @indirect fn i_component_meta_writer_from_reader(fp: u64, this: u64, reader: u64, vendor: u64, mut out: u64) -> i32
+
+    // OLE / COM functions.
+    fn co_initialize_ex(reserved: u64, coinit: u32) -> i32 = "CoInitializeEx"
+    fn co_create_instance(clsid: WicGuid, outer: u64, clsctx: u32, iid: WicGuid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn co_uninitialize() = "CoUninitialize"
+    fn co_task_mem_alloc(n: u64) -> u64 = "CoTaskMemAlloc"
+    fn co_task_mem_free(p: u64) = "CoTaskMemFree"
+    fn prop_variant_clear(mut v: WicPropVariant) -> i32 = "PropVariantClear"
+    fn variant_clear(mut v: WicPropVariant) -> i32 = "VariantClear"
+    fn create_stream_on_hglobal(mem: u64, delete_on_release: i32, mut out: u64) -> i32 = "CreateStreamOnHGlobal"
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(mem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(mem: u64) -> i32 = "GlobalUnlock"
+    fn global_free(mem: u64) -> u64 = "GlobalFree"
+
+    // Kernel32 process / file I/O helpers.
+    fn read_request(h: u64, mut req: wire.Request, n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_reply(h: u64, reply: wire.Reply, n: u32, mut put: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn get_current_process() -> u64 = "GetCurrentProcess"
+    fn set_process_information(h: u64, cls: i32, info: WicPowerThrottling, len: u32) -> i32 = "SetProcessInformation"
+    fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file(h: u64, @ptr buf: [u8], n: u32, mut put: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn get_file_size_ex(h: u64, mut size: i64) -> i32 = "GetFileSizeEx"
+    fn set_file_pointer_ex(h: u64, dist: i64, newpos: u64, method: u32) -> i32 = "SetFilePointerEx"
+    fn set_end_of_file(h: u64) -> i32 = "SetEndOfFile"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn exit_process(code: u32) = "ExitProcess"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn virtual_alloc(addr: u64, size: u64, typ: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn virtual_free(addr: u64, size: u64, typ: u32) -> i32 = "VirtualFree"
+    fn create_file_mapping_w(file: u64, attrs: u64, protect: u32, size_high: u32, size_low: u32, name: u64) -> u64 = "CreateFileMappingW"
+    fn map_view_of_file(mapping: u64, access: u32, off_high: u32, off_low: u32, bytes: u64) -> u64 = "MapViewOfFile"
+    fn unmap_view_of_file(addr: u64) -> i32 = "UnmapViewOfFile"
+    fn rtl_move_memory(dest: u64, src: u64, len: u64) = "RtlMoveMemory"
+    fn create_thread(attrs: u64, stack: u64, start: u64, param: u64, flags: u32, mut tid: u32) -> u64 = "CreateThread"
+    fn wait_for_single_object(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn get_exit_code_thread(h: u64, mut code: u32) -> i32 = "GetExitCodeThread"
+    fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount"
+    @c_symbol("coverslip_dc_render_worker")
+    fn dc_render_worker_sym() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("coverslip_dc_turn_worker")
+    fn dc_turn_worker_sym() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+// ---- COM helpers ----
+
+pub fn wic_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtable = std.ffi.Ptr<u64>.from_raw(obj).read()
+    std.ffi.Ptr<u64>.from_raw(vtable).read_at(slot)
+}
+
+pub fn wic_add_ref(obj: u64) needs { DecodeApi, std.Unsafe } {
+    if obj != 0u64 {
+        let _ = DecodeApi.i_add_ref(wic_slot(obj, 1u64), obj)
+    }
+}
+
+pub fn wic_release(obj: u64) needs { DecodeApi, std.Unsafe } {
+    if obj != 0u64 {
+        let _ = DecodeApi.i_release(wic_slot(obj, 2u64), obj)
+    }
+}
+
+pub fn wic_reset(mut obj: u64) needs { DecodeApi, std.Unsafe } {
+    if obj != 0u64 {
+        wic_release(obj)
+        obj = 0u64
+    }
+}
+
+// ComPtr assignment: AddRefs `src`, releases the old `dst`.
+pub fn wic_assign(mut dst: u64, src: u64) needs { DecodeApi, std.Unsafe } {
+    if src != 0u64 { wic_add_ref(src) }
+    if dst != 0u64 { wic_release(dst) }
+    dst = src
+}
+
+pub fn wic_qi(obj: u64, iid: WicGuid) -> u64 needs { DecodeApi, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    let out: u64 = 0u64
+    let hr = DecodeApi.i_qi(wic_slot(obj, 0u64), obj, iid, mut out)
+    if hr >= 0i32 { out } else { 0u64 }
+}
+
+pub fn wic_guid_eq(a: WicGuid, b: WicGuid) -> bool {
+    if a.d1 != b.d1 || a.d2 != b.d2 || a.d3 != b.d3 { return false }
+    for i in 0..8u64 {
+        if a.d4[i] != b.d4[i] { return false }
+    }
+    true
+}
+
+// ---- factory helpers ----
+
+pub fn wic_factory_decoder_from_stream(wic: u64, stream: u64, vendor: u64, options: u32, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_decoder_from_stream(wic_slot(wic, 4u64), wic, stream, vendor, options, mut out)
+}
+
+pub fn wic_factory_create_encoder(wic: u64, container: WicGuid, vendor: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_create_encoder(wic_slot(wic, 8u64), wic, container, vendor, mut out)
+}
+
+pub fn wic_factory_format_converter(wic: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_format_converter(wic_slot(wic, 10u64), wic, mut out)
+}
+
+pub fn wic_factory_bitmap_scaler(wic: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_bitmap_scaler(wic_slot(wic, 11u64), wic, mut out)
+}
+
+pub fn wic_factory_bitmap_clipper(wic: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_bitmap_clipper(wic_slot(wic, 12u64), wic, mut out)
+}
+
+pub fn wic_factory_flip_rotator(wic: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_flip_rotator(wic_slot(wic, 13u64), wic, mut out)
+}
+
+pub fn wic_factory_create_stream(wic: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_create_stream(wic_slot(wic, 14u64), wic, mut out)
+}
+
+pub fn wic_factory_color_context(wic: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_color_context(wic_slot(wic, 15u64), wic, mut out)
+}
+
+pub fn wic_factory_color_transformer(wic: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_color_transformer(wic_slot(wic, 16u64), wic, mut out)
+}
+
+pub fn wic_factory_create_bitmap(wic: u64, w: u32, h: u32, fmt: WicGuid, cache: u32, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_create_bitmap(wic_slot(wic, 17u64), wic, w, h, fmt, cache, mut out)
+}
+
+pub fn wic_factory_bitmap_from_source(wic: u64, src: u64, cache: u32, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_factory_bitmap_from_source(wic_slot(wic, 18u64), wic, src, cache, mut out)
+}
+
+// ---- stream / decoder / frame ----
+
+pub fn wic_stream_init_memory(stream: u64, buf: [u8], size: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_stream_init_memory(wic_slot(stream, 16u64), stream, buf, size)
+}
+
+pub fn wic_decoder_get_container_format(decoder: u64, mut guid: WicGuid) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_decoder_get_container_format(wic_slot(decoder, 5u64), decoder, mut guid)
+}
+
+pub fn wic_decoder_get_frame(decoder: u64, index: u32, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_decoder_get_frame(wic_slot(decoder, 13u64), decoder, index, mut out)
+}
+
+pub fn wic_frame_get_metadata_reader(frame: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_frame_get_metadata_reader(wic_slot(frame, 8u64), frame, mut out)
+}
+
+pub fn wic_frame_get_color_contexts(frame: u64, count: u32, contexts: Option<[u64]>, mut actual: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_get_color_contexts(wic_slot(frame, 9u64), frame, count, contexts, mut actual)
+}
+
+// ---- bitmap / source ----
+
+pub fn wic_source_get_size(src: u64, mut w: u32, mut h: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    w = 0u32
+    h = 0u32
+    DecodeApi.i_source_get_size(wic_slot(src, 3u64), src, mut w, mut h)
+}
+
+pub fn wic_source_get_pixel_format(src: u64, mut fmt: WicGuid) -> i32 needs { DecodeApi, std.Unsafe } {
+    fmt = WicGuid {}
+    DecodeApi.i_source_get_pixel_format(wic_slot(src, 4u64), src, mut fmt)
+}
+
+pub fn wic_source_get_resolution(src: u64, mut x: f64, mut y: f64) -> i32 needs { DecodeApi, std.Unsafe } {
+    x = 0.0f64
+    y = 0.0f64
+    DecodeApi.i_source_get_resolution(wic_slot(src, 5u64), src, mut x, mut y)
+}
+
+pub fn wic_source_copy_pixels(src: u64, rect: WicRect, stride: u32, size: u32, buf: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_source_copy_pixels(wic_slot(src, 7u64), src, rect, stride, size, buf)
+}
+
+pub fn wic_source_copy_pixels_all(src: u64, stride: u32, size: u32, buf: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_source_copy_pixels_all(wic_slot(src, 7u64), src, stride, size, buf)
+}
+
+pub fn wic_bitmap_lock(bitmap: u64, rect: WicRect, flags: u32, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_bitmap_lock(wic_slot(bitmap, 8u64), bitmap, rect, flags, mut out)
+}
+
+pub fn wic_lock_get_stride(lock: u64, mut stride: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    stride = 0u32
+    DecodeApi.i_lock_get_stride(wic_slot(lock, 4u64), lock, mut stride)
+}
+
+pub fn wic_lock_get_data(lock: u64, mut size: u32, mut data: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    size = 0u32
+    data = 0u64
+    DecodeApi.i_lock_get_data(wic_slot(lock, 5u64), lock, mut size, mut data)
+}
+
+pub fn wic_converter_init(convert: u64, src: u64, dst: WicGuid, dither: u32, palette: u64, alpha_threshold: f64, palette_kind: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_converter_init(wic_slot(convert, 8u64), convert, src, dst, dither, palette, alpha_threshold, palette_kind)
+}
+
+pub fn wic_scaler_init(scaler: u64, src: u64, w: u32, h: u32, mode: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_scaler_init(wic_slot(scaler, 8u64), scaler, src, w, h, mode)
+}
+
+pub fn wic_clipper_init(clipper: u64, src: u64, rect: WicRect) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_clipper_init(wic_slot(clipper, 8u64), clipper, src, rect)
+}
+
+pub fn wic_rotator_init(rotator: u64, src: u64, options: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_rotator_init(wic_slot(rotator, 8u64), rotator, src, options)
+}
+
+pub fn wic_color_transform_init(transform: u64, src: u64, src_ctx: u64, dst_ctx: u64, dst: WicGuid) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_color_transform_init(wic_slot(transform, 8u64), transform, src, src_ctx, dst_ctx, dst)
+}
+
+pub fn wic_context_init_exif(context: u64, value: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_context_init_exif(wic_slot(context, 5u64), context, value)
+}
+
+pub fn wic_context_get_type(context: u64, mut kind: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    kind = 0u32
+    DecodeApi.i_context_get_type(wic_slot(context, 6u64), context, mut kind)
+}
+
+pub fn wic_context_get_profile(context: u64, size: u32, buf: Option<[u8]>, mut actual: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    actual = 0u32
+    DecodeApi.i_context_get_profile(wic_slot(context, 7u64), context, size, buf, mut actual)
+}
+
+// ---- encoder / frame encode ----
+
+pub fn wic_encoder_init(encoder: u64, stream: u64, cache: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_encoder_init(wic_slot(encoder, 3u64), encoder, stream, cache)
+}
+
+pub fn wic_encoder_create_frame(encoder: u64, mut frame: u64, mut props: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    frame = 0u64
+    props = 0u64
+    DecodeApi.i_encoder_create_frame(wic_slot(encoder, 10u64), encoder, mut frame, mut props)
+}
+
+pub fn wic_encoder_commit(encoder: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_encoder_commit(wic_slot(encoder, 11u64), encoder)
+}
+
+pub fn wic_frame_encode_init(frame: u64, props: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_encode_init(wic_slot(frame, 3u64), frame, props)
+}
+
+pub fn wic_frame_encode_set_size(frame: u64, w: u32, h: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_encode_set_size(wic_slot(frame, 4u64), frame, w, h)
+}
+
+pub fn wic_frame_encode_set_resolution(frame: u64, x: f64, y: f64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_encode_set_resolution(wic_slot(frame, 5u64), frame, x, y)
+}
+
+pub fn wic_frame_encode_set_pixel_format(frame: u64, mut fmt: WicGuid) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_encode_set_pixel_format(wic_slot(frame, 6u64), frame, mut fmt)
+}
+
+pub fn wic_frame_encode_set_color_contexts(frame: u64, count: u32, contexts: Option<[u64]>) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_encode_set_color_contexts(wic_slot(frame, 7u64), frame, count, contexts)
+}
+
+pub fn wic_frame_encode_write_source(frame: u64, src: u64, rect: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_encode_write_source(wic_slot(frame, 11u64), frame, src, rect)
+}
+
+pub fn wic_frame_encode_commit(frame: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_frame_encode_commit(wic_slot(frame, 12u64), frame)
+}
+
+pub fn wic_frame_encode_get_metadata_writer(frame: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_frame_encode_get_metadata_writer(wic_slot(frame, 13u64), frame, mut out)
+}
+
+// ---- property bag ----
+
+pub fn wic_propbag_write(props: u64, bag: WicPropBag2, value: WicPropVariant) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_propbag_write(wic_slot(props, 4u64), props, 1u32, bag, value)
+}
+
+// ---- stream helpers ----
+
+pub fn wic_stream_seek(stream: u64, dist: i64, origin: u32, mut newpos: i64) -> i32 needs { DecodeApi, std.Unsafe } {
+    newpos = 0i64
+    DecodeApi.i_stream_seek(wic_slot(stream, 5u64), stream, dist, origin, mut newpos)
+}
+
+pub fn wic_stream_read(stream: u64, buf: u64, bytes: u32, mut got: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    got = 0u32
+    DecodeApi.i_stream_read(wic_slot(stream, 3u64), stream, buf, bytes, mut got)
+}
+
+pub fn wic_stream_stat(stream: u64, mut stat: WicStatStg, flags: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    stat = WicStatStg {}
+    DecodeApi.i_stream_stat(wic_slot(stream, 12u64), stream, mut stat, flags)
+}
+
+// ---- metadata helpers ----
+
+pub fn wic_reader_get_metadata(reader: u64, name: [u16], mut value: WicPropVariant) -> i32 needs { DecodeApi, std.Unsafe } {
+    value = WicPropVariant {}
+    DecodeApi.i_reader_get_metadata(wic_slot(reader, 5u64), reader, name, mut value)
+}
+
+pub fn wic_reader_get_enumerator(reader: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_reader_get_enumerator(wic_slot(reader, 6u64), reader, mut out)
+}
+
+pub fn wic_writer_set_metadata(writer: u64, name: [u16], value: WicPropVariant) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_writer_set_metadata(wic_slot(writer, 7u64), writer, name, value)
+}
+
+pub fn wic_writer_remove_metadata(writer: u64, name: [u16]) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_writer_remove_metadata(wic_slot(writer, 8u64), writer, name)
+}
+
+pub fn wic_enum_next(en: u64, mut out: u64, mut fetched: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    fetched = 0u32
+    DecodeApi.i_enum_next(wic_slot(en, 3u64), en, 1u32, mut out, mut fetched)
+}
+
+pub fn wic_block_reader_count(reader: u64, mut count: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    count = 0u32
+    DecodeApi.i_block_reader_count(wic_slot(reader, 4u64), reader, mut count)
+}
+
+pub fn wic_block_reader_get(reader: u64, index: u32, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_block_reader_get(wic_slot(reader, 5u64), reader, index, mut out)
+}
+
+pub fn wic_block_reader_container(reader: u64, mut guid: WicGuid) -> i32 needs { DecodeApi, std.Unsafe } {
+    guid = WicGuid {}
+    DecodeApi.i_block_reader_container(wic_slot(reader, 3u64), reader, mut guid)
+}
+
+pub fn wic_block_writer_add(writer: u64, meta: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_block_writer_add(wic_slot(writer, 9u64), writer, meta)
+}
+
+pub fn wic_block_writer_init(writer: u64, reader: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_block_writer_init(wic_slot(writer, 7u64), writer, reader)
+}
+
+pub fn wic_meta_reader_format(reader: u64, mut guid: WicGuid) -> i32 needs { DecodeApi, std.Unsafe } {
+    guid = WicGuid {}
+    DecodeApi.i_meta_reader_format(wic_slot(reader, 3u64), reader, mut guid)
+}
+
+pub fn wic_meta_reader_count(reader: u64, mut count: u32) -> i32 needs { DecodeApi, std.Unsafe } {
+    count = 0u32
+    DecodeApi.i_meta_reader_count(wic_slot(reader, 5u64), reader, mut count)
+}
+
+pub fn wic_meta_reader_get_index(reader: u64, index: u32, mut schema: WicPropVariant, mut id: WicPropVariant, mut value: WicPropVariant) -> i32 needs { DecodeApi, std.Unsafe } {
+    schema = WicPropVariant {}
+    id = WicPropVariant {}
+    value = WicPropVariant {}
+    DecodeApi.i_meta_reader_get_index(wic_slot(reader, 6u64), reader, index, mut schema, mut id, mut value)
+}
+
+pub fn wic_persist_save_ex(persist: u64, stream: u64, options: u32, clear_dirty: i32) -> i32 needs { DecodeApi, std.Unsafe } {
+    DecodeApi.i_persist_save_ex(wic_slot(persist, 9u64), persist, stream, options, clear_dirty)
+}
+
+pub fn wic_component_meta_reader(factory: u64, fmt: WicGuid, vendor: u64, options: u32, stream: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_component_meta_reader(wic_slot(factory, 28u64), factory, fmt, vendor, options, stream, mut out)
+}
+
+pub fn wic_component_meta_writer_from_reader(factory: u64, reader: u64, vendor: u64, mut out: u64) -> i32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    DecodeApi.i_component_meta_writer_from_reader(wic_slot(factory, 31u64), factory, reader, vendor, mut out)
+}

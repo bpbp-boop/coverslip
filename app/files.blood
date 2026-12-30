@@ -1,0 +1,560 @@
+namespace coverslip
+
+// Image navigation, shell dialogs, per-user registration and atomic file replacement.
+// All paths cross the boundary as UTF-8 strings and are widened to UTF-16 for Win32.
+
+pub const EXTENSIONS: [str; 30] = [
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "dib", "qoi",
+    "ppm", "tga", "tif", "tiff", "jxl", "heic", "heif", "avif", "ico", "dds",
+    "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
+]
+
+const FILES_PROG_ID: str = "Coverslip.Image"
+const FILES_CAPABILITIES: str = "Software\\Coverslip\\Capabilities"
+const FILES_REGISTERED_APPLICATIONS: str = "Software\\RegisteredApplications"
+const FILES_PROG_ID_KEY: str = "Software\\Classes\\Coverslip.Image"
+const FILES_HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001u64
+const FILES_REG_SZ: u32 = 1u32
+const FILES_REG_NONE: u32 = 0u32
+const FILES_ERROR_SUCCESS: i32 = 0i32
+const FILES_ERROR_FILE_NOT_FOUND: i32 = 2i32
+
+const FILES_INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
+const FILES_INVALID_ATTRIBUTES: u32 = 0xFFFFFFFFu32
+const FILES_DIRECTORY_ATTRIBUTE: u32 = 0x10u32
+const FILES_FIND_EX_INFO_BASIC: u32 = 1u32
+const FILES_FIND_EX_NAME_MATCH: u32 = 0u32
+const FILES_FIND_EX_LARGE_FETCH: u32 = 2u32
+const FILES_GENERIC_WRITE: u32 = 0x40000000u32
+const FILES_CREATE_NEW: u32 = 1u32
+const FILES_FILE_ATTRIBUTE_NORMAL: u32 = 0x80u32
+const FILES_MAX_PATH: u64 = 260u64
+
+const FILES_COINIT_APARTMENTTHREADED: u32 = 2u32
+const FILES_CLSCTX_INPROC_SERVER: u32 = 1u32
+const FILES_FOS_FILEMUSTEXIST: u32 = 0x1000u32
+const FILES_FOS_FORCEFILESYSTEM: u32 = 0x40u32
+const FILES_SIGDN_FILESYSPATH: u32 = 0x80058000u32
+const FILES_FOF_FLAGS: u32 = 0x00080000u32 | 0x00004000u32 | 0x00000040u32 | 0x00000010u32
+const FILES_SHCNE_ASSOCCHANGED: i32 = 0x08000000i32
+const FILES_SHCNF_IDLIST: u32 = 0u32
+
+// CLSID_FileOpenDialog {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}.
+const FILES_CLSID_FILE_OPEN_DIALOG: [u32; 4] = [
+    0xDC1C5A9Cu32, 0x4DDEE88Au32, 0xF860A1A5u32, 0xF7AE202Au32,
+]
+// IID_IFileOpenDialog {D57C7288-D4AD-4768-BE02-9D969532D960}.
+const FILES_IID_FILE_OPEN_DIALOG: [u32; 4] = [
+    0xD57C7288u32, 0x4768D4ADu32, 0x969D02BEu32, 0x60D93295u32,
+]
+// CLSID_FileOperation {3AD05575-8857-4850-9277-11B85BDB8E09}.
+const FILES_CLSID_FILE_OPERATION: [u32; 4] = [
+    0x3AD05575u32, 0x48508857u32, 0xB8117792u32, 0x098EDB5Bu32,
+]
+// IID_IFileOperation {947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8}.
+const FILES_IID_FILE_OPERATION: [u32; 4] = [
+    0x947AAB5Fu32, 0x4C130A5Cu32, 0xF74BD6B4u32, 0xF8C96F83u32,
+]
+// IID_IShellItem {43826D1E-E718-42EE-BC55-A1E261C37BFE}.
+const FILES_IID_SHELL_ITEM: [u32; 4] = [
+    0x43826D1Eu32, 0x42EEE718u32, 0xE2A155BCu32, 0xFE7BC361u32,
+]
+
+// WIN32_FIND_DATAW, 592 bytes on x64.
+@repr(C) @derive(Copy)
+struct FilesFindDataW {
+    file_attributes: u32 = 0u32
+    creation_low: u32 = 0u32
+    creation_high: u32 = 0u32
+    access_low: u32 = 0u32
+    access_high: u32 = 0u32
+    write_low: u32 = 0u32
+    write_high: u32 = 0u32
+    size_high: u32 = 0u32
+    size_low: u32 = 0u32
+    reserved0: u32 = 0u32
+    reserved1: u32 = 0u32
+    file_name: [u16; 260] = [0u16; 260]
+    alternate_name: [u16; 14] = [0u16; 14]
+}
+
+pub struct Output {
+    pub file: u64 = 0u64
+    pub temp: str = ""
+}
+
+extern service Files {
+    fn find_first_file_ex_w(@ptr name: [u16], info_level: u32, mut data: FilesFindDataW, search_op: u32,
+                            filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn find_next_file_w(handle: u64, mut data: FilesFindDataW) -> i32 = "FindNextFileW"
+    fn find_close(handle: u64) -> i32 = "FindClose"
+    fn str_cmp_logical_w(@ptr a: [u16], @ptr b: [u16]) -> i32 = "StrCmpLogicalW"
+
+    fn get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn create_file_w(@ptr path: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32,
+                     template: u64) -> u64 = "CreateFileW"
+    fn flush_file_buffers(handle: u64) -> i32 = "FlushFileBuffers"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn move_file_ex_w(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn replace_file_w(@ptr replaced: [u16], @ptr replacement: [u16], backup: u64, flags: u32, exclude: u64,
+                      reserved: u64) -> i32 = "ReplaceFileW"
+    fn delete_file_w(@ptr path: [u16]) -> i32 = "DeleteFileW"
+
+    fn co_initialize_ex(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    fn co_uninitialize() = "CoUninitialize"
+    fn co_create_instance(@ptr clsid: [u32], outer: u64, ctx: u32, @ptr iid: [u32], mut ppv: u64) -> i32 = "CoCreateInstance"
+    fn co_task_mem_free(ptr: u64) = "CoTaskMemFree"
+    fn sh_create_item_from_parsing_name(@ptr path: [u16], bind: u64, @ptr riid: [u32], mut item: u64) -> i32 = "SHCreateItemFromParsingName"
+    fn lstrcat_w(@ptr mut dst: [u16], @ptr src: [u16]) -> u64 = "lstrcatW"
+
+    @indirect fn com_release(fp: u64, that: u64) -> u32
+    @indirect fn com_show(fp: u64, that: u64, owner: u64) -> i32
+    @indirect fn com_get_options(fp: u64, that: u64, mut options: u32) -> i32
+    @indirect fn com_set_options(fp: u64, that: u64, options: u32) -> i32
+    @indirect fn com_set_file_types(fp: u64, that: u64, count: u32, specs: u64) -> i32
+    @indirect fn com_get_result(fp: u64, that: u64, mut item: u64) -> i32
+    @indirect fn com_get_display_name(fp: u64, that: u64, sigdn: u32, mut name: u64) -> i32
+    @indirect fn com_set_owner_window(fp: u64, that: u64, owner: u64) -> i32
+    @indirect fn com_set_operation_flags(fp: u64, that: u64, flags: u32) -> i32
+    @indirect fn com_delete_item(fp: u64, that: u64, item: u64, sink: u64) -> i32
+    @indirect fn com_perform_operations(fp: u64, that: u64) -> i32
+    @indirect fn com_get_aborted(fp: u64, that: u64, mut aborted: i32) -> i32
+
+    fn reg_set_key_value_w(hkey: u64, @ptr subkey: [u16], @ptr name: [u16], kind: u32,
+                           @ptr data: Option<[u16]>, bytes: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_delete_key_value_w(hkey: u64, @ptr subkey: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn reg_delete_tree_w(hkey: u64, @ptr subkey: [u16]) -> i32 = "RegDeleteTreeW"
+    fn get_system_directory_w(@ptr mut buf: [u16], cap: u32) -> u32 = "GetSystemDirectoryW"
+    fn get_module_file_name_w(module: u64, @ptr mut buf: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
+    fn delete_app_container_profile(@ptr name: [u16]) -> i32 = "DeleteAppContainerProfile"
+    fn sh_change_notify(event: i32, flags: u32, item1: u64, item2: u64) = "SHChangeNotify"
+}
+
+priv fn files_keep<T>(_v: T) {}
+
+priv fn files_com_vtable(object: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr<u64>.from_raw(object).read()
+}
+
+priv fn files_com_slot(vtable: u64, index: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr<u64>.from_raw(vtable).read_at(index)
+}
+
+priv fn files_com_release(object: u64) needs { Files, std.Unsafe } {
+    if object == 0u64 { return }
+    let vtable = files_com_vtable(object)
+    if vtable == 0u64 { return }
+    let release = files_com_slot(vtable, 2u64)
+    if release != 0u64 {
+        let _ = Files.com_release(release, object)
+    }
+}
+
+priv fn files_read_wide_ptr(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 { return "" }
+    let p = std.ffi.Ptr<u16>.from_raw(ptr)
+    let units: Vec<u16> = []
+    let i = 0u64
+    let unit = p.read_at(0u64)
+    while unit != 0u16 {
+        units.push(unit)
+        i += 1u64
+        unit = p.read_at(i)
+    }
+    wire.text(units.view_of())
+}
+
+priv fn files_ascii_lower(unit: u16) -> u16 {
+    if unit >= 65u16 && unit <= 90u16 { unit + 32u16 } else { unit }
+}
+
+priv fn files_is_image_wide(name: [u16]) -> bool {
+    if name.len() == 0u64 { return false }
+    let end = 0u64
+    while end < name.len() && name[end] != 0u16 { end += 1u64 }
+    if end == 0u64 { return false }
+    let dot = -1i64
+    let i = 0u64
+    while i < end {
+        if name[i] == 46u16 { dot = i.to_i64() }
+        i += 1u64
+    }
+    if dot < 0i64 { return false }
+    let start = dot.to_u64() + 1u64
+    let length = end - start
+    for extension in EXTENSIONS {
+        if length == extension.len() {
+            let same = true
+            let j = 0u64
+            while j < length {
+                if files_ascii_lower(name[start + j]) != extension.byte(j).to_u16() {
+                    same = false
+                    break
+                }
+                j += 1u64
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+priv fn files_explorer_less(a: str, b: str) -> bool needs { Files } {
+    let wa = wire.wide(a)
+    let wb = wire.wide(b)
+    Files.str_cmp_logical_w(wa.view_of(), wb.view_of()) < 0i32
+}
+
+pub fn images_in(folder: str) -> Vec<str> needs { Files } {
+    let names: Vec<str> = []
+    let pattern_text = std.text.concat(folder, "*")
+    let pattern = wire.wide(pattern_text)
+    let found = FilesFindDataW {}
+    let search = Files.find_first_file_ex_w(pattern.view_of(), FILES_FIND_EX_INFO_BASIC, mut found,
+                                            FILES_FIND_EX_NAME_MATCH, 0u64, FILES_FIND_EX_LARGE_FETCH)
+    if search == FILES_INVALID_HANDLE { return names }
+    let wide_names: Vec<Vec<u16>> = []
+    let more = true
+    while more {
+        if (found.file_attributes & FILES_DIRECTORY_ATTRIBUTE) == 0u32 {
+            let wide: Vec<u16> = []
+            let j = 0u64
+            while j < FILES_MAX_PATH {
+                let unit = found.file_name[j]
+                wide.push(unit)
+                if unit == 0u16 { break }
+                j += 1u64
+            }
+            if wide.len() == 0u64 || wide[wide.len() - 1u64] != 0u16 { wide.push(0u16) }
+            if files_is_image_wide(wide.view_of()) {
+                wide_names.push(wide)
+            }
+        }
+        more = Files.find_next_file_w(search, mut found) != 0i32
+    }
+    let _ = Files.find_close(search)
+    wide_names.sort_by { (a: Vec<u16>, b: Vec<u16>) -> Ordering => {
+        let order = Files.str_cmp_logical_w(a.view_of(), b.view_of())
+        if order < 0i32 { Ordering.Less } else if order > 0i32 { Ordering.Greater } else { Ordering.Equal }
+    } }
+    for wide in wide_names {
+        names.push(wire.text(wide.view_of()))
+    }
+    names
+}
+
+pub fn neighbour(path: str, by: i32) -> str needs { Files } {
+    let slash = -1i64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { slash = i.to_i64() }
+        i += 1u64
+    }
+    let folder = if slash < 0i64 { "" } else { path[0u64..(slash.to_u64() + 1u64)].clone() }
+    let current = if slash < 0i64 { path.clone() } else { path[(slash.to_u64() + 1u64)..].clone() }
+    if current.is_empty() { return "" }
+    let names = images_in(folder)
+    if names.is_empty() { return "" }
+
+    // The current file may be gone or have another extension; lower_bound still finds its place.
+    let low = 0u64
+    let high = names.len()
+    while low < high {
+        let middle = low + (high - low) / 2u64
+        if files_explorer_less(names[middle], current) { low = middle + 1u64 } else { high = middle }
+    }
+    let index = low
+    let present = index < names.len() && !files_explorer_less(current, names[index])
+    let count = names.len().to_i64()
+    let step = if by > 0i32 && !present { 0i64 } else { by.to_i64() }
+    let remainder = (index.to_i64() + step) % count
+    let chosen = (if remainder < 0i64 { remainder + count } else { remainder }).to_u64()
+    if present && chosen == index { return "" }
+    std.text.concat(folder, names[chosen])
+}
+
+pub fn folder_of(path: str) -> str {
+    let slash = -1i64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { slash = i.to_i64() }
+        i += 1u64
+    }
+    if slash < 0i64 { return "" }
+    path[0u64..(slash.to_u64() + 1u64)].clone()
+}
+
+pub fn name_of(path: str) -> str {
+    let slash = -1i64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { slash = i.to_i64() }
+        i += 1u64
+    }
+    if slash < 0i64 { path.clone() } else { path[(slash.to_u64() + 1u64)..].clone() }
+}
+
+pub fn exists(path: str) -> bool needs { Files } {
+    let wide = wire.wide(path)
+    Files.get_file_attributes_w(wide.view_of()) != FILES_INVALID_ATTRIBUTES
+}
+
+pub fn new_output(path: str) -> Output needs { Files } {
+    let temp = std.text.concat(path, ".coverslip-")
+    std.text.push_u64(mut temp, Files.get_current_process_id().to_u64())
+    temp.push(".tmp")
+    let wide = wire.wide(temp)
+    let file = Files.create_file_w(wide.view_of(), FILES_GENERIC_WRITE, 0u32, 0u64, FILES_CREATE_NEW,
+                                   FILES_FILE_ATTRIBUTE_NORMAL, 0u64)
+    if file == FILES_INVALID_HANDLE { return Output {} }
+    Output { file, temp }
+}
+
+pub fn finish_output(out: Output, path: str, success: bool) -> bool needs { Files } {
+    if out.file == 0u64 || out.file == FILES_INVALID_HANDLE { return false }
+    let ok = success && Files.flush_file_buffers(out.file) != 0i32
+    let _ = Files.close_handle(out.file)
+    let target = wire.wide(path)
+    let draft = wire.wide(out.temp)
+    let written = ok
+    if written {
+        written = if Files.get_file_attributes_w(target.view_of()) == FILES_INVALID_ATTRIBUTES {
+            Files.move_file_ex_w(draft.view_of(), target.view_of(), 0u32) != 0i32
+        } else {
+            Files.replace_file_w(target.view_of(), draft.view_of(), 0u64, 0u32, 0u64, 0u64) != 0i32
+        }
+    }
+    if !written {
+        let _ = Files.delete_file_w(draft.view_of())
+    }
+    written
+}
+
+priv fn files_image_patterns() -> str {
+    let out = ""
+    for extension in EXTENSIONS {
+        if !out.is_empty() { out.push(";") }
+        out.push("*.")
+        out.push(extension)
+    }
+    out
+}
+
+pub fn pick_image(owner: u64) -> str needs { Files, std.Unsafe } {
+    let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
+    if init < 0i32 { return "" }
+    defer Files.co_uninitialize()
+
+    let dialog = 0u64
+    let created = Files.co_create_instance(FILES_CLSID_FILE_OPEN_DIALOG[0u64..4u64], 0u64,
+                                           FILES_CLSCTX_INPROC_SERVER, FILES_IID_FILE_OPEN_DIALOG[0u64..4u64],
+                                           mut dialog)
+    if created < 0i32 || dialog == 0u64 { return "" }
+    defer files_com_release(dialog)
+    let vtable = files_com_vtable(dialog)
+
+    let options = 0u32
+    if Files.com_get_options(files_com_slot(vtable, 10u64), dialog, mut options) < 0i32 { return "" }
+    if Files.com_set_options(files_com_slot(vtable, 9u64), dialog,
+                             options | FILES_FOS_FILEMUSTEXIST | FILES_FOS_FORCEFILESYSTEM) < 0i32 {
+        return ""
+    }
+
+    // COMDLG_FILTERSPEC[2]: {L"Images", L"*.jpg;..."}, {L"All files", L"*.*"}.
+    let empty = wire.wide("")
+    let images_name = wire.wide("Images")
+    let patterns = wire.wide(files_image_patterns())
+    let all_name = wire.wide("All files")
+    let all_spec = wire.wide("*.*")
+    let images_name_ptr = Files.lstrcat_w(mut images_name.view_of_mut(), empty.view_of())
+    let patterns_ptr = Files.lstrcat_w(mut patterns.view_of_mut(), empty.view_of())
+    let all_name_ptr = Files.lstrcat_w(mut all_name.view_of_mut(), empty.view_of())
+    let all_spec_ptr = Files.lstrcat_w(mut all_spec.view_of_mut(), empty.view_of())
+    let specs: Vec<u16> = Vec.filled<u16>(16u64, 0u16)
+    let specs_ptr = Files.lstrcat_w(mut specs.view_of_mut(), empty.view_of())
+    let slots = std.ffi.MutPtr<u64>.from_raw(specs_ptr)
+    slots.write_at(0u64, images_name_ptr)
+    slots.write_at(1u64, patterns_ptr)
+    slots.write_at(2u64, all_name_ptr)
+    slots.write_at(3u64, all_spec_ptr)
+    defer files_keep(images_name)
+    defer files_keep(patterns)
+    defer files_keep(all_name)
+    defer files_keep(all_spec)
+    defer files_keep(specs)
+    if Files.com_set_file_types(files_com_slot(vtable, 4u64), dialog, 2u32, specs_ptr) < 0i32 { return "" }
+
+    if Files.com_show(files_com_slot(vtable, 3u64), dialog, owner) < 0i32 { return "" }
+    let item = 0u64
+    if Files.com_get_result(files_com_slot(vtable, 20u64), dialog, mut item) < 0i32 || item == 0u64 {
+        return ""
+    }
+    defer files_com_release(item)
+    let item_vtable = files_com_vtable(item)
+    let name_ptr = 0u64
+    if Files.com_get_display_name(files_com_slot(item_vtable, 5u64), item, FILES_SIGDN_FILESYSPATH,
+                                  mut name_ptr) < 0i32 || name_ptr == 0u64 {
+        return ""
+    }
+    defer Files.co_task_mem_free(name_ptr)
+    files_read_wide_ptr(name_ptr)
+}
+
+pub fn recycle(owner: u64, path: str) -> bool needs { Files, std.Unsafe } {
+    let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
+    if init < 0i32 { return false }
+    defer Files.co_uninitialize()
+
+    let operation = 0u64
+    let created = Files.co_create_instance(FILES_CLSID_FILE_OPERATION[0u64..4u64], 0u64,
+                                           FILES_CLSCTX_INPROC_SERVER, FILES_IID_FILE_OPERATION[0u64..4u64],
+                                           mut operation)
+    if created < 0i32 || operation == 0u64 { return false }
+    defer files_com_release(operation)
+    let vtable = files_com_vtable(operation)
+    if Files.com_set_owner_window(files_com_slot(vtable, 9u64), operation, owner) < 0i32 { return false }
+    if Files.com_set_operation_flags(files_com_slot(vtable, 5u64), operation, FILES_FOF_FLAGS) < 0i32 { return false }
+
+    let wide_path = wire.wide(path)
+    let item = 0u64
+    if Files.sh_create_item_from_parsing_name(wide_path.view_of(), 0u64, FILES_IID_SHELL_ITEM[0u64..4u64],
+                                              mut item) < 0i32 || item == 0u64 {
+        return false
+    }
+    defer files_com_release(item)
+    if Files.com_delete_item(files_com_slot(vtable, 18u64), operation, item, 0u64) < 0i32 { return false }
+    if Files.com_perform_operations(files_com_slot(vtable, 21u64), operation) < 0i32 { return false }
+    let aborted = 0i32
+    if Files.com_get_aborted(files_com_slot(vtable, 22u64), operation, mut aborted) < 0i32 { return false }
+    aborted == 0i32
+}
+
+priv fn files_module_path() -> str needs { Files } {
+    let size = FILES_MAX_PATH
+    let result = ""
+    let done = false
+    while !done {
+        let buffer = Vec.filled<u16>(size, 0u16)
+        let length = Files.get_module_file_name_w(0u64, mut buffer.view_of_mut(), size.to_u32())
+        if length == 0u32 { return "" }
+        if length.to_u64() < size {
+            result = wire.text(buffer[0u64..length.to_u64()])
+            done = true
+        } else {
+            size = size * 2u64
+        }
+    }
+    result
+}
+
+priv fn files_set_string(subkey: str, name: str, value: str) -> i32 needs { Files } {
+    let key_wide = wire.wide(subkey)
+    let name_wide = wire.wide(name)
+    let value_wide = wire.wide(value)
+    let bytes = (value_wide.len() * 2u64).to_u32()
+    Files.reg_set_key_value_w(FILES_HKEY_CURRENT_USER, key_wide.view_of(), name_wide.view_of(), FILES_REG_SZ,
+                              .Some(value_wide.view_of()), bytes)
+}
+
+priv fn files_register_body() -> bool needs { Files } {
+    let exe = files_module_path()
+    if exe.is_empty() { return false }
+
+    let command = "\"${exe}\" \"%1\""
+    if files_set_string(FILES_PROG_ID_KEY, "", "Image") != FILES_ERROR_SUCCESS { return false }
+
+    // The plain picture icon of Windows, for files it has no thumbnail for.
+    let system = Vec.filled<u16>(FILES_MAX_PATH, 0u16)
+    let system_length = Files.get_system_directory_w(mut system.view_of_mut(), FILES_MAX_PATH.to_u32())
+    let system_path = if system_length > 0u32 {
+        wire.text(system[0u64..system_length.to_u64()])
+    } else {
+        ""
+    }
+    let icon = std.text.concat(system_path, "\\imageres.dll,-72")
+    let icon_key = FILES_PROG_ID_KEY.clone()
+    icon_key.push("\\DefaultIcon")
+    if files_set_string(icon_key, "", icon) != FILES_ERROR_SUCCESS { return false }
+    let open_key = FILES_PROG_ID_KEY.clone()
+    open_key.push("\\shell\\open\\command")
+    if files_set_string(open_key, "", command) != FILES_ERROR_SUCCESS { return false }
+
+    for extension in EXTENSIONS {
+        let key = "Software\\Classes\\."
+        key.push(extension)
+        key.push("\\OpenWithProgids")
+        let key_wide = wire.wide(key)
+        let prog_wide = wire.wide(FILES_PROG_ID)
+        let status = Files.reg_set_key_value_w(FILES_HKEY_CURRENT_USER, key_wide.view_of(), prog_wide.view_of(),
+                                               FILES_REG_NONE, .None, 0u32)
+        if status != FILES_ERROR_SUCCESS { return false }
+    }
+
+    if files_set_string(FILES_CAPABILITIES, "ApplicationName", "Coverslip") != FILES_ERROR_SUCCESS { return false }
+    if files_set_string(FILES_CAPABILITIES, "ApplicationDescription", "Lightweight image viewer")
+        != FILES_ERROR_SUCCESS {
+        return false
+    }
+    let associations = FILES_CAPABILITIES.clone()
+    associations.push("\\FileAssociations")
+    for extension in EXTENSIONS {
+        let name = "."
+        name.push(extension)
+        if files_set_string(associations, name, FILES_PROG_ID) != FILES_ERROR_SUCCESS { return false }
+    }
+    if files_set_string(FILES_REGISTERED_APPLICATIONS, "Coverslip", FILES_CAPABILITIES)
+        != FILES_ERROR_SUCCESS {
+        return false
+    }
+
+    Files.sh_change_notify(FILES_SHCNE_ASSOCCHANGED, FILES_SHCNF_IDLIST, 0u64, 0u64)
+    true
+}
+
+pub fn register_app() -> bool needs { Files } {
+    let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
+    if init < 0i32 { return files_register_body() }
+    defer Files.co_uninitialize()
+    files_register_body()
+}
+
+priv fn files_unregister_body() -> bool needs { Files } {
+    let ok = true
+    for extension in EXTENSIONS {
+        let key = "Software\\Classes\\."
+        key.push(extension)
+        key.push("\\OpenWithProgids")
+        let key_wide = wire.wide(key)
+        let prog_wide = wire.wide(FILES_PROG_ID)
+        let status = Files.reg_delete_key_value_w(FILES_HKEY_CURRENT_USER, key_wide.view_of(), prog_wide.view_of())
+        if status != FILES_ERROR_SUCCESS && status != FILES_ERROR_FILE_NOT_FOUND { ok = false }
+    }
+
+    let prog_wide = wire.wide(FILES_PROG_ID_KEY)
+    let status = Files.reg_delete_tree_w(FILES_HKEY_CURRENT_USER, prog_wide.view_of())
+    if status != FILES_ERROR_SUCCESS && status != FILES_ERROR_FILE_NOT_FOUND { ok = false }
+    // With the settings.
+    let settings_wide = wire.wide("Software\\Coverslip")
+    status = Files.reg_delete_tree_w(FILES_HKEY_CURRENT_USER, settings_wide.view_of())
+    if status != FILES_ERROR_SUCCESS && status != FILES_ERROR_FILE_NOT_FOUND { ok = false }
+    let registered_wide = wire.wide(FILES_REGISTERED_APPLICATIONS)
+    let name_wide = wire.wide("Coverslip")
+    status = Files.reg_delete_key_value_w(FILES_HKEY_CURRENT_USER, registered_wide.view_of(), name_wide.view_of())
+    if status != FILES_ERROR_SUCCESS && status != FILES_ERROR_FILE_NOT_FOUND { ok = false }
+
+    let container = wire.wide("coverslip.decoder")
+    let _ = Files.delete_app_container_profile(container.view_of())
+    Files.sh_change_notify(FILES_SHCNE_ASSOCCHANGED, FILES_SHCNF_IDLIST, 0u64, 0u64)
+    ok
+}
+
+pub fn unregister_app() -> bool needs { Files } {
+    let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
+    if init < 0i32 { return files_unregister_body() }
+    defer Files.co_uninitialize()
+    files_unregister_body()
+}

@@ -1,0 +1,1603 @@
+namespace coverslip
+
+// Batch name planning, image conversion and safe two-phase renaming.
+// The modal UI lives in batch_dialog.blood; this file also owns the Batch Win32 FFI service.
+
+const BATCH_FORMAT_JPEG: u32 = 1u32
+const BATCH_FORMAT_PNG: u32 = 2u32
+const BATCH_FORMAT_WEBP: u32 = 3u32
+const BATCH_FORMAT_TIFF: u32 = 4u32
+const BATCH_FORMAT_BMP: u32 = 5u32
+
+const BATCH_STATUS_OK: u32 = 0u32
+const BATCH_STATUS_MALFORMED: u32 = 2u32
+const BATCH_STATUS_TOO_LARGE: u32 = 3u32
+const BATCH_STATUS_IO: u32 = 4u32
+const BATCH_STATUS_CRASHED: u32 = 5u32
+
+const BATCH_MAX_EDIT_SIDE: u32 = 65535u32
+const BATCH_INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
+const BATCH_INVALID_ATTRIBUTES: u32 = 0xFFFFFFFFu32
+const BATCH_DIRECTORY_ATTRIBUTE: u32 = 0x10u32
+const BATCH_FILE_ATTRIBUTE_NORMAL: u32 = 0x80u32
+const BATCH_FILE_WRITE_ATTRIBUTES: u32 = 0x100u32
+const BATCH_SHARE_ALL: u32 = 0x7u32
+const BATCH_OPEN_EXISTING: u32 = 3u32
+const BATCH_ERROR_SUCCESS: i32 = 0i32
+const BATCH_ERROR_ALREADY_EXISTS: i32 = 183i32
+const BATCH_CSTR_EQUAL: i32 = 2i32
+
+const BATCH_ERR_INVALID_NAME: str = "The name pattern doesn't make a valid file name"
+const BATCH_ERR_NO_FREE_NAME: str = "Couldn't find a free file name"
+const BATCH_ERR_CANT_MAKE_FOLDER: str = "Can't create the output folder"
+const BATCH_ERR_CANT_WRITE: str = "Can't write this file"
+const BATCH_ERR_CANT_RENAME: str = "Can't rename this file"
+const BATCH_ERR_CANT_FINISH_RENAME: str = "Couldn't finish renaming this file"
+const BATCH_ERR_CANT_PUT_BACK: str = "Couldn't put this file back"
+const BATCH_ERR_CANCELLED: str = "Cancelled"
+const BATCH_ERR_BAD_SIZE: str = "The new size must be more than zero"
+const BATCH_ERR_SIZE_TOO_LARGE: str = "The new size is too large"
+
+// WM_APP + 20 / 21, matching the original dialog worker notifications.
+const BATCH_WM_PROGRESS: u32 = 0x8014u32
+const BATCH_WM_WORKER_DONE: u32 = 0x8015u32
+const BATCH_WAIT_INFINITE: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum BatchSize { Keep, LongestSide, Percent }
+
+@derive(Copy, Eq, Show)
+pub enum BatchClash { Number, Skip, Replace }
+
+pub struct BatchOptions {
+    pub rename_only: bool = false
+    pub folder: str = ""
+    pub pattern: str = "{name}"
+    pub first_number: u32 = 1u32
+    pub keep_format: bool = true
+    pub format: u32 = BATCH_FORMAT_JPEG
+    pub quality: u32 = 100u32
+    pub size: BatchSize = BatchSize.Keep
+    pub amount: u32 = 0u32
+    pub enlarge: bool = false
+    pub clash: BatchClash = BatchClash.Number
+}
+
+pub struct BatchResult {
+    pub from: str = ""
+    pub to: str = ""
+    pub skipped: bool = false
+    pub error: str = ""
+}
+
+// Shared between the UI thread and the conversion worker. `cancel` is set by Cancel/Close;
+// `results` is filled by the worker before it posts BATCH_WM_WORKER_DONE.
+pub struct BatchShared {
+    pub cancel: std.sync.Atomic<bool>
+    pub results: Vec<BatchResult>
+}
+
+// Handed to the worker thread through its LPARAM; the worker takes ownership immediately.
+pub struct BatchWork {
+    pub hwnd: u64
+    pub shared: u64
+    pub files: Vec<str>
+    pub options: BatchOptions
+}
+
+// Work-stealing counter and progress counter shared by the conversion workers.
+pub struct BatchPool {
+    pub next: std.sync.Atomic<u64>
+    pub finished: std.sync.Atomic<u64>
+}
+
+pub struct BatchPair {
+    pub slot: u64
+    pub result: BatchResult
+}
+
+// One conversion worker's share of the plan. Shared so the worker thread can borrow it;
+// only that worker touches it until the launching thread joins and takes the results.
+pub struct BatchPart {
+    pub hwnd: u64
+    pub shared: u64
+    pub pool: u64
+    pub files: Vec<str>
+    pub options: BatchOptions
+    pub work: Vec<u64>
+    pub targets: Vec<str>
+    pub results: Vec<BatchPair>
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchFileTime {
+    pub low: u32 = 0u32
+    pub high: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchSystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+// WIN32_FILE_ATTRIBUTE_DATA, 36 bytes.
+@repr(C) @derive(Copy)
+pub struct BatchFileAttributeData {
+    pub attributes: u32 = 0u32
+    pub creation_low: u32 = 0u32
+    pub creation_high: u32 = 0u32
+    pub access_low: u32 = 0u32
+    pub access_high: u32 = 0u32
+    pub write_low: u32 = 0u32
+    pub write_high: u32 = 0u32
+    pub size_high: u32 = 0u32
+    pub size_low: u32 = 0u32
+}
+
+priv struct BatchTargetFormat {
+    format: u32,
+    extension: str,
+}
+
+priv struct BatchResize {
+    w: u32,
+    h: u32,
+    edit: bool,
+    error: str,
+}
+
+pub extern service Batch {
+    // Paths, files and safe rename.
+    fn get_full_path_name_w(@ptr path: [u16], length: u32, @ptr mut buf: [u16], file_part: u64) -> u32 =
+        "GetFullPathNameW"
+    fn get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn get_file_attributes_ex_w(@ptr path: [u16], level: i32, mut data: BatchFileAttributeData) -> i32 =
+        "GetFileAttributesExW"
+    fn file_time_to_local_file_time(time: BatchFileTime, mut local: BatchFileTime) -> i32 =
+        "FileTimeToLocalFileTime"
+    fn file_time_to_system_time(time: BatchFileTime, mut system: BatchSystemTime) -> i32 =
+        "FileTimeToSystemTime"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn move_file_ex_w(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn compare_string_ordinal(@ptr a: [u16], len_a: i32, @ptr b: [u16], len_b: i32, ignore_case: i32) -> i32 =
+        "CompareStringOrdinal"
+    fn char_lower_buff_w(@ptr mut buf: [u16], length: u32) -> u32 = "CharLowerBuffW"
+    fn lcmap_string_ex(@ptr locale: [u16], flags: u32, @ptr src: [u16], cch_src: i32, @ptr mut dst: [u16],
+                       cch_dst: i32, version: u64, reserved: u64, sort_handle: u64) -> i32 = "LCMapStringEx"
+    fn sh_create_directory_ex_w(owner: u64, @ptr path: [u16], security: u64) -> i32 = "SHCreateDirectoryExW"
+    fn create_file_w(@ptr path: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32,
+                     template: u64) -> u64 = "CreateFileW"
+    fn set_file_time(file: u64, creation: u64, access: u64, write: BatchFileTime) -> i32 = "SetFileTime"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+
+    // Threads and messages.
+    fn create_thread(attrs: u64, stack: u64, start: u64, param: u64, flags: u32, thread_id: u64) -> u64 =
+        "CreateThread"
+    fn wait_for_single_object(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn post_message_w(hwnd: u64, message: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn sleep(ms: u32) = "Sleep"
+    fn get_active_processor_count(group: u32) -> u32 = "GetActiveProcessorCount"
+
+    // Dialog, controls, fonts and shell.
+    fn get_module_handle_w(name: u64) -> u64 = "GetModuleHandleW"
+    fn dialog_box_indirect_param_w(instance: u64, @ptr template: [u8], owner: u64, proc: u64, param: i64) -> i64 =
+        "DialogBoxIndirectParamW"
+    fn end_dialog(hwnd: u64, result: i64) -> i32 = "EndDialog"
+    fn get_dlg_item(hwnd: u64, id: i64) -> u64 = "GetDlgItem"
+    fn send_message_w(hwnd: u64, message: u32, wp: u64, lp: i64) -> i64 = "SendMessageW"
+    fn send_message_struct(hwnd: u64, message: u32, wp: u64, mut item: BatchLvItem) -> i64 = "SendMessageW"
+    fn send_message_column(hwnd: u64, message: u32, wp: u64, mut column: BatchLvColumn) -> i64 = "SendMessageW"
+    fn send_dlg_item_message_w(hwnd: u64, id: i64, message: u32, wp: u64, lp: i64) -> i64 = "SendDlgItemMessageW"
+    fn send_dlg_item_message_ptr(hwnd: u64, id: i64, message: u32, wp: u64, @ptr text: [u16]) -> i64 =
+        "SendDlgItemMessageW"
+    fn set_dlg_item_text_w(hwnd: u64, id: i64, @ptr text: [u16]) -> i32 = "SetDlgItemTextW"
+    fn get_window_text_length_w(hwnd: u64) -> i32 = "GetWindowTextLengthW"
+    fn get_window_text_w(hwnd: u64, @ptr mut buf: [u16], cap: i32) -> i32 = "GetWindowTextW"
+    fn show_window(hwnd: u64, command: i32) -> i32 = "ShowWindow"
+    fn enable_window(hwnd: u64, enable: i32) -> i32 = "EnableWindow"
+    fn is_dlg_button_checked(hwnd: u64, id: i64) -> u32 = "IsDlgButtonChecked"
+    fn check_dlg_button(hwnd: u64, id: i64, check: u32) -> i32 = "CheckDlgButton"
+    fn set_focus(hwnd: u64) -> u64 = "SetFocus"
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32 = "MoveWindow"
+    fn get_window_long_ptr_w(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+    fn set_window_long_ptr_w(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrW"
+    fn adjust_window_rect_ex_for_dpi(mut rect: BatchRect, style: u32, menu: i32, ex_style: u32, dpi: u32) -> i32 =
+        "AdjustWindowRectExForDpi"
+    fn get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn get_dpi_for_system() -> u32 = "GetDpiForSystem"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn get_window_rect(hwnd: u64, mut rect: BatchRect) -> i32 = "GetWindowRect"
+    fn monitor_from_rect(rect: BatchRect, flags: u32) -> u64 = "MonitorFromRect"
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn get_monitor_info_w(monitor: u64, mut info: BatchMonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn get_system_metrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn is_rect_empty(rect: BatchRect) -> i32 = "IsRectEmpty"
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn invalidate_rect(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn message_box_w(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], kind: u32) -> i32 = "MessageBoxW"
+    fn system_parameters_info_w(action: u32, param: u32, mut data: BatchNonClientMetrics, ini: u32) -> i32 =
+        "SystemParametersInfoW"
+    fn system_parameters_info_for_dpi(action: u32, param: u32, mut data: BatchNonClientMetrics, ini: u32, dpi: u32) -> i32 =
+        "SystemParametersInfoForDpi"
+    fn mul_div(a: i32, b: i32, c: i32) -> i32 = "MulDiv"
+    fn drag_accept_files(hwnd: u64, accept: i32) = "DragAcceptFiles"
+    fn drag_query_file_w(drop: u64, index: u32, @ptr path: Option<[u16]>, cap: u32) -> u32 = "DragQueryFileW"
+    fn drag_finish(drop: u64) = "DragFinish"
+    fn shell_execute_w(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 =
+        "ShellExecuteW"
+
+    // Fonts (gdi32).
+    fn create_font_indirect_w(font: BatchLogFont) -> u64 = "CreateFontIndirectW"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+
+    // Registry (advapi32).
+    fn reg_open_key_ex_w(hkey: u64, @ptr subkey: [u16], options: u32, sam: u32, mut result: u64) -> i32 =
+        "RegOpenKeyExW"
+    fn reg_create_key_ex_w(hkey: u64, @ptr subkey: [u16], reserved: u32, class_name: u64, options: u32, sam: u32,
+                           security: u64, mut result: u64, disposition: u64) -> i32 =
+        "RegCreateKeyExW"
+    fn reg_query_value_ex_w(hkey: u64, @ptr name: [u16], reserved: u64, mut kind: u32,
+                            @ptr data: Option<[u8]>, mut size: u32) -> i32 = "RegQueryValueExW"
+    fn reg_query_dword(hkey: u64, @ptr name: [u16], reserved: u64, mut kind: u32, mut value: u32,
+                       mut size: u32) -> i32 = "RegQueryValueExW"
+    fn reg_query_wide(hkey: u64, @ptr name: [u16], reserved: u64, mut kind: u32,
+                      @ptr mut data: [u16], mut size: u32) -> i32 = "RegQueryValueExW"
+    fn reg_set_value_ex_w(hkey: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8],
+                          size: u32) -> i32 = "RegSetValueExW"
+    fn reg_set_wide(hkey: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u16], size: u32) -> i32 =
+        "RegSetValueExW"
+    fn reg_close_key(hkey: u64) -> i32 = "RegCloseKey"
+
+    // Shell pickers (COM through vtable slots, matching files.blood).
+    fn co_initialize_ex(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    fn co_uninitialize() = "CoUninitialize"
+    fn co_create_instance(@ptr clsid: [u32], outer: u64, ctx: u32, @ptr iid: [u32], mut ppv: u64) -> i32 =
+        "CoCreateInstance"
+    fn co_task_mem_free(ptr: u64) = "CoTaskMemFree"
+    fn sh_create_item_from_parsing_name(@ptr path: [u16], bind: u64, @ptr riid: [u32], mut item: u64) -> i32 =
+        "SHCreateItemFromParsingName"
+    fn lstrcat_w(@ptr mut dst: [u16], @ptr src: [u16]) -> u64 = "lstrcatW"
+
+    @indirect fn com_release(fp: u64, that: u64) -> u32
+    @indirect fn com_show(fp: u64, that: u64, owner: u64) -> i32
+    @indirect fn com_get_options(fp: u64, that: u64, mut options: u32) -> i32
+    @indirect fn com_set_options(fp: u64, that: u64, options: u32) -> i32
+    @indirect fn com_set_file_types(fp: u64, that: u64, count: u32, specs: u64) -> i32
+    @indirect fn com_get_result(fp: u64, that: u64, mut item: u64) -> i32
+    @indirect fn com_get_results(fp: u64, that: u64, mut array: u64) -> i32
+    @indirect fn com_get_display_name(fp: u64, that: u64, sigdn: u32, mut name: u64) -> i32
+    @indirect fn com_set_folder(fp: u64, that: u64, item: u64) -> i32
+    @indirect fn com_array_get_count(fp: u64, that: u64, mut count: u32) -> i32
+    @indirect fn com_array_get_item_at(fp: u64, that: u64, index: u32, mut item: u64) -> i32
+
+    @c_symbol("coverslip_batch_dialog_proc")
+    fn dialog_proc_sym() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("coverslip_batch_worker")
+    fn worker_proc_sym() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("coverslip_batch_part")
+    fn part_proc_sym() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchMonitorInfo {
+    pub cb_size: u32 = 40u32
+    pub mon_left: i32 = 0i32
+    pub mon_top: i32 = 0i32
+    pub mon_right: i32 = 0i32
+    pub mon_bottom: i32 = 0i32
+    pub work_left: i32 = 0i32
+    pub work_top: i32 = 0i32
+    pub work_right: i32 = 0i32
+    pub work_bottom: i32 = 0i32
+    pub flags: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchLogFont {
+    pub height: i32 = 0i32
+    pub width: i32 = 0i32
+    pub escapement: i32 = 0i32
+    pub orientation: i32 = 0i32
+    pub weight: i32 = 0i32
+    pub italic: u8 = 0u8
+    pub underline: u8 = 0u8
+    pub strike_out: u8 = 0u8
+    pub char_set: u8 = 0u8
+    pub out_precision: u8 = 0u8
+    pub clip_precision: u8 = 0u8
+    pub quality: u8 = 0u8
+    pub pitch_and_family: u8 = 0u8
+    pub face_name: [u16; 32] = [0u16; 32]
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchNonClientMetrics {
+    pub cb_size: u32 = 0u32
+    pub border_width: i32 = 0i32
+    pub scroll_width: i32 = 0i32
+    pub scroll_height: i32 = 0i32
+    pub caption_width: i32 = 0i32
+    pub caption_height: i32 = 0i32
+    pub caption_font: BatchLogFont = BatchLogFont {}
+    pub sm_caption_width: i32 = 0i32
+    pub sm_caption_height: i32 = 0i32
+    pub sm_caption_font: BatchLogFont = BatchLogFont {}
+    pub menu_width: i32 = 0i32
+    pub menu_height: i32 = 0i32
+    pub menu_font: BatchLogFont = BatchLogFont {}
+    pub status_font: BatchLogFont = BatchLogFont {}
+    pub message_font: BatchLogFont = BatchLogFont {}
+    pub padded_border_width: i32 = 0i32
+}
+
+// LVITEMW (88 bytes): passed by pointer through SendMessageW for list-view operations.
+@repr(C) @derive(Copy)
+pub struct BatchLvItem {
+    pub mask: u32 = 0u32
+    pub i_item: i32 = 0i32
+    pub i_sub_item: i32 = 0i32
+    pub state: u32 = 0u32
+    pub state_mask: u32 = 0u32
+    pub pad0: u32 = 0u32
+    pub text: u64 = 0u64
+    pub text_max: i32 = 0i32
+    pub i_image: i32 = 0i32
+    pub l_param: i64 = 0i64
+    pub i_indent: i32 = 0i32
+    pub i_group_id: i32 = 0i32
+    pub columns: u32 = 0u32
+    pub pad1: u32 = 0u32
+    pub columns_ptr: u64 = 0u64
+    pub column_formats: u64 = 0u64
+    pub i_group: i32 = 0i32
+    pub pad2: i32 = 0i32
+}
+
+// LVCOLUMNW (56 bytes).
+@repr(C) @derive(Copy)
+pub struct BatchLvColumn {
+    pub mask: u32 = 0u32
+    pub format: i32 = 0i32
+    pub cx: i32 = 0i32
+    pub text: u64 = 0u64
+    pub text_max: i32 = 0i32
+    pub sub_item: i32 = 0i32
+    pub image: i32 = 0i32
+    pub order: i32 = 0i32
+    pub min_width: i32 = 0i32
+    pub default_width: i32 = 0i32
+    pub width: u32 = 0u32
+    pub pad0: i32 = 0i32
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchNmHdr {
+    pub hwnd_from: u64 = 0u64
+    pub id_from: u64 = 0u64
+    pub code: u32 = 0u32
+    pub code_pad: u32 = 0u32
+}
+
+// NMLVDISPINFOW prefix: NMHDR then LVITEMW; only the fields used for dispinfo are read.
+@repr(C) @derive(Copy)
+pub struct BatchDispInfo {
+    pub hwnd_from: u64 = 0u64
+    pub id_from: u64 = 0u64
+    pub code: u32 = 0u32
+    pub code_pad: u32 = 0u32
+    pub mask: u32 = 0u32
+    pub i_item: i32 = 0i32
+    pub i_sub_item: i32 = 0i32
+    pub state: u32 = 0u32
+    pub state_mask: u32 = 0u32
+    pub item_pad: u32 = 0u32
+    pub text_ptr: u64 = 0u64
+    pub text_max: i32 = 0i32
+}
+
+priv fn batch_keep<T>(_v: T) {}
+
+priv fn batch_copy_files(files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(files.len())
+    for path in files {
+        out.push(path.clone())
+    }
+    out
+}
+
+priv fn batch_copy_options(options: BatchOptions) -> BatchOptions {
+    BatchOptions {
+        rename_only: options.rename_only,
+        folder: options.folder.clone(),
+        pattern: options.pattern.clone(),
+        first_number: options.first_number,
+        keep_format: options.keep_format,
+        format: options.format,
+        quality: options.quality,
+        size: options.size,
+        amount: options.amount,
+        enlarge: options.enlarge,
+        clash: options.clash,
+    }
+}
+
+priv fn batch_pool_next(handle: u64, total: u64) -> Option<u64> needs { Batch } {
+    loop {
+        let state = std.hot.try_with_box_mut<BatchPool, Option<u64>>(handle) { mut pool =>
+            let slot = pool.next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if slot < total { Option<u64>.Some(slot) } else { Option<u64>.None }
+        }
+        if state is .Some(value) { return value }
+        Batch.sleep(0u32)
+    }
+}
+
+priv fn batch_pool_finished_add(handle: u64) -> u64 needs { Batch } {
+    loop {
+        let state = std.hot.try_with_box_mut<BatchPool, u64>(handle) { mut pool =>
+            pool.finished.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+        }
+        if state is .Some(value) { return value }
+        Batch.sleep(0u32)
+    }
+}
+
+priv fn batch_num_text(value: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, value)
+    out
+}
+
+priv fn batch_pad_number(value: u64, width: u64) -> str {
+    let digits = batch_num_text(value)
+    let out = ""
+    let zeros = if width > digits.len() { width - digits.len() } else { 0u64 }
+    let i = 0u64
+    while i < zeros {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn batch_ascii_lower_char(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn batch_ascii_lower(text: str) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    let i = 0u64
+    while i < text.len() {
+        bytes.push(batch_ascii_lower_char(text.byte(i)))
+        i += 1u64
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn batch_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if batch_ascii_lower_char(a.byte(i)) != batch_ascii_lower_char(b.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn batch_same_ci(a: str, b: str) -> bool needs { Batch } {
+    let wa = wire.wide(a)
+    let wb = wire.wide(b)
+    Batch.compare_string_ordinal(wa.view_of(), (wa.len() - 1u64).to_i32(), wb.view_of(),
+                                 (wb.len() - 1u64).to_i32(), 1i32) == BATCH_CSTR_EQUAL
+}
+
+// Case-insensitive key for path sets, matching CompareStringOrdinal's simple invariant uppercase.
+priv fn batch_fold_key(path: str) -> str needs { Batch } {
+    let buf = wire.wide(path)
+    let len = buf.len() - 1u64
+    if len == 0u64 { return "" }
+    let locale = wire.wide("en-US")
+    let upper: Vec<u16> = Vec.filled<u16>(len + 2u64, 0u16)
+    let _ = Batch.lcmap_string_ex(locale.view_of(), 0x00000200u32, buf.view_of(), len.to_i32(),
+                                  mut upper.view_of_mut(), (len + 2u64).to_i32(), 0u64, 0u64, 0u64)
+    if upper[0u64] == 0u16 {
+        let _ = Batch.char_lower_buff_w(mut buf.view_of_mut(), len.to_u32())
+        return wire.text(buf.view_of())
+    }
+    wire.text(upper.view_of())
+}
+
+priv fn batch_full_path(path: str) -> str needs { Batch } {
+    if path.is_empty() { return "" }
+    let wide = wire.wide(path)
+    let dummy: Vec<u16> = Vec.filled<u16>(1u64, 0u16)
+    let length = Batch.get_full_path_name_w(wide.view_of(), 0u32, mut dummy.view_of_mut(), 0u64)
+    if length == 0u32 { return path.clone() }
+    let result: Vec<u16> = Vec.filled<u16>(length.to_u64(), 0u16)
+    let written = Batch.get_full_path_name_w(wide.view_of(), length, mut result.view_of_mut(), 0u64)
+    if written == 0u32 || written >= length { return path.clone() }
+    wire.text(result.view_of())
+}
+
+priv fn batch_attributes(path: str) -> u32 needs { Batch } {
+    let wide = wire.wide(path)
+    Batch.get_file_attributes_w(wide.view_of())
+}
+
+priv fn batch_path_exists(path: str) -> bool needs { Batch } {
+    batch_attributes(path) != BATCH_INVALID_ATTRIBUTES
+}
+
+priv fn batch_path_is_directory(path: str) -> bool needs { Batch } {
+    let attributes = batch_attributes(path)
+    attributes != BATCH_INVALID_ATTRIBUTES && (attributes & BATCH_DIRECTORY_ATTRIBUTE) != 0u32
+}
+
+priv fn batch_last_separator(path: str) -> i64 {
+    let found = -1i64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { found = i.to_i64() }
+        i += 1u64
+    }
+    found
+}
+
+priv fn batch_folder_of(path: str) -> str {
+    let slash = batch_last_separator(path)
+    if slash < 0i64 { "" } else { path[0u64..(slash.to_u64() + 1u64)].clone() }
+}
+
+priv fn batch_join_folder(folder: str, name: str) -> str {
+    if folder.is_empty() { return name.clone() }
+    let last = folder.byte(folder.len() - 1u64)
+    if last == 92u8 || last == 47u8 { return std.text.concat(folder, name) }
+    let tail = std.text.concat(folder, "\\")
+    std.text.concat(tail, name)
+}
+
+priv fn batch_split_file_name(path: str) -> (str, str) {
+    let slash = batch_last_separator(path)
+    let start = if slash < 0i64 { 0u64 } else { slash.to_u64() + 1u64 }
+    let dot = -1i64
+    let i = start
+    while i < path.len() {
+        if path.byte(i) == 46u8 { dot = i.to_i64() }
+        i += 1u64
+    }
+    if dot >= 0i64 && dot.to_u64() > start {
+        let at = dot.to_u64()
+        return (path[start..at].clone(), path[at..].clone())
+    }
+    (path[start..].clone(), "")
+}
+
+priv fn batch_file_date(path: str) -> str needs { Batch } {
+    if path.is_empty() { return "" }
+    let wide = wire.wide(path)
+    let info = BatchFileAttributeData {}
+    if Batch.get_file_attributes_ex_w(wide.view_of(), 0i32, mut info) == 0i32 { return "" }
+    let modified = BatchFileTime { low: info.write_low, high: info.write_high }
+    let local = BatchFileTime {}
+    if Batch.file_time_to_local_file_time(modified, mut local) == 0i32 { return "" }
+    let time = BatchSystemTime {}
+    if Batch.file_time_to_system_time(local, mut time) == 0i32 { return "" }
+    let out = batch_pad_number(time.year.to_u64(), 4u64)
+    out.push("-")
+    out.push(batch_pad_number(time.month.to_u64(), 2u64))
+    out.push("-")
+    out.push(batch_pad_number(time.day.to_u64(), 2u64))
+    out
+}
+
+priv fn batch_reserved_name(name: str) -> bool {
+    let end = 0u64
+    while end < name.len() && name.byte(end) != 46u8 { end += 1u64 }
+    while end > 0u64 && name.byte(end - 1u64) == 32u8 { end -= 1u64 }
+    let first = name[0u64..end]
+    if batch_eq_ascii_ci(first, "CON") || batch_eq_ascii_ci(first, "PRN") || batch_eq_ascii_ci(first, "AUX") ||
+       batch_eq_ascii_ci(first, "NUL") || batch_eq_ascii_ci(first, "CONIN$") ||
+       batch_eq_ascii_ci(first, "CONOUT$") {
+        return true
+    }
+    if first.len() == 4u64 {
+        let head = first[0u64..3u64]
+        let tail = first.byte(3u64)
+        if (batch_eq_ascii_ci(head, "COM") || batch_eq_ascii_ci(head, "LPT")) && tail >= 49u8 && tail <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn batch_invalid_characters(name: str) -> bool {
+    let i = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        if b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 ||
+           b == 63u8 || b == 42u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn batch_saveable_format(extension: str) -> u32 {
+    if extension.is_empty() { return 0u32 }
+    let lower = batch_ascii_lower(extension)
+    if lower == ".jpg" || lower == ".jpeg" { return BATCH_FORMAT_JPEG }
+    if lower == ".png" { return BATCH_FORMAT_PNG }
+    if lower == ".webp" { return BATCH_FORMAT_WEBP }
+    if lower == ".tif" || lower == ".tiff" { return BATCH_FORMAT_TIFF }
+    if lower == ".bmp" { return BATCH_FORMAT_BMP }
+    0u32
+}
+
+priv fn batch_default_extension(format: u32) -> str {
+    if format == BATCH_FORMAT_JPEG { ".jpg" }
+    else if format == BATCH_FORMAT_PNG { ".png" }
+    else if format == BATCH_FORMAT_WEBP { ".webp" }
+    else if format == BATCH_FORMAT_TIFF { ".tif" }
+    else if format == BATCH_FORMAT_BMP { ".bmp" }
+    else { ".jpg" }
+}
+
+priv fn batch_target_format(extension: str, options: BatchOptions) -> BatchTargetFormat {
+    if options.keep_format && !extension.is_empty() {
+        let known = batch_saveable_format(extension)
+        if known != 0u32 { return BatchTargetFormat { format: known, extension: extension.clone() } }
+    }
+    BatchTargetFormat { format: options.format, extension: batch_default_extension(options.format) }
+}
+
+priv fn batch_name_units(name: str) -> u64 {
+    let wide = wire.wide(name)
+    wide.len() - 1u64
+}
+
+pub fn batch_name(path: str, options: BatchOptions, index: u32) -> str needs { Batch } {
+    let split = batch_split_file_name(path)
+    let source_stem = split.0
+    let source_extension = split.1
+
+    let parts: Vec<str> = []
+    let pattern = options.pattern
+    let date = ""
+    let have_date = false
+    let at = 0u64
+    while at < pattern.len() {
+        let b = pattern.byte(at)
+        if b == 125u8 { return "" }
+        if b != 123u8 {
+            let start = at
+            while at < pattern.len() {
+                let c = pattern.byte(at)
+                if c == 123u8 || c == 125u8 { break }
+                at += 1u64
+            }
+            parts.push(pattern[start..at].clone())
+            continue
+        }
+        let close = -1i64
+        let k = at + 1u64
+        while k < pattern.len() {
+            if pattern.byte(k) == 125u8 {
+                close = k.to_i64()
+                break
+            }
+            k += 1u64
+        }
+        if close < 0i64 { return "" }
+        let token = pattern[(at + 1u64)..close.to_u64()]
+        if token == "name" {
+            parts.push(source_stem.clone())
+        } else if token == "n" {
+            parts.push(batch_num_text(options.first_number.to_u64() + index.to_u64()))
+        } else if token == "date" {
+            if !have_date {
+                date = batch_file_date(path)
+                have_date = true
+            }
+            if date.is_empty() { return "" }
+            parts.push(date.clone())
+        } else if token.len() >= 3u64 && token.starts_with("n:") {
+            let digits = token[2u64..]
+            let width = 0u64
+            let j = 0u64
+            let ok = true
+            while j < digits.len() {
+                let digit = digits.byte(j)
+                if digit < 48u8 || digit > 57u8 {
+                    ok = false
+                    break
+                }
+                width = width * 10u64 + (digit - 48u8).to_u64()
+                if width > 255u64 {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if !ok || width == 0u64 { return "" }
+            parts.push(batch_pad_number(options.first_number.to_u64() + index.to_u64(), width))
+        } else {
+            return ""
+        }
+        at = close.to_u64() + 1u64
+    }
+
+    let base = std.text.join(parts, "")
+    if base.is_empty() { return "" }
+    let last = base.byte(base.len() - 1u64)
+    if last == 46u8 || last == 32u8 || batch_reserved_name(base) || batch_invalid_characters(base) { return "" }
+
+    let extension = if options.rename_only { source_extension } else {
+        batch_target_format(source_extension, options).extension
+    }
+    let name = std.text.concat(base, extension)
+    if batch_name_units(name) > 255u64 { return "" }
+    name
+}
+
+priv fn batch_description(status: u32) -> str {
+    if status == BATCH_STATUS_IO { "Can't read this file" }
+    else if status == BATCH_STATUS_MALFORMED { "This image is damaged" }
+    else if status == BATCH_STATUS_TOO_LARGE { "This image is too large" }
+    else if status == BATCH_STATUS_CRASHED { "The decoder stopped on this file" }
+    else { "This format isn't supported" }
+}
+
+priv fn batch_description_save(status: u32) -> str {
+    if status == BATCH_STATUS_IO { BATCH_ERR_CANT_WRITE } else { batch_description(status) }
+}
+
+priv fn batch_ensure_folder(folder: str) -> bool needs { Batch } {
+    if folder.is_empty() { return true }
+    let attributes = batch_attributes(folder)
+    if attributes != BATCH_INVALID_ATTRIBUTES {
+        return (attributes & BATCH_DIRECTORY_ATTRIBUTE) != 0u32
+    }
+    let wide = wire.wide(folder)
+    let result = Batch.sh_create_directory_ex_w(0u64, wide.view_of(), 0u64)
+    result == BATCH_ERROR_SUCCESS || result == BATCH_ERROR_ALREADY_EXISTS
+}
+
+priv fn batch_copy_modified_time(path: str, modified: BatchFileTime) needs { Batch } {
+    let wide = wire.wide(path)
+    let file = Batch.create_file_w(wide.view_of(), BATCH_FILE_WRITE_ATTRIBUTES, BATCH_SHARE_ALL, 0u64,
+                                   BATCH_OPEN_EXISTING, BATCH_FILE_ATTRIBUTE_NORMAL, 0u64)
+    if file != BATCH_INVALID_HANDLE {
+        let _ = Batch.set_file_time(file, 0u64, 0u64, modified)
+        let _ = Batch.close_handle(file)
+    }
+}
+
+priv fn batch_resize_target(options: BatchOptions, width: u32, height: u32) -> BatchResize {
+    if options.size == BatchSize.Keep {
+        return BatchResize { w: width, h: height, edit: false, error: "" }
+    }
+    if options.amount == 0u32 {
+        return BatchResize { w: width, h: height, edit: false, error: BATCH_ERR_BAD_SIZE }
+    }
+    let out_w = width
+    let out_h = height
+    if options.size == BatchSize.LongestSide {
+        let longest = std.num.max(width, height)
+        if options.amount > longest && !options.enlarge {
+            return BatchResize { w: width, h: height, edit: false, error: "" }
+        }
+        if options.amount == longest {
+            return BatchResize { w: width, h: height, edit: false, error: "" }
+        }
+        if options.amount > BATCH_MAX_EDIT_SIDE {
+            return BatchResize { w: width, h: height, edit: false, error: BATCH_ERR_SIZE_TOO_LARGE }
+        }
+        if width >= height {
+            out_w = options.amount
+            let scaled = (height.to_u64() * options.amount.to_u64() + longest.to_u64() / 2u64) /
+                         longest.to_u64()
+            out_h = std.num.max(1u32, scaled.to_u32())
+        } else {
+            out_h = options.amount
+            let scaled = (width.to_u64() * options.amount.to_u64() + longest.to_u64() / 2u64) /
+                         longest.to_u64()
+            out_w = std.num.max(1u32, scaled.to_u32())
+        }
+    } else {
+        let scaled_w = (width.to_u64() * options.amount.to_u64() + 50u64) / 100u64
+        let scaled_h = (height.to_u64() * options.amount.to_u64() + 50u64) / 100u64
+        if scaled_w > BATCH_MAX_EDIT_SIDE.to_u64() || scaled_h > BATCH_MAX_EDIT_SIDE.to_u64() {
+            return BatchResize { w: width, h: height, edit: false, error: BATCH_ERR_SIZE_TOO_LARGE }
+        }
+        out_w = std.num.max(1u32, scaled_w.to_u32())
+        out_h = std.num.max(1u32, scaled_h.to_u32())
+    }
+    if out_w > BATCH_MAX_EDIT_SIDE || out_h > BATCH_MAX_EDIT_SIDE {
+        return BatchResize { w: width, h: height, edit: false, error: BATCH_ERR_SIZE_TOO_LARGE }
+    }
+    BatchResize { w: out_w, h: out_h, edit: out_w != width || out_h != height, error: "" }
+}
+
+priv fn batch_cancelled(shared_handle: u64) -> bool needs { Batch } {
+    if shared_handle == 0u64 { return false }
+    let tries = 0u32
+    while tries < 1000u32 {
+        let state = std.hot.try_with_box<BatchShared, Option<bool>>(shared_handle) { box =>
+            Option<bool>.Some(box.cancel.load(std.sync.Ordering.Acquire))
+        }
+        if state is .Some(value) {
+            if value is .Some(flag) { return flag }
+        }
+        tries += 1u32
+        if tries < 1000u32 { Batch.sleep(0u32) }
+    }
+    false
+}
+
+priv fn batch_post_progress(hwnd: u64, finished: u64) needs { Batch } {
+    if hwnd != 0u64 {
+        let _ = Batch.post_message_w(hwnd, BATCH_WM_PROGRESS, 0u64, finished.to_i64())
+    }
+}
+
+priv fn batch_convert_file(mut decoder: Decoder, path: str, to: str, options: BatchOptions,
+                           shared_handle: u64) -> BatchResult needs { Batch, Client, Files, std.Unsafe } {
+    let result = BatchResult { from: path.clone(), to: to.clone() }
+    if batch_cancelled(shared_handle) {
+        result.to = ""
+        result.error = BATCH_ERR_CANCELLED
+        return result
+    }
+    let wide = wire.wide(path)
+    let info = BatchFileAttributeData {}
+    let have_info = Batch.get_file_attributes_ex_w(wide.view_of(), 0i32, mut info) != 0i32
+
+    let opened = dec_open(mut decoder, path)
+    if opened.status != BATCH_STATUS_OK {
+        result.to = ""
+        result.error = batch_description(opened.status)
+        return result
+    }
+    let resized = batch_resize_target(options, opened.width, opened.height)
+    if !resized.error.is_empty() {
+        result.to = ""
+        result.error = resized.error.clone()
+        return result
+    }
+    let source = wire.Region { x: 0u32, y: 0u32, w: opened.width, h: opened.height }
+    if resized.edit {
+        if batch_cancelled(shared_handle) {
+            result.to = ""
+            result.error = BATCH_ERR_CANCELLED
+            return result
+        }
+        let edit = wire.resized(wire.unedited(opened.width, opened.height), resized.w, resized.h)
+        let edited = dec_edit(mut decoder, edit)
+        if edited.status != BATCH_STATUS_OK {
+            result.to = ""
+            result.error = batch_description(edited.status)
+            return result
+        }
+        source = wire.Region { x: 0u32, y: 0u32, w: resized.w, h: resized.h }
+    }
+    if batch_cancelled(shared_handle) {
+        result.to = ""
+        result.error = BATCH_ERR_CANCELLED
+        return result
+    }
+
+    let split = batch_split_file_name(path)
+    let target = batch_target_format(split.1, options)
+    let quality = std.num.clamp(options.quality, 1u32, 100u32)
+    let out = new_output(result.to)
+    if out.file == 0u64 {
+        result.to = ""
+        result.error = BATCH_ERR_CANT_WRITE
+        return result
+    }
+    let saved = dec_save(mut decoder, out.file, source, target.format, quality)
+    let written = finish_output(out, result.to, saved.status == BATCH_STATUS_OK)
+    if !written {
+        result.to = ""
+        result.error = if saved.status == BATCH_STATUS_OK {
+            BATCH_ERR_CANT_WRITE
+        } else {
+            batch_description_save(saved.status)
+        }
+        return result
+    }
+    if have_info {
+        batch_copy_modified_time(result.to, BatchFileTime { low: info.write_low, high: info.write_high })
+    }
+    result
+}
+
+priv fn batch_numbered_name(base: str, folder: str, sources: Set<str>, assigned: Set<str>) -> str
+    needs { Batch } {
+    let split = batch_split_file_name(base)
+    let stem = split.0
+    let extension = split.1
+    let number = 2u64
+    while number < 100000u64 {
+        let middle = std.text.concat(" (", batch_num_text(number))
+        let candidate = std.text.concat(std.text.concat(stem, middle), std.text.concat(")", extension))
+        if batch_name_units(candidate) > 255u64 { return "" }
+        let full = batch_full_path(batch_join_folder(folder, candidate))
+        let key = batch_fold_key(full)
+        if !sources.contains(key) && !assigned.contains(key) && !batch_path_exists(full) {
+            return candidate
+        }
+        number += 1u64
+    }
+    ""
+}
+
+priv fn batch_run_convert(files: Vec<str>, options: BatchOptions, shared_handle: u64,
+                          hwnd: u64) -> Vec<BatchResult> needs { Batch, Client, Files, std.Unsafe } {
+    let count = files.len()
+    let results: Vec<BatchResult> = Vec.with_capacity<BatchResult>(count)
+    let i = 0u64
+    while i < count {
+        results.push(BatchResult { from: files[i].clone() })
+        i += 1u64
+    }
+
+    let sources: Set<str> = Set.new<str>()
+    for path in files {
+        sources.insert(batch_fold_key(batch_full_path(path)))
+    }
+    let assigned: Set<str> = Set.new<str>()
+    let work: Vec<u64> = []
+    i = 0u64
+    while i < count {
+        let name = batch_name(files[i], options, i.to_u32())
+        if name.is_empty() {
+            results[i].error = BATCH_ERR_INVALID_NAME
+            i += 1u64
+            continue
+        }
+        let chosen = name
+        let full = batch_full_path(batch_join_folder(options.folder, chosen))
+        let key = batch_fold_key(full)
+        let present = sources.contains(key) || assigned.contains(key) || batch_path_exists(full)
+        if present {
+            let source_or_run = sources.contains(key) || assigned.contains(key)
+            if options.clash == BatchClash.Skip {
+                results[i].skipped = true
+                i += 1u64
+                continue
+            }
+            let can_replace = options.clash == BatchClash.Replace && !source_or_run &&
+                              !batch_path_is_directory(full)
+            if !can_replace {
+                let numbered = batch_numbered_name(chosen, options.folder, sources, assigned)
+                if numbered.is_empty() {
+                    results[i].error = BATCH_ERR_NO_FREE_NAME
+                    i += 1u64
+                    continue
+                }
+                chosen = numbered
+                full = batch_full_path(batch_join_folder(options.folder, chosen))
+                key = batch_fold_key(full)
+            }
+        }
+        assigned.insert(key)
+        results[i].to = batch_join_folder(options.folder, chosen)
+        work.push(i)
+        i += 1u64
+    }
+
+    if work.is_empty() {
+        batch_post_progress(hwnd, count)
+        return results
+    }
+    if !batch_ensure_folder(options.folder) {
+        for slot in work {
+            results[slot].to = ""
+            results[slot].error = BATCH_ERR_CANT_MAKE_FOLDER
+        }
+        batch_post_progress(hwnd, count)
+        return results
+    }
+    if batch_cancelled(shared_handle) {
+        for slot in work {
+            results[slot].to = ""
+            results[slot].error = BATCH_ERR_CANCELLED
+        }
+        batch_post_progress(hwnd, count)
+        return results
+    }
+
+    let work_count = work.len()
+    let prefinished = count - work_count
+    // Planned output path for each work slot, so workers only need their own copy of the plan.
+    let targets: Vec<str> = Vec.with_capacity<str>(work_count)
+    let t = 0u64
+    while t < work_count {
+        targets.push(results[work[t]].to.clone())
+        t += 1u64
+    }
+
+    let workers = batch_conversion_workers(work_count)
+    if workers >= 2u64 {
+        let pool_result = std.hot.try_box_new_shared<BatchPool>(BatchPool {
+            next: std.sync.Atomic.new(0u64),
+            finished: std.sync.Atomic.new(prefinished),
+        })
+        let pool_handle = 0u64
+        match move pool_result {
+            .Ok(handle) => { pool_handle = handle },
+            .Err(_) => {},
+        }
+        if pool_handle != 0u64 {
+            let part_handles: Vec<u64> = []
+            let thread_handles: Vec<u64> = []
+            let proc = std.ffi.CFn.raw(Batch.part_proc_sym())
+            let w = 0u64
+            while w < workers {
+                let part = BatchPart {
+                    hwnd: hwnd,
+                    shared: shared_handle,
+                    pool: pool_handle,
+                    files: batch_copy_files(files),
+                    options: batch_copy_options(options),
+                    work: work.clone(),
+                    targets: targets.clone(),
+                    results: [],
+                }
+                let part_result = std.hot.try_box_new_shared<BatchPart>(move part)
+                match move part_result {
+                    .Ok(part_handle) => {
+                        let thread = Batch.create_thread(0u64, 0u64, proc, part_handle, 0u32, 0u64)
+                        if thread == 0u64 {
+                            let _ = std.hot.try_box_drop<BatchPart>(part_handle)
+                        } else {
+                            part_handles.push(part_handle)
+                            thread_handles.push(thread)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                w += 1u64
+            }
+            if !thread_handles.is_empty() {
+                for thread in thread_handles {
+                    let _ = Batch.wait_for_single_object(thread, BATCH_WAIT_INFINITE)
+                    let _ = Batch.close_handle(thread)
+                }
+                let _ = std.hot.try_box_drop<BatchPool>(pool_handle)
+
+                let processed: Vec<bool> = Vec.with_capacity<bool>(work_count)
+                let slot = 0u64
+                while slot < work_count {
+                    processed.push(false)
+                    slot += 1u64
+                }
+                let processed_count = 0u64
+                for part_handle in part_handles {
+                    let part = std.hot.try_box_into_inner<BatchPart>(part_handle)
+                    match move part {
+                        .Some(value) => {
+                            for pair in move value.results {
+                                let slot = pair.slot
+                                if slot < work_count && !processed[slot] {
+                                    let index = work[slot]
+                                    results[index] = pair.result
+                                    processed[slot] = true
+                                    processed_count += 1u64
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if !batch_cancelled(shared_handle) {
+                    batch_convert_remaining(files, options, shared_handle, hwnd, work, targets, mut results,
+                                            mut processed, mut processed_count, prefinished)
+                }
+                slot = 0u64
+                while slot < work_count {
+                    if !processed[slot] {
+                        let index = work[slot]
+                        results[index].to = ""
+                        results[index].error = BATCH_ERR_CANCELLED
+                    }
+                    slot += 1u64
+                }
+                if prefinished + processed_count < count {
+                    batch_post_progress(hwnd, count)
+                }
+                return results
+            }
+            let _ = std.hot.try_box_drop<BatchPool>(pool_handle)
+        }
+    }
+
+    // One processor (or a failed pool allocation): the batch worker converts files itself.
+    let processed: Vec<bool> = Vec.with_capacity<bool>(work_count)
+    let s = 0u64
+    while s < work_count {
+        processed.push(false)
+        s += 1u64
+    }
+    let processed_count = 0u64
+    batch_convert_remaining(files, options, shared_handle, hwnd, work, targets, mut results, mut processed,
+                            mut processed_count, prefinished)
+    let slot = 0u64
+    while slot < work_count {
+        if !processed[slot] {
+            let index = work[slot]
+            results[index].to = ""
+            results[index].error = BATCH_ERR_CANCELLED
+        }
+        slot += 1u64
+    }
+    if prefinished + processed_count < count {
+        batch_post_progress(hwnd, count)
+    }
+    results
+}
+
+priv fn batch_conversion_workers(work_count: u64) -> u64 needs { Batch } {
+    if work_count <= 1u64 { return 1u64 }
+    let cores = Batch.get_active_processor_count(0xFFFFu32).to_u64()
+    let half = cores / 2u64
+    let max_workers = if half < 1u64 { 1u64 } else { half }
+    std.num.min(std.num.min(max_workers, 4u64), work_count)
+}
+
+priv fn batch_convert_remaining(files: Vec<str>, options: BatchOptions, shared_handle: u64, hwnd: u64,
+                                work: Vec<u64>, targets: Vec<str>, mut results: Vec<BatchResult>,
+                                mut processed: Vec<bool>, mut processed_count: u64, prefinished: u64)
+    needs { Batch, Client, Files, std.Unsafe } {
+    let decoder = Decoder {}
+    let slot = 0u64
+    while slot < work.len() {
+        if !processed[slot] {
+            if batch_cancelled(shared_handle) { break }
+            let index = work[slot]
+            results[index] = batch_convert_file(mut decoder, files[index], targets[slot], options, shared_handle)
+            processed[slot] = true
+            processed_count += 1u64
+            batch_post_progress(hwnd, prefinished + processed_count)
+        }
+        slot += 1u64
+    }
+    dec_stop(mut decoder)
+}
+
+priv fn batch_same_flags(a: Vec<bool>, b: Vec<bool>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn batch_rename_progress(hwnd: u64, count: u64) needs { Batch } {
+    let i = 0u64
+    while i < count {
+        batch_post_progress(hwnd, i + 1u64)
+        i += 1u64
+    }
+}
+
+priv fn batch_post_move(from: str, to: str) -> bool needs { Batch } {
+    let wf = wire.wide(from)
+    let wt = wire.wide(to)
+    Batch.move_file_ex_w(wf.view_of(), wt.view_of(), 0u32) != 0i32
+}
+
+priv fn batch_run_rename(files: Vec<str>, options: BatchOptions, shared_handle: u64,
+                         hwnd: u64) -> Vec<BatchResult> needs { Batch } {
+    let count = files.len()
+    let results: Vec<BatchResult> = Vec.with_capacity<BatchResult>(count)
+    let source_full: Vec<str> = Vec.with_capacity<str>(count)
+    let source_keys: Vec<str> = Vec.with_capacity<str>(count)
+    let folders: Vec<str> = Vec.with_capacity<str>(count)
+    let raw_names: Vec<str> = Vec.with_capacity<str>(count)
+    let targets: Vec<str> = Vec.with_capacity<str>(count)
+    let errors: Vec<str> = Vec.with_capacity<str>(count)
+    let valid: Vec<bool> = Vec.with_capacity<bool>(count)
+    let unchanged: Vec<bool> = Vec.with_capacity<bool>(count)
+    let skipped: Vec<bool> = Vec.with_capacity<bool>(count)
+    let prev_stationary: Vec<bool> = Vec.with_capacity<bool>(count)
+
+    let i = 0u64
+    while i < count {
+        results.push(BatchResult { from: files[i].clone() })
+        let full = batch_full_path(files[i])
+        source_full.push(full)
+        source_keys.push(batch_fold_key(source_full[i]))
+        let folder = batch_folder_of(files[i])
+        folders.push(folder)
+        let raw = batch_name(files[i], options, i.to_u32())
+        raw_names.push(raw)
+        targets.push("")
+        errors.push("")
+        valid.push(false)
+        unchanged.push(false)
+        skipped.push(false)
+        prev_stationary.push(false)
+        if raw_names[i].is_empty() {
+            errors[i] = BATCH_ERR_INVALID_NAME
+            prev_stationary[i] = true
+            i += 1u64
+            continue
+        }
+        valid[i] = true
+        let target = batch_join_folder(folders[i], raw_names[i])
+        if batch_full_path(target) == source_full[i] {
+            unchanged[i] = true
+            prev_stationary[i] = true
+            targets[i] = target
+        }
+        i += 1u64
+    }
+
+    // Named targets can be other files in this run; assume those move until a clash keeps
+    // them put, then plan again.
+    let stationary: Vec<bool> = Vec.with_capacity<bool>(count)
+    let pass = 0u64
+    let planned = false
+    while pass <= count + 1u64 && !planned {
+        stationary.clear()
+        i = 0u64
+        while i < count {
+            stationary.push(false)
+            skipped[i] = false
+            errors[i] = ""
+            i += 1u64
+        }
+        let assigned: Set<str> = Set.new<str>()
+        i = 0u64
+        while i < count {
+            if !valid[i] {
+                errors[i] = BATCH_ERR_INVALID_NAME
+                stationary[i] = true
+                i += 1u64
+                continue
+            }
+            if unchanged[i] {
+                stationary[i] = true
+                targets[i] = batch_join_folder(folders[i], raw_names[i])
+                i += 1u64
+                continue
+            }
+
+            let chosen = raw_names[i].clone()
+            let occupied = batch_occupied(folders[i], chosen, i, source_keys, assigned, stationary,
+                                          prev_stationary, source_full)
+            if occupied {
+                if options.clash == BatchClash.Skip {
+                    skipped[i] = true
+                    stationary[i] = true
+                    targets[i] = ""
+                    i += 1u64
+                    continue
+                }
+                // Replace may never destroy a file outside the run, so here it numbers like Number.
+                let split = batch_split_file_name(chosen)
+                let stem = split.0
+                let extension = split.1
+                let found = false
+                let numbered = ""
+                let number = 2u64
+                while number < 100000u64 {
+                    let middle = std.text.concat(" (", batch_num_text(number))
+                    let candidate = std.text.concat(std.text.concat(stem, middle),
+                                                    std.text.concat(")", extension))
+                    if batch_name_units(candidate) > 255u64 { break }
+                    if !batch_occupied(folders[i], candidate, i, source_keys, assigned, stationary,
+                                       prev_stationary, source_full) {
+                        numbered = candidate
+                        found = true
+                        break
+                    }
+                    number += 1u64
+                }
+                if !found {
+                    errors[i] = BATCH_ERR_NO_FREE_NAME
+                    stationary[i] = true
+                    targets[i] = ""
+                    i += 1u64
+                    continue
+                }
+                chosen = numbered
+            }
+            let target = batch_join_folder(folders[i], chosen)
+            targets[i] = target.clone()
+            assigned.insert(batch_fold_key(batch_full_path(target)))
+            stationary[i] = false
+            i += 1u64
+        }
+        if batch_same_flags(stationary, prev_stationary) {
+            planned = true
+        } else {
+            prev_stationary.clear()
+            for flag in stationary {
+                prev_stationary.push(flag)
+            }
+            if pass == count + 1u64 { planned = true }
+        }
+        if !planned { pass += 1u64 }
+    }
+
+    i = 0u64
+    while i < count {
+        if !valid[i] || !errors[i].is_empty() {
+            results[i].to = ""
+            results[i].error = errors[i].clone()
+        } else if skipped[i] {
+            results[i].skipped = true
+            results[i].to = ""
+        } else if unchanged[i] {
+            results[i].to = files[i].clone()
+        } else {
+            results[i].to = targets[i].clone()
+        }
+        i += 1u64
+    }
+
+    let ops: Vec<u64> = []
+    i = 0u64
+    while i < count {
+        if valid[i] && errors[i].is_empty() && !skipped[i] && !unchanged[i] { ops.push(i) }
+        i += 1u64
+    }
+
+    if ops.is_empty() {
+        batch_rename_progress(hwnd, count)
+        return results
+    }
+    if batch_cancelled(shared_handle) {
+        for index in ops {
+            results[index].to = ""
+            results[index].error = BATCH_ERR_CANCELLED
+        }
+        batch_rename_progress(hwnd, count)
+        return results
+    }
+
+    let process_id = Batch.get_current_process_id().to_u64()
+    let temp_counter = 0u64
+    let reserved_targets: Set<str> = Set.new<str>()
+    for index in ops {
+        reserved_targets.insert(batch_fold_key(batch_full_path(targets[index])))
+    }
+
+    let temps: Vec<str> = Vec.with_capacity<str>(count)
+    let t = 0u64
+    while t < count {
+        temps.push("")
+        t += 1u64
+    }
+
+    let staged: Vec<u64> = []
+    let failed_stage = count
+    for index in ops {
+        let temp = batch_make_temp(folders[index], process_id, mut temp_counter, reserved_targets)
+        if !batch_post_move(files[index], temp) {
+            failed_stage = index
+            break
+        }
+        temps[index] = temp
+        staged.push(index)
+    }
+
+    if failed_stage != count {
+        let put_back_failed: Set<u64> = Set.new<u64>()
+        let s = staged.len()
+        while s > 0u64 {
+            s -= 1u64
+            let index = staged[s]
+            if !batch_post_move(temps[index], files[index]) { put_back_failed.insert(index) }
+        }
+        for index in ops {
+            results[index].to = ""
+            if index == failed_stage { results[index].error = BATCH_ERR_CANT_RENAME }
+            else if put_back_failed.contains(index) { results[index].error = BATCH_ERR_CANT_PUT_BACK }
+            else { results[index].error = BATCH_ERR_CANT_FINISH_RENAME }
+        }
+        batch_rename_progress(hwnd, count)
+        return results
+    }
+
+    let committed: Vec<u64> = []
+    let failed_commit = count
+    for index in ops {
+        if !batch_post_move(temps[index], targets[index]) {
+            failed_commit = index
+            break
+        }
+        committed.push(index)
+    }
+
+    if failed_commit != count {
+        let put_back_failed: Set<u64> = Set.new<u64>()
+        let c = committed.len()
+        while c > 0u64 {
+            c -= 1u64
+            let index = committed[c]
+            if !batch_post_move(targets[index], temps[index]) { put_back_failed.insert(index) }
+        }
+        for index in ops {
+            if put_back_failed.contains(index) { continue }
+            if !temps[index].is_empty() && batch_path_exists(temps[index]) {
+                if !batch_post_move(temps[index], files[index]) { put_back_failed.insert(index) }
+            }
+        }
+        for index in ops {
+            results[index].to = ""
+            if index == failed_commit { results[index].error = BATCH_ERR_CANT_RENAME }
+            else if put_back_failed.contains(index) { results[index].error = BATCH_ERR_CANT_PUT_BACK }
+            else { results[index].error = BATCH_ERR_CANT_FINISH_RENAME }
+        }
+        batch_rename_progress(hwnd, count)
+        return results
+    }
+
+    batch_rename_progress(hwnd, count)
+    results
+}
+
+priv fn batch_make_temp(folder: str, process_id: u64, mut counter: u64, reserved: Set<str>) -> str
+    needs { Batch } {
+    loop {
+        let pid = batch_num_text(process_id)
+        let num = batch_num_text(counter)
+        counter += 1u64
+        let a = std.text.concat(".coverslip-", pid)
+        let b = std.text.concat(a, "-")
+        let c = std.text.concat(b, num)
+        let name = std.text.concat(c, ".tmp")
+        let candidate = batch_join_folder(folder, name)
+        let full = batch_full_path(candidate)
+        let key = batch_fold_key(full)
+        if !batch_path_exists(candidate) && !reserved.contains(key) {
+            return candidate
+        }
+    }
+}
+
+priv fn batch_occupied(folder: str, file_name: str, at: u64, source_keys: Vec<str>,
+                       assigned: Set<str>, stationary: Vec<bool>, prev_stationary: Vec<bool>,
+                       source_full: Vec<str>) -> bool needs { Batch } {
+    let full = batch_full_path(batch_join_folder(folder, file_name))
+    let key = batch_fold_key(full)
+    if assigned.contains(key) { return true }
+    if key == source_keys[at] { return false }
+    let other_source = false
+    let j = 0u64
+    while j < source_full.len() {
+        if j == at || source_keys[j] != key {
+            j += 1u64
+            continue
+        }
+        other_source = true
+        let stays = if j < at { stationary[j] } else { prev_stationary[j] }
+        if stays { return true }
+        j += 1u64
+    }
+    if other_source { return false }
+    batch_path_exists(full)
+}
+
+pub fn batch_run(files: Vec<str>, options: BatchOptions, shared_handle: u64,
+                 hwnd: u64) -> Vec<BatchResult> needs { Batch, Client, Files, std.Unsafe } {
+    if files.is_empty() { return [] }
+    if options.rename_only { return batch_run_rename(files, options, shared_handle, hwnd) }
+    batch_run_convert(files, options, shared_handle, hwnd)
+}
+
+pub fn batch_cancel(shared_handle: u64) needs { Batch } {
+    if shared_handle == 0u64 { return }
+    let tries = 0u32
+    while tries < 1000u32 {
+        let done = std.hot.try_with_box_mut<BatchShared, bool>(shared_handle) { box =>
+            box.cancel.store(true, std.sync.Ordering.Release)
+            true
+        }
+        if done is .Some(_) { return }
+        tries += 1u32
+        if tries < 1000u32 { Batch.sleep(0u32) }
+    }
+}
+
+priv fn batch_worker_main(work_handle: u64) needs { Batch, Files, Client, std.Unsafe } {
+    let work = std.hot.try_box_into_inner<BatchWork>(work_handle) ?? return
+    let results = batch_run(work.files, work.options, work.shared, work.hwnd)
+    // Store the results in the shared box; retry if the UI is setting cancel right now.
+    let taken: Option<BatchShared> = .None
+    let tries = 0u32
+    while taken.is_none() && tries < 1000u32 {
+        taken = std.hot.try_box_take<BatchShared>(work.shared)
+        if taken.is_none() { Batch.sleep(0u32) }
+        tries += 1u32
+    }
+    match move taken {
+        .Some(state) => {
+            state.results = results
+            std.hot.box_put<BatchShared>(work.shared, move state)
+        },
+        .None => {},
+    }
+    if work.hwnd != 0u64 {
+        let _ = Batch.post_message_w(work.hwnd, BATCH_WM_WORKER_DONE, 0u64, 0i64)
+    }
+}
+
+@c_fn("coverslip_batch_worker")
+pub fn batch_worker(param: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Batch } {
+            provide { Files } {
+                provide { Client } {
+                    batch_worker_main(param)
+                    0u32
+                }
+            }
+        }
+    }
+}
+
+priv fn batch_part_process(mut part: BatchPart) needs { Batch, Client, Files, std.Unsafe } {
+    let decoder = Decoder {}
+    while true {
+        if batch_cancelled(part.shared) { break }
+        let next = batch_pool_next(part.pool, part.work.len())
+        if next is .Some(slot) {
+            let index = part.work[slot]
+            let converted = batch_convert_file(mut decoder, part.files[index], part.targets[slot], part.options,
+                                               part.shared)
+            part.results.push(BatchPair { slot, result: converted })
+            let finished = batch_pool_finished_add(part.pool)
+            batch_post_progress(part.hwnd, finished)
+        } else {
+            break
+        }
+    }
+    dec_stop(mut decoder)
+}
+
+priv fn batch_part_main(part_handle: u64) needs { Batch, Client, Files, std.Unsafe } {
+    let _ = std.hot.try_with_box_mut<BatchPart, bool>(part_handle) { mut part =>
+        batch_part_process(mut part)
+        true
+    }
+}
+
+@c_fn("coverslip_batch_part")
+pub fn batch_part_worker(param: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Batch } {
+            provide { Files } {
+                provide { Client } {
+                    batch_part_main(param)
+                    0u32
+                }
+            }
+        }
+    }
+}

@@ -1,10 +1,18 @@
-/// C ABI over blood's image codecs, linked into the sandboxed decoder process.
+/// The only executable that reads compressed image data.
 Package {
     name: "coverslip_codec"
     version: "0.1.0"
-    toolchain: "0.0.26"
-    caps: [.Scheduler]
+    entry: "coverslip_codec.main"
+    caps: [.Scheduler, .Env]
+    windows: Windows {
+        product: "Coverslip"
+        description: "Coverslip sandboxed decoder"
+        company: "Coverslip"
+        copyright: "Copyright (c) 2026 Boden Garman"
+    }
     deps: [
+        Dep { name: "wire" }
+        Dep { name: "transfuse", caps: [.Scheduler] }
         Dep { name: "image", source: .Blood }
         Dep {
             name: "jxl"
@@ -16,5 +24,11 @@ Package {
             caps: [.Scheduler]
         }
     ]
-    ffi: Ffi { symbols: ["pic_*"] }
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        windows: Link {
+            libs: ["kernel32", "ole32", "oleaut32", "windowscodecs", "shlwapi"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
 }

@@ -1,0 +1,514 @@
+// AV1 arithmetic decoder adapted from Transfuse (MIT); see THIRD-PARTY-NOTICES.txt.
+namespace transfuse
+
+/// Reads answers with chances. `v` has 15 bits in use and `have` more behind them, all of them flipped.
+struct Dice { d: Vec<u8> = [], at: u64 = 0, end: u64 = 0, v: u64 = 0, have: u64 = 0, range: u64 = 32768, odds: Vec<u16> = [], learn: bool = true }
+
+@overflow(wrap)
+fn Dice.start(mut b: Dice, at: u64, end: u64) {
+    b.at = at
+    b.end = end
+    b.v = 0
+    b.range = 32768
+    for _ in 0..6u64 { b.v = (b.v << 8) | (if b.at < b.end { (b.d[b.at] ^ 255).to_u64() } else { 255 }); b.at += 1 }
+    // 15 bits are in use, so 33 are left over.
+    b.have = 33
+}
+
+@inline @overflow(wrap)
+fn Dice.narrow(mut b: Dice, range: u64) {
+    let up = range.leading_zeros() - 48
+    let have = b.have - up
+    if have < 16 {
+        let vv = b.v
+        let pos = b.at
+        let end = b.end
+        let dd = b.d.view_of()[0..end]
+        while have <= 40 {
+            vv = (vv << 8) | (if pos < end { (dd[pos] ^ 255).to_u64() } else { 255 })
+            pos += 1
+            have += 8
+        }
+        b.v = vv
+        b.at = pos
+    }
+    b.range = range << up
+    b.have = have
+}
+
+/// Two answers, the commonest choice.
+@inline(always) @overflow(wrap)
+priv fn dice2(mut b: Dice, at: u64) -> u64 {
+    let o = b.odds.slice_mut(at, at + 2)
+    let (o0, o1) = (o[0], o[1])
+    let r = b.range >> 8
+    let have0 = b.have
+    let v0 = b.v >> have0
+    let c0 = ((r * (o0 >> 6).to_u64()) >> 1) + 4
+    let l0: u64 = if v0 < c0 { 1 } else { 0 }
+    let cur = c0
+    let last = b.range
+    if v0 < c0 { cur = 0; last = c0 }
+    let width = last - cur
+    let vv = b.v - (cur << have0)
+    let up = width.leading_zeros() - 48
+    let have = have0 - up
+    let pos = b.at
+    let end = b.end
+    if have < 16 {
+        let dd = b.d.view_of()[0..end]
+        while have <= 40 {
+            vv = (vv << 8) | (if pos < end { (dd[pos] ^ 255).to_u64() } else { 255 })
+            pos += 1
+            have += 8
+        }
+    }
+    b.v = vv
+    b.have = have
+    b.range = width << up
+    b.at = pos
+    if b.learn {
+        let rate = 4u16 + (o1 >> 4)
+        let u0 = o0 + ((32768u16 - o0) >> rate)
+        let d0 = o0 - (o0 >> rate)
+        { let m = 0u16 - l0.to_u16(); o[0] = (u0 & m) | (d0 & (m ^ 0xFFFFu16)) }
+        o[1] = o1 + (if o1 < 32 { 1u16 } else { 0u16 })
+    }
+    l0
+}
+
+/// Three answers.
+@inline(always) @overflow(wrap)
+priv fn dice3(mut b: Dice, at: u64) -> u64 {
+    let o = b.odds.slice_mut(at, at + 3)
+    let (o0, o1, o2) = (o[0], o[1], o[2])
+    let r = b.range >> 8
+    let have0 = b.have
+    let v0 = b.v >> have0
+    let c0 = ((r * (o0 >> 6).to_u64()) >> 1) + 8
+    let c1 = ((r * (o1 >> 6).to_u64()) >> 1) + 4
+    let l0: u64 = if v0 < c0 { 1 } else { 0 }
+    let l1: u64 = if v0 < c1 { 1 } else { 0 }
+    let k = l0 + l1
+    let cur = c0
+    let last = b.range
+    if v0 < c0 { cur = c1; last = c0 }
+    if v0 < c1 { cur = 0; last = c1 }
+    let width = last - cur
+    let vv = b.v - (cur << have0)
+    let up = width.leading_zeros() - 48
+    let have = have0 - up
+    let pos = b.at
+    let end = b.end
+    if have < 16 {
+        let dd = b.d.view_of()[0..end]
+        while have <= 40 {
+            vv = (vv << 8) | (if pos < end { (dd[pos] ^ 255).to_u64() } else { 255 })
+            pos += 1
+            have += 8
+        }
+    }
+    b.v = vv
+    b.have = have
+    b.range = width << up
+    b.at = pos
+    if b.learn {
+        let rate = 4u16 + (o2 >> 4)
+        let u0 = o0 + ((32768u16 - o0) >> rate)
+        let d0 = o0 - (o0 >> rate)
+        let u1 = o1 + ((32768u16 - o1) >> rate)
+        let d1 = o1 - (o1 >> rate)
+        { let m = 0u16 - l0.to_u16(); o[0] = (u0 & m) | (d0 & (m ^ 0xFFFFu16)) }
+        { let m = 0u16 - l1.to_u16(); o[1] = (u1 & m) | (d1 & (m ^ 0xFFFFu16)) }
+        o[2] = o2 + (if o2 < 32 { 1u16 } else { 0u16 })
+    }
+    k
+}
+
+/// Four answers: the level choices read most often.
+@inline(always) @overflow(wrap)
+priv fn dice4(mut b: Dice, at: u64) -> u64 {
+    let o = b.odds.slice_mut(at, at + 4)
+    let (o0, o1, o2, o3) = (o[0], o[1], o[2], o[3])
+    let r = b.range >> 8
+    let have0 = b.have
+    let v0 = b.v >> have0
+    let c0 = ((r * (o0 >> 6).to_u64()) >> 1) + 12
+    let c1 = ((r * (o1 >> 6).to_u64()) >> 1) + 8
+    let c2 = ((r * (o2 >> 6).to_u64()) >> 1) + 4
+    let l0: u64 = if v0 < c0 { 1 } else { 0 }
+    let l1: u64 = if v0 < c1 { 1 } else { 0 }
+    let l2: u64 = if v0 < c2 { 1 } else { 0 }
+    let k = l0 + l1 + l2
+    let cur = c0
+    let last = b.range
+    if v0 < c0 { cur = c1; last = c0 }
+    if v0 < c1 { cur = c2; last = c1 }
+    if v0 < c2 { cur = 0; last = c2 }
+    let width = last - cur
+    let vv = b.v - (cur << have0)
+    let up = width.leading_zeros() - 48
+    let have = have0 - up
+    let pos = b.at
+    let end = b.end
+    if have < 16 {
+        let dd = b.d.view_of()[0..end]
+        while have <= 40 {
+            vv = (vv << 8) | (if pos < end { (dd[pos] ^ 255).to_u64() } else { 255 })
+            pos += 1
+            have += 8
+        }
+    }
+    b.v = vv
+    b.have = have
+    b.range = width << up
+    b.at = pos
+    if b.learn {
+        let rate = 5u16 + (o3 >> 4)
+        let u0 = o0 + ((32768u16 - o0) >> rate)
+        let d0 = o0 - (o0 >> rate)
+        let u1 = o1 + ((32768u16 - o1) >> rate)
+        let d1 = o1 - (o1 >> rate)
+        let u2 = o2 + ((32768u16 - o2) >> rate)
+        let d2 = o2 - (o2 >> rate)
+        { let m = 0u16 - l0.to_u16(); o[0] = (u0 & m) | (d0 & (m ^ 0xFFFFu16)) }
+        { let m = 0u16 - l1.to_u16(); o[1] = (u1 & m) | (d1 & (m ^ 0xFFFFu16)) }
+        { let m = 0u16 - l2.to_u16(); o[2] = (u2 & m) | (d2 & (m ^ 0xFFFFu16)) }
+        o[3] = o3 + (if o3 < 32 { 1u16 } else { 0u16 })
+    }
+    k
+}
+
+/// One of `n` answers. Its chances are at `at`, and learn from this.
+@inline(always) @overflow(wrap)
+priv fn dice_gen(mut b: Dice, at: u64, n: u64) -> u64 {
+    let o = b.odds.slice_mut(at, at + n)
+    let r = b.range >> 8
+    let have0 = b.have
+    let vv = b.v >> have0
+    let cur = b.range
+    let last = cur
+    let k = 0u64
+    while true {
+        last = cur
+        if k + 1 == n { cur = 0; break }
+        cur = ((r * (o[k] >> 6).to_u64()) >> 1) + 4 * (n - 1 - k)
+        if vv >= cur { break }
+        k += 1
+    }
+    let v = b.v - (cur << have0)
+    let width = last - cur
+    let up = width.leading_zeros() - 48
+    let have = have0 - up
+    let pos = b.at
+    let end = b.end
+    if have < 16 {
+        let dd = b.d.view_of()[0..end]
+        while have <= 40 {
+            v = (v << 8) | (if pos < end { (dd[pos] ^ 255).to_u64() } else { 255 })
+            pos += 1
+            have += 8
+        }
+    }
+    b.v = v
+    b.have = have
+    b.range = width << up
+    b.at = pos
+    if b.learn {
+        let used = o[n - 1]
+        let rate = 4u16 + (used >> 4) + (if n > 3 { 1u16 } else { 0u16 })
+        for i in 0..n - 1 {
+            let old = o[i]
+            let u = old + ((32768u16 - old) >> rate)
+            let d = old - (old >> rate)
+            o[i] = d + (if i < k { 1u16 } else { 0u16 }) * (u - d)
+        }
+        o[n - 1] = used + (if used < 32 { 1u16 } else { 0u16 })
+    }
+    k
+}
+
+@inline @overflow(wrap)
+fn Dice.pick(mut b: Dice, at: u64, n: u64) -> u64 {
+    if n == 2 { return dice2(mut b, at) }
+    if n == 3 { return dice3(mut b, at) }
+    if n == 4 { return dice4(mut b, at) }
+    if n == 5 { return dice5(mut b, at) }
+    if n == 7 { return dice7(mut b, at) }
+    if n == 10 { return dice10(mut b, at) }
+    if n == 13 { return dice13(mut b, at) }
+    if n == 14 { return dice14(mut b, at) }
+    if n == 16 { return dice16(mut b, at) }
+    dice_gen(mut b, at, n)
+}
+
+@inline(never) @overflow(wrap)
+priv fn dice5(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 5) }
+
+@inline(never) @overflow(wrap)
+priv fn dice6(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 6) }
+
+@inline(never) @overflow(wrap)
+priv fn dice7(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 7) }
+
+@inline(never) @overflow(wrap)
+priv fn dice8(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 8) }
+
+@inline(never) @overflow(wrap)
+priv fn dice9(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 9) }
+
+@inline(never) @overflow(wrap)
+priv fn dice10(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 10) }
+
+@inline(never) @overflow(wrap)
+priv fn dice11(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 11) }
+
+@inline(never) @overflow(wrap)
+priv fn dice12(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 12) }
+
+@inline(never) @overflow(wrap)
+priv fn dice13(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 13) }
+
+@inline(never) @overflow(wrap)
+priv fn dice14(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 14) }
+
+@inline(never) @overflow(wrap)
+priv fn dice15(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 15) }
+
+@inline(never) @overflow(wrap)
+priv fn dice16(mut b: Dice, at: u64) -> u64 { dice_gen(mut b, at, 16) }
+
+/// Yes with a chance of `odds` in 32768, without learning.
+@inline @overflow(wrap)
+fn Dice.chance(mut b: Dice, odds: u64) -> bool {
+    let have0 = b.have
+    let cur = (((b.range >> 8) * (odds >> 6)) >> 1) + 4
+    let line = cur << have0
+    let win = b.v < line
+    let vv = if win { b.v } else { b.v - line }
+    let rng = if win { cur } else { b.range - cur }
+    let up = rng.leading_zeros() - 48
+    let have = have0 - up
+    let pos = b.at
+    let end = b.end
+    if have < 16 {
+        let dd = b.d.view_of()[0..end]
+        while have <= 40 {
+            vv = (vv << 8) | (if pos < end { (dd[pos] ^ 255).to_u64() } else { 255 })
+            pos += 1
+            have += 8
+        }
+        b.at = pos
+    }
+    b.v = vv
+    b.have = have
+    b.range = rng << up
+    win
+}
+
+
+@inline(always)
+@overflow(wrap)
+fn Dice.yes(mut b: Dice, at: u64) -> bool { dice2(mut b, at) == 1 }
+
+/// `n` bits that are as likely 0 as 1.
+@inline(always)
+@overflow(wrap)
+fn Dice.even(mut b: Dice, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 1) | (if b.chance(16384) { 1 } else { 0 }) }
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+fn Dice.below(mut b: Dice, n: u64) -> u64 {
+    let w = av1_log(n) + 1
+    let m = (1u64 << w) - n
+    let v = b.even(w - 1)
+    if v < m { v } else { (v << 1) - m + b.even(1) }
+}
+
+/// 0, 1, 2, 3 and so on become numbers ever further from `r`.
+@overflow(wrap)
+fn av1_around(r: u64, v: u64) -> u64 { if v > 2 * r { v } else if v % 2 == 1 { r - (v + 1) / 2 } else { r + v / 2 } }
+
+/// A number from `low` up to `high`, short when near `want`.
+@overflow(wrap)
+fn Dice.close_to(mut b: Dice, low: i64, high: i64, k: u64, want: i64) -> i64 {
+    let most = (high + 1 - low).to_u64()
+    let r = (want - low).to_u64()
+    let (i, from, v): (u64, u64, u64) = (0, 0, 0)
+    while true {
+        let bits = if i > 0 { k + i - 1 } else { k }
+        let n = 1u64 << bits
+        if most <= from + 3 * n { v = b.below(most - from) + from; break }
+        if b.even(1) == 0 { v = b.even(bits) + from; break }
+        i += 1
+        from += n
+    }
+    low + (if r * 2 <= most { av1_around(r, v) } else { most - 1 - av1_around(most - 1 - r, v) }).to_i64()
+}
+
+/// How likely answer `k` is, out of 32768.
+@overflow(wrap)
+fn Dice.share(b: Dice, at: u64, k: u64, n: u64) -> u64 { (if k == 0 { 32768 } else { b.odds[at + k - 1].to_u64() }) - (if k + 1 == n { 0 } else { b.odds[at + k].to_u64() }) }
+
+// --- A copy of the reader state kept in locals, for the coefficient loops ---
+
+@derive(Copy)
+struct Arc { v: u64 = 0, have: u64 = 0, range: u64 = 0, at: u64 = 0 }
+
+@inline(always) @overflow(wrap)
+priv fn av1_arc_norm(mut a: Arc, rng: u64, bytes: [u8]) {
+    let up = rng.leading_zeros() - 48
+    a.range = rng << up
+    a.have -= up
+    if a.have < 16 {
+        while a.have <= 40 {
+            let nb = if a.at < bytes.len() { (bytes[a.at] ^ 255).to_u64() } else { 255 }
+            a.v = (a.v << 8) | nb
+            a.at += 1
+            a.have += 8
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_arc2_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool) -> u64 {
+    let (o0, o1) = (o[oi], o[oi + 1])
+    let range = a.range
+    let have0 = a.have
+    let v0 = a.v >> have0
+    let c0 = (((range >> 8) * (o0 >> 6).to_u64()) >> 1) + 4
+    let l0: u64 = if v0 < c0 { 1 } else { 0 }
+    let cur = c0
+    let last = range
+    if v0 < c0 { cur = 0; last = c0 }
+    let width = last - cur
+    a.v -= cur << have0
+    av1_arc_norm(mut a, width, bytes)
+    if learn {
+        let rate = 4u16 + (o1 >> 4)
+        let u0 = o0 + ((32768u16 - o0) >> rate)
+        let d0 = o0 - (o0 >> rate)
+        { let m = 0u16 - l0.to_u16(); o[oi] = (u0 & m) | (d0 & (m ^ 0xFFFFu16)) }
+        o[oi + 1] = o1 + (if o1 < 32 { 1u16 } else { 0u16 })
+    }
+    l0
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_arc3_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool) -> u64 {
+    let (o0, o1, o2) = (o[oi], o[oi + 1], o[oi + 2])
+    let range = a.range
+    let have0 = a.have
+    let v0 = a.v >> have0
+    let c0 = (((range >> 8) * (o0 >> 6).to_u64()) >> 1) + 8
+    let c1 = (((range >> 8) * (o1 >> 6).to_u64()) >> 1) + 4
+    let l0: u64 = if v0 < c0 { 1 } else { 0 }
+    let l1: u64 = if v0 < c1 { 1 } else { 0 }
+    let k = l0 + l1
+    let cur = c0
+    let last = range
+    if v0 < c0 { cur = c1; last = c0 }
+    if v0 < c1 { cur = 0; last = c1 }
+    let width = last - cur
+    a.v -= cur << have0
+    av1_arc_norm(mut a, width, bytes)
+    if learn {
+        let rate = 4u16 + (o2 >> 4)
+        let u0 = o0 + ((32768u16 - o0) >> rate)
+        let d0 = o0 - (o0 >> rate)
+        let u1 = o1 + ((32768u16 - o1) >> rate)
+        let d1 = o1 - (o1 >> rate)
+        { let m = 0u16 - l0.to_u16(); o[oi] = (u0 & m) | (d0 & (m ^ 0xFFFFu16)) }
+        { let m = 0u16 - l1.to_u16(); o[oi + 1] = (u1 & m) | (d1 & (m ^ 0xFFFFu16)) }
+        o[oi + 2] = o2 + (if o2 < 32 { 1u16 } else { 0u16 })
+    }
+    k
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_arc4_at(mut a: Arc, mut o: [u16], oi: u64, bytes: [u8], learn: bool) -> u64 {
+    let (o0, o1, o2, o3) = (o[oi], o[oi + 1], o[oi + 2], o[oi + 3])
+    let range = a.range
+    let have0 = a.have
+    let v0 = a.v >> have0
+    let c0 = (((range >> 8) * (o0 >> 6).to_u64()) >> 1) + 12
+    let c1 = (((range >> 8) * (o1 >> 6).to_u64()) >> 1) + 8
+    let c2 = (((range >> 8) * (o2 >> 6).to_u64()) >> 1) + 4
+    let l0: u64 = if v0 < c0 { 1 } else { 0 }
+    let l1: u64 = if v0 < c1 { 1 } else { 0 }
+    let l2: u64 = if v0 < c2 { 1 } else { 0 }
+    let k = l0 + l1 + l2
+    let cur = c0
+    let last = range
+    if v0 < c0 { cur = c1; last = c0 }
+    if v0 < c1 { cur = c2; last = c1 }
+    if v0 < c2 { cur = 0; last = c2 }
+    let width = last - cur
+    a.v -= cur << have0
+    av1_arc_norm(mut a, width, bytes)
+    if learn {
+        let rate = 5u16 + (o3 >> 4)
+        let u0 = o0 + ((32768u16 - o0) >> rate)
+        let d0 = o0 - (o0 >> rate)
+        let u1 = o1 + ((32768u16 - o1) >> rate)
+        let d1 = o1 - (o1 >> rate)
+        let u2 = o2 + ((32768u16 - o2) >> rate)
+        let d2 = o2 - (o2 >> rate)
+        { let m = 0u16 - l0.to_u16(); o[oi] = (u0 & m) | (d0 & (m ^ 0xFFFFu16)) }
+        { let m = 0u16 - l1.to_u16(); o[oi + 1] = (u1 & m) | (d1 & (m ^ 0xFFFFu16)) }
+        { let m = 0u16 - l2.to_u16(); o[oi + 2] = (u2 & m) | (d2 & (m ^ 0xFFFFu16)) }
+        o[oi + 3] = o3 + (if o3 < 32 { 1u16 } else { 0u16 })
+    }
+    k
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_arc_pick(mut a: Arc, mut o: [u16], bytes: [u8], n: u64, learn: bool) -> u64 {
+    let r = a.range >> 8
+    let vv = a.v >> a.have
+    let cur = a.range
+    let last = cur
+    let k = 0u64
+    while true {
+        last = cur
+        if k + 1 == n { cur = 0; break }
+        cur = ((r * (o[k] >> 6).to_u64()) >> 1) + 4 * (n - 1 - k)
+        if vv >= cur { break }
+        k += 1
+    }
+    a.v -= cur << a.have
+    av1_arc_norm(mut a, last - cur, bytes)
+    if learn {
+        let used = o[n - 1]
+        let rate = 4u16 + (used >> 4) + (if n > 3 { 1u16 } else { 0u16 })
+        for i in 0..k { let old = o[i]; o[i] = old + ((32768u16 - old) >> rate) }
+        for i in k..n - 1 { let old = o[i]; o[i] = old - (old >> rate) }
+        o[n - 1] = used + (if used < 32 { 1u16 } else { 0u16 })
+    }
+    k
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_arc_bit(mut a: Arc, bytes: [u8]) -> u64 {
+    let range = a.range
+    let have0 = a.have
+    let cur = (((range >> 8) * 256u64) >> 1) + 4
+    let line = cur << have0
+    let wb: u64 = if a.v < line { 1 } else { 0 }
+    let v = a.v - (1 - wb) * line
+    let width = wb * cur + (1 - wb) * (range - cur)
+    a.v = v
+    av1_arc_norm(mut a, width, bytes)
+    wb
+}
+
+@inline(always) @overflow(wrap)
+priv fn av1_arc_even(mut a: Arc, bytes: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 1) | av1_arc_bit(mut a, bytes) }
+    v
+}

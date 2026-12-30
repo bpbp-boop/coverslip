@@ -1,0 +1,170 @@
+namespace coverslip_codec
+
+// ---- real WIC test helpers ----
+
+priv fn blit_test_open(mut wic: u64) -> bool needs { DecodeApi, std.Unsafe } {
+    if DecodeApi.co_initialize_ex(0u64, 0u32) < 0i32 { return false }
+    let hr = DecodeApi.co_create_instance(WIC_CLSID_IMAGING_FACTORY, 0u64, 1u32, WIC_IID_FACTORY, mut wic)
+    if hr < 0i32 || wic == 0u64 {
+        DecodeApi.co_uninitialize()
+        wic = 0u64
+        return false
+    }
+    true
+}
+
+priv fn blit_test_close(wic: u64) needs { DecodeApi, std.Unsafe } {
+    wic_release(wic)
+    DecodeApi.co_uninitialize()
+}
+
+priv fn blit_test_read(bitmap: u64, w: u32, h: u32, mut got: Vec<u8>) -> bool needs { DecodeApi, std.Unsafe } {
+    let lock: u64 = 0u64
+    let rect = WicRect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
+    let hr = wic_bitmap_lock(bitmap, rect, WIC_BITMAP_LOCK_READ, mut lock)
+    if hr < 0i32 || lock == 0u64 { return false }
+    let stride: u32 = 0u32
+    let size: u32 = 0u32
+    let data: u64 = 0u64
+    let ok = wic_lock_get_stride(lock, mut stride) >= 0i32
+    if ok { ok = wic_lock_get_data(lock, mut size, mut data) >= 0i32 }
+    let row_bytes = w.to_u64() * 4u64
+    let needed = stride.to_u64() * (h - 1u32).to_u64() + row_bytes
+    if !ok || data == 0u64 || stride.to_u64() < row_bytes || size.to_u64() < needed {
+        wic_release(lock)
+        return false
+    }
+    got.clear()
+    let src = std.ffi.Ptr<u8>.from_raw(data)
+    let y: u64 = 0u64
+    while y < h.to_u64() {
+        let base = y * stride.to_u64()
+        let i: u64 = 0u64
+        while i < row_bytes {
+            got.push(src.read_at(base + i))
+            i += 1u64
+        }
+        y += 1u64
+    }
+    wic_release(lock)
+    true
+}
+
+// ---- synthetic straight RGBA and an independent scalar oracle ----
+
+// Rows cycle through opaque-only, transparent-only, partial-opaque stripes, and mixed edge alpha.
+priv fn blit_test_pattern(w: u32, h: u32) -> Vec<u8> {
+    let rgba = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    let edges = [255u32, 0u32, 1u32, 127u32, 128u32, 254u32, 64u32, 192u32]
+    let y: u64 = 0u64
+    while y < h.to_u64() {
+        let x: u64 = 0u64
+        while x < w.to_u64() {
+            let seed = x * 37u64 + y * 101u64 + 11u64
+            let r = ((seed * 13u64 + 5u64) & 255u64).to_u8()
+            let g = ((seed * 29u64 + 71u64) & 255u64).to_u8()
+            let b = ((seed * 43u64 + 139u64) & 255u64).to_u8()
+            let row = y % 5u64
+            let a: u32 = if row == 0u64 {
+                255u32
+            } else if row == 1u64 {
+                0u32
+            } else if row == 2u64 {
+                if x < 8u64 { 255u32 } else { edges[((x + y) % 8u64)] }
+            } else if row == 3u64 {
+                if x % 8u64 < 4u64 { 0u32 } else { edges[(x % 8u64)] }
+            } else {
+                edges[((x * 3u64 + y) % 8u64)]
+            }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(a.to_u8())
+            x += 1u64
+        }
+        y += 1u64
+    }
+    rgba
+}
+
+// round(c * a / 255) for 8-bit c and a: threshold is remainder >= 128 because 255 is odd.
+priv fn blit_test_scale(c: u32, a: u32) -> u8 {
+    ((c * a + 127u32) / 255u32).to_u8()
+}
+
+priv fn blit_test_expected(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    let want = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    let n = w.to_u64() * h.to_u64()
+    let p: u64 = 0u64
+    while p < n {
+        let at = p * 4u64
+        let a = rgba[at + 3u64].to_u32()
+        want.push(blit_test_scale(rgba[at + 2u64].to_u32(), a))  // B
+        want.push(blit_test_scale(rgba[at + 1u64].to_u32(), a))  // G
+        want.push(blit_test_scale(rgba[at].to_u32(), a))         // R
+        want.push(a.to_u8())                                    // A
+        p += 1u64
+    }
+    want
+}
+
+// ---- tests ----
+
+test "dc_upload matches exact premultiplied BGRA in real WIC bitmap locks across widths and alpha edges" {
+    provide { std.Unsafe } {
+        provide { DecodeApi } {
+            let wic: u64 = 0u64
+            assert blit_test_open(mut wic)
+            let widths = [1u32, 2u32, 3u32, 7u32, 8u32, 9u32, 15u32, 16u32, 17u32, 19u32, 33u32]
+            let h: u32 = 5u32
+            let wi: u64 = 0u64
+            while wi < widths.len {
+                let w = widths[wi]
+                let rgba = blit_test_pattern(w, h)
+                let bitmap: u64 = 0u64
+                let status = dc_upload(wic, w, h, rgba.view_of(), mut bitmap)
+                assert status == 0u32
+                assert bitmap != 0u64
+                let got: Vec<u8> = Vec.new()
+                assert blit_test_read(bitmap, w, h, mut got)
+                let want = blit_test_expected(w, h, rgba.view_of())
+                assert std.bytes.eq(got.view_of(), want.view_of())
+                wic_release(bitmap)
+                wi += 1u64
+            }
+            blit_test_close(wic)
+        }
+    }
+}
+
+test "dc_upload rejects invalid dimensions, sizes and handles without touching out" {
+    provide { std.Unsafe } {
+        provide { DecodeApi } {
+            let wic: u64 = 0u64
+            assert blit_test_open(mut wic)
+            let rgba = blit_test_pattern(2u32, 2u32)
+            let empty: Vec<u8> = Vec.new()
+            let out: u64 = 0xdead_beefu64
+
+            assert dc_upload(wic, 0u32, 2u32, empty.view_of(), mut out) == 2u32 && out == 0u64
+            out = 1u64
+            assert dc_upload(wic, 2u32, 0u32, empty.view_of(), mut out) == 2u32 && out == 0u64
+            out = 1u64
+            assert dc_upload(0u64, 2u32, 2u32, rgba.view_of(), mut out) == 2u32 && out == 0u64
+            out = 1u64
+            assert dc_upload(wic, 2u32, 2u32, rgba.view_of()[0..12], mut out) == 2u32 && out == 0u64
+            out = 1u64
+            assert dc_upload(wic, 2u32, 2u32, empty.view_of(), mut out) == 2u32 && out == 0u64
+
+            // Larger than an i32 rect, larger than a u32 lock size, and both.
+            out = 1u64
+            assert dc_upload(wic, 0x8000_0000u32, 1u32, empty.view_of(), mut out) == 3u32 && out == 0u64
+            out = 1u64
+            assert dc_upload(wic, 0x4000_0000u32, 1u32, empty.view_of(), mut out) == 3u32 && out == 0u64
+            out = 1u64
+            assert dc_upload(wic, 0x7fff_ffffu32, 0x7fff_ffffu32, empty.view_of(), mut out) == 3u32 && out == 0u64
+
+            blit_test_close(wic)
+        }
+    }
+}

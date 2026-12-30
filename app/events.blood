@@ -1,0 +1,149 @@
+namespace coverslip
+
+priv fn shortcut(s: Viewer, key: u64) -> u32 needs { MainApi } {
+    if MainApi.key(17) < 0 {
+        let shift = MainApi.key(16) < 0
+        return match key {
+            79 => OPEN, 83 => if shift { SAVE_AS } else { SAVE }, 67 => COPY, 86 => PASTE,
+            90 => if shift { REDO } else { UNDO }, 74 => REDO, 72 => ACTUAL,
+            89 => CROP, 82 => RESIZE, 65 => SELECT_ALL, _ => 0,
+        }
+    }
+    match key {
+        37 | 33 | 8 => PREVIOUS, 39 | 34 | 32 => NEXT,
+        107 | 187 => ZOOM_IN, 109 | 189 => ZOOM_OUT,
+        49 => ACTUAL, 48 => FIT, 76 => LEFT, 82 => RIGHT, 72 => FLIP_H, 86 => FLIP_V,
+        83 => SAVE_AS, 84 => THUMBNAILS, 66 => BATCH, 87 => SLIDES, 46 => DELETE,
+        116 => RELOAD, 122 | 13 => FULL,
+        27 => if s.slideshow { SLIDES } else if s.v.selection.w > 0 { DESELECT } else if s.fullscreen { FULL } else { EXIT },
+        _ => 0,
+    }
+}
+
+priv fn menu_choice(s: Viewer, point: WindowPoint, lp: i64) -> u32 needs { MainApi, Clipboard, View, std.Unsafe } {
+    let hwnd = s.v.hwnd
+    let at = point
+    let c = view_size(hwnd)
+    if at.x == -1 && at.y == -1 {
+        at = WindowPoint { x: (c.w / 2).to_i32(), y: (c.h / 2).to_i32() }
+        let _ = MainApi.screen_point(hwnd, mut at)
+    } else {
+        let p = point
+        let _ = MainApi.client_point(hwnd, mut p)
+        if p.x < 0 || p.y < 0 || p.x >= c.w.to_i32() || p.y >= c.h.to_i32() {
+            let _ = MainApi.default_proc(hwnd, 0x7b, hwnd, lp)
+            return 0
+        }
+    }
+    let items = [
+        (OPEN, "&Open...\tCtrl+O"), (SAVE, "&Save\tCtrl+S"), (SAVE_AS, "Save &as...\tS"), (0u32, ""),
+        (COPY, "&Copy\tCtrl+C"), (PASTE, "&Paste\tCtrl+V"), (SELECT_ALL, "Select a&ll\tCtrl+A"), (0u32, ""),
+        (UNDO, "&Undo\tCtrl+Z"), (REDO, "Re&do\tCtrl+Shift+Z"), (0u32, ""),
+        (CROP, "Crop to selectio&n\tCtrl+Y"), (RESIZE, "Resi&ze...\tCtrl+R"),
+        (LEFT, "Rotate left\tL"), (RIGHT, "&Rotate right\tR"), (FLIP_H, "Flip &horizontally\tH"), (FLIP_V, "Flip &vertically\tV"), (0u32, ""),
+        (ACTUAL, "Actual size\t1"), (FIT, "&Fit to window\t0"), (FULL, "Full screen\tF11"), (0u32, ""),
+        (THUMBNAILS, "&Thumbnails\tT"), (SLIDES, "Slidesho&w\tW"), (BATCH, "&Batch convert or rename...\tB"), (0u32, ""),
+        (DELETE, "Move to Recycle &Bin\tDel"), (EXIT, "E&xit\tEsc"),
+    ]
+    let menu = MainApi.popup()
+    for item in items {
+        let flags: u32 = if item.0 == 0 { 0x800 } else if enabled(s, item.0) { 0 } else { 1 }
+        let _ = MainApi.append(menu, flags, item.0.to_u64(), wire.wide(item.1))
+    }
+    let chosen = MainApi.choose(menu, 0x102, at.x, at.y, 0, hwnd, 0)
+    let _ = MainApi.free_menu(menu)
+    chosen
+}
+
+priv fn signed_word(n: i64) -> i32 {
+    let x = (n & 65535).to_i32()
+    if x >= 32768 { x - 65536 } else { x }
+}
+
+priv fn handle_event(mut s: Viewer, msg: u32, wp: u64, lp: i64) -> i64
+    needs { MainApi, Files, Dialogs, Clipboard, Batch, Thumbs, View, LoaderApi, Client, std.Unsafe } {
+    let hwnd = s.v.hwnd
+    let p = WindowPoint { x: signed_word(lp), y: signed_word(lp >> 16) }
+    if msg == 0x8001 || (msg == 0x113 && wp == RESULT_TIMER) {
+        let _ = MainApi.cancel(hwnd, RESULT_TIMER)
+        while true {
+            let .Some(result) = loader_result(mut s.loader) else { break }
+            accept_image(mut s, result)
+        }
+    } else if msg == 0x113 {
+        let _ = MainApi.cancel(hwnd, wp)
+        if wp == SHOW_TIMER { reveal(mut s) }
+        if wp == FRAME_TIMER { loader_next(mut s.loader) }
+        if wp == SLIDE_TIMER && s.slideshow { command(mut s, NEXT) }
+        if wp == REDRAW_TIMER { view_changed(mut s.v, mut s.loader) }
+    } else if msg == 15 { view_paint(s.v, s.path) }
+    else if msg == 5 {
+        if wp != 1 { view_changed(mut s.v, mut s.loader) }
+    } else if msg == 0x2e0 && lp != 0 {
+        let r = std.ffi.Ptr.from_raw<WindowRect>(lp.to_u64()).read()
+        let _ = MainApi.set_pos(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14)
+    } else if msg == 0x100 { command(mut s, shortcut(s, wp)) }
+    else if msg == 0x20a {
+        let _ = MainApi.client_point(hwnd, mut p)
+        let delta = signed_word(((wp >> 16) & 65535).to_i64())
+        view_zoom(mut s.v, mut s.loader, std.f64.pow(1.25, delta.to_f64() / 120.0), p.x, p.y)
+    } else if msg == 0x201 {
+        let _ = MainApi.capture(hwnd)
+        s.drag = p
+        s.selecting = s.v.width > 0 && (s.v.fit || (wp & 4) != 0)
+        if s.selecting {
+            s.v.selection = wire.Region {}
+            let _ = MainApi.invalidate(hwnd, 0, 0)
+            update_title(s)
+        }
+    } else if msg == 0x200 && MainApi.captured() == hwnd {
+        if s.selecting {
+            view_select(mut s.v, s.drag.x, s.drag.y, p.x, p.y)
+            update_title(s)
+        } else if !s.v.fit {
+            s.v.pan_x += (p.x - s.drag.x).to_f64()
+            s.v.pan_y += (p.y - s.drag.y).to_f64()
+            s.drag = p
+            view_changed(mut s.v, mut s.loader)
+        }
+    } else if msg == 0x202 { let _ = MainApi.release() }
+    else if msg == 0x203 { toggle_fullscreen(mut s) }
+    else if msg == 0x7b { command(mut s, menu_choice(s, p, lp)) }
+    else if msg == 16 || msg == 0x11 || msg == 0x16 {
+        if msg == 0x16 && wp == 0 { return 0 }
+        if msg != 0x16 && !may_leave(mut s) { return 0 }
+        if msg == 0x11 { return 1 }
+        remember_window(s)
+        let _ = MainApi.destroy(hwnd)
+    } else if msg == 0x233 {
+        let buf = Vec.filled(32768, 0u16)
+        let n = MainApi.file(wp, 0, mut buf, 32768)
+        MainApi.finish(wp)
+        if n > 0 && n < 32768 && may_leave(mut s) { open_file(mut s, wire.text(buf), false) }
+    } else { return MainApi.default_proc(hwnd, msg, wp, lp) }
+    0
+}
+
+// No pointer from an asynchronously posted message is treated as owned state. A modal dialog can
+// dispatch messages recursively; retry paint and loader notifications once the outer call gives the box back.
+@export("coverslip_window")
+pub fn window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.Unsafe } {
+        provide { MainApi, Files, Dialogs, Clipboard, Batch, Thumbs, View, LoaderApi, Client } {
+            if msg == 2 { MainApi.quit(0); return 0 }
+            if msg == 20 { return 1 }
+            let key = MainApi.get(hwnd, -21)
+            if key != 0 {
+                if std.hot.try_box_take<Viewer>(key) is .Some(state) {
+                    let result = handle_event(mut state, msg, wp, lp)
+                    let _ = std.hot.try_box_put(key, move state)
+                    return result
+                }
+                if msg == 0x8001 { let _ = MainApi.timer(hwnd, RESULT_TIMER, 30, 0) }
+                if msg == 5 || msg == 15 { let _ = MainApi.timer(hwnd, REDRAW_TIMER, 30, 0) }
+                if msg == 16 || msg == 0x11 { return 0 }
+            }
+            MainApi.default_proc(hwnd, msg, wp, lp)
+        }
+    }
+}

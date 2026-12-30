@@ -1,0 +1,141 @@
+// Kernel: dc_upload premultiplies straight RGBA to BGRA straight into the WIC bitmap lock, with u32x8 SIMD, opaque-span fast paths, and exact scalar tails.
+// Reference: codec/codec.blood#scale
+// Test: codec/blit_tests.blood#dc_upload matches exact premultiplied BGRA in real WIC bitmap locks across widths and alpha edges
+namespace coverslip_codec
+
+// Status values match the decoder's wire status for malformed input and oversized/failed storage.
+const BLIT_OK: u32 = 0u32
+const BLIT_INVALID: u32 = 2u32
+const BLIT_FAILED: u32 = 3u32
+
+/// Straight RGBA8 -> premultiplied BGRA8 directly into a newly created PBGRA WIC bitmap.
+///
+/// `rgba` must be tightly packed `w * h * 4` bytes. The bitmap is created, locked once, filled
+/// in a single pass and unlocked; no intermediate buffer is allocated. Returns 0 on success with
+/// the bitmap reference in `out`, 2 for invalid dimensions/input, or 3 for oversized images,
+/// WIC failures, or an unusable lock layout. All acquired COM references are released on failure.
+@overflow(wrap)
+pub fn dc_upload(wic: u64, w: u32, h: u32, rgba: [u8], mut out: u64) -> u32 needs { DecodeApi, std.Unsafe } {
+    out = 0u64
+    if wic == 0u64 || w == 0u32 || h == 0u32 { return BLIT_INVALID }
+    // Wider/taller than a WIC rect can express, or larger than an IWICBitmapLock byte size.
+    if w > 0x7fff_ffffu32 || h > 0x7fff_ffffu32 { return BLIT_FAILED }
+    let row_bytes = w.to_u64() * 4u64
+    let expected = row_bytes * h.to_u64()
+    if expected > 0xffff_ffffu64 { return BLIT_FAILED }
+    if rgba.len() != expected { return BLIT_INVALID }
+
+    let bitmap: u64 = 0u64
+    let bhr = wic_factory_create_bitmap(wic, w, h, WIC_PIXEL_32PBGRA, WIC_BITMAP_CACHE_ON_LOAD, mut bitmap)
+    if bhr < 0i32 || bitmap == 0u64 {
+        wic_release(bitmap)
+        return BLIT_FAILED
+    }
+
+    let lock: u64 = 0u64
+    let rect = WicRect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
+    let lhr = wic_bitmap_lock(bitmap, rect, WIC_BITMAP_LOCK_WRITE, mut lock)
+    if lhr < 0i32 || lock == 0u64 {
+        wic_release(lock)
+        wic_release(bitmap)
+        return BLIT_FAILED
+    }
+
+    let stride: u32 = 0u32
+    let size: u32 = 0u32
+    let data: u64 = 0u64
+    let lock_ok = wic_lock_get_stride(lock, mut stride) >= 0i32
+    if lock_ok { lock_ok = wic_lock_get_data(lock, mut size, mut data) >= 0i32 }
+    let stride64 = stride.to_u64()
+    let last_row = if h > 1u32 { stride64 * (h - 1u32).to_u64() } else { 0u64 }
+    let needed = last_row + row_bytes
+    let layout_ok = lock_ok && data != 0u64 && data % 4u64 == 0u64
+        && stride64 >= row_bytes && stride64 % 4u64 == 0u64
+        && size.to_u64() >= needed
+    if !layout_ok {
+        wic_release(lock)
+        wic_release(bitmap)
+        return BLIT_FAILED
+    }
+
+    blit_rgba_to_lock(rgba, w, h, data, stride64)
+    wic_release(lock)
+    out = bitmap
+    BLIT_OK
+}
+
+/// Exact round(c * a / 255) for 8-bit c and a, as proven by the +128 quotient/remainder split.
+@inline(always)
+@overflow(wrap)
+priv fn blit_scale(c: u32, a: u32) -> u32 {
+    let t = c * a + 128u32
+    (t + (t >> 8u32)) >> 8u32
+}
+
+/// One tail pixel: packed straight RGBA -> packed premultiplied BGRA, exact across alpha 0..255.
+@inline(always)
+@overflow(wrap)
+priv fn blit_tail_pixel(rgba: [u8], at: u64) -> u32 {
+    let v = std.bytes.load_u32_le(rgba, at)
+    let a = v >> 24u32
+    let r = blit_scale(v & 0xffu32, a)
+    let g = blit_scale((v >> 8u32) & 0xffu32, a)
+    let b = blit_scale((v >> 16u32) & 0xffu32, a)
+    b | (g << 8u32) | (r << 16u32) | (a << 24u32)
+}
+
+/// Two channels (R low, B high) rounded together without cross-lane carries, returning them in
+/// the same halfword positions. `a` is the per-lane alpha.
+@inline(always)
+@overflow(wrap)
+priv fn blit_pair(v: simd<u32, 8>, a: simd<u32, 8>,
+                  mask: simd<u32, 8>, bias: simd<u32, 8>) -> simd<u32, 8> {
+    let t = v * a + bias
+    ((t + ((t >> 8u32) & mask)) >> 8u32) & mask
+}
+
+/// Fused RGBA -> premultiplied BGRA conversion into `data` with row stride `stride` bytes.
+@overflow(wrap)
+priv fn blit_rgba_to_lock(rgba: [u8], w: u32, h: u32, data: u64, stride: u64) needs { std.Unsafe } {
+    let row_bytes = w.to_u64() * 4u64
+    let mask = std.simd.u32x8.splat(0x00ff00ffu32)
+    let keep = std.simd.u32x8.splat(0xff00ff00u32)
+    let full = std.simd.u32x8.splat(255u32)
+    let zero = std.simd.u32x8.splat(0u32)
+    let bias = std.simd.u32x8.splat(0x00800080u32)
+    let low = std.simd.u32x8.splat(0xffu32)
+    let y: u32 = 0u32
+    while y < h {
+        let src_row = y.to_u64() * row_bytes
+        let row_addr = data + y.to_u64() * stride
+        let dst8 = std.ffi.MutPtr<[u32; 8]>.from_raw(row_addr)
+        let dst32 = std.ffi.MutPtr<u32>.from_raw(row_addr)
+        let x: u32 = 0u32
+        while x + 8u32 <= w {
+            let at = src_row + x.to_u64() * 4u64
+            let v = std.simd.u32x8.load(rgba, at)
+            let alpha = v >> 24u32
+            let block = if std.simd.boolx8.all(alpha == full) {
+                // Opaque span: no rounding needed, just swap R and B bytes and keep alpha.
+                (std.simd.u32x8.rotate_left(v, 16u32) & mask) | (v & keep)
+            } else if std.simd.boolx8.all(alpha == zero) {
+                zero
+            } else {
+                // R/B share one 32-bit multiply; G uses the low half of its own multiply.
+                let rb = blit_pair(v & mask, alpha, mask, bias)
+                let g = (v >> 8u32) & low
+                let tg = g * alpha + std.simd.u32x8.splat(0x80u32)
+                let gs = ((tg + (tg >> 8u32)) >> 8u32) & low
+                std.simd.u32x8.rotate_left(rb, 16u32) | (gs << 8u32) | (alpha << 24u32)
+            }
+            dst8.write_at((x >> 3u32).to_u64(), std.simd.u32x8.to_array(block))
+            x += 8u32
+        }
+        while x < w {
+            let at = src_row + x.to_u64() * 4u64
+            dst32.write_at(x.to_u64(), blit_tail_pixel(rgba, at))
+            x += 1u32
+        }
+        y += 1u32
+    }
+}

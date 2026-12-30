@@ -1,0 +1,10 @@
+Package {
+    name: "compare"
+    entry: "compare.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [Dep { name: "transfuse", caps: [.Scheduler] }, Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["CoInitializeEx", "CoCreateInstance", "CoUninitialize", "WICConvertBitmapSource", "@indirect"]
+        windows: Link { libs: ["ole32", "windowscodecs"] }
+    }
+}
