@@ -16,6 +16,7 @@ priv fn label(id: u32) -> str {
     if id == SAVE { return "&Save\tCtrl+S" }
     if id == SAVE_AS { return "Save &as...\tCtrl+Shift+S" }
     if id == RELOAD { return "&Reload\tF5" }
+    if id == DEFAULT_APPS { return "&Default file associations..." }
     if id == EXIT { return "E&xit\tAlt+F4" }
     if id == UNDO { return "&Undo\tCtrl+Z" }
     if id == REDO { return "Re&do\tCtrl+Shift+Z" }
@@ -77,7 +78,7 @@ priv fn add_submenu(bar: u64, title: str, ids: [u32]) -> bool needs { MainApi } 
 priv fn create_menu_bar() -> u64 needs { MainApi } {
     let bar = MainApi.menu_bar()
     if bar == 0 { return 0u64 }
-    if !add_submenu(bar, "&File", [OPEN, SAVE, SAVE_AS, 0, RELOAD, 0, EXIT])
+    if !add_submenu(bar, "&File", [OPEN, SAVE, SAVE_AS, 0, RELOAD, 0, DEFAULT_APPS, 0, EXIT])
         || !add_submenu(bar, "&Edit", [UNDO, REDO, 0, COPY, PASTE, 0, SELECT_ALL, DESELECT])
         || !add_submenu(bar, "&Image", [LEFT, RIGHT, FLIP_H, FLIP_V, 0, CROP, RESIZE])
         || !add_submenu(bar, "&View", [PREVIOUS, NEXT, 0, ZOOM_IN, ZOOM_OUT, 0, ACTUAL, FIT, 0, FULL])

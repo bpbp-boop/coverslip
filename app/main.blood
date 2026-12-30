@@ -203,10 +203,11 @@ const SLIDES: u32 = 25
 const ZOOM_IN: u32 = 26
 const ZOOM_OUT: u32 = 27
 const DESELECT: u32 = 28
+const DEFAULT_APPS: u32 = 29
 
 priv fn enabled(s: Viewer, id: u32) -> bool needs { Clipboard, std.Unsafe } {
     if id == 0 { return false }
-    if id == OPEN || id == FULL || id == EXIT || id == BATCH { return true }
+    if id == OPEN || id == FULL || id == EXIT || id == BATCH || id == DEFAULT_APPS { return true }
     if id == PASTE { return can_paste() }
     if id == RELOAD { return s.path != "" }
     if id == PREVIOUS || id == NEXT || id == DELETE || id == THUMBNAILS || id == SLIDES { return s.path != "" && !s.temporary }
@@ -261,6 +262,11 @@ priv fn command(mut s: Viewer, id: u32) needs { MainApi, Files, Dialogs, Clipboa
         if recycle(hwnd, s.path) { open_or_clear(mut s, next) }
     } else if id == RELOAD {
         if may_leave(mut s) { let path = s.path.clone(); open_file(mut s, path, false) }
+    } else if id == DEFAULT_APPS {
+        if !open_default_apps(hwnd) {
+            let _ = MainApi.message(hwnd, wire.wide("Couldn't open default file associations. In Windows Settings, go to Apps > Default apps and search for Coverslip."),
+                wire.wide("Coverslip"), 16)
+        }
     } else if id == EXIT { let _ = MainApi.post(hwnd, 16, 0, 0) }
     else if id == THUMBNAILS {
         if s.slideshow { toggle_slides(mut s) }

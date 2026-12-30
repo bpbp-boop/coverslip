@@ -14,10 +14,12 @@ const FILES_CAPABILITIES: str = "Software\\Coverslip\\Capabilities"
 const FILES_REGISTERED_APPLICATIONS: str = "Software\\RegisteredApplications"
 const FILES_PROG_ID_KEY: str = "Software\\Classes\\Coverslip.Image"
 const FILES_HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001u64
+const FILES_HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002u64
 const FILES_REG_SZ: u32 = 1u32
 const FILES_REG_NONE: u32 = 0u32
 const FILES_ERROR_SUCCESS: i32 = 0i32
 const FILES_ERROR_FILE_NOT_FOUND: i32 = 2i32
+const FILES_RRF_RT_REG_SZ: u32 = 2u32
 
 const FILES_INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
 const FILES_INVALID_ATTRIBUTES: u32 = 0xFFFFFFFFu32
@@ -125,6 +127,10 @@ extern service Files {
                            @ptr data: Option<[u16]>, bytes: u32) -> i32 = "RegSetKeyValueW"
     fn reg_delete_key_value_w(hkey: u64, @ptr subkey: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
     fn reg_delete_tree_w(hkey: u64, @ptr subkey: [u16]) -> i32 = "RegDeleteTreeW"
+    fn reg_get_value_w(hkey: u64, @ptr subkey: [u16], @ptr name: [u16], flags: u32, kind: u64,
+                       data: u64, mut size: u32) -> i32 = "RegGetValueW"
+    fn shell_execute_w(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], params: u64,
+                       folder: u64, show: i32) -> i64 = "ShellExecuteW"
     fn get_system_directory_w(@ptr mut buf: [u16], cap: u32) -> u32 = "GetSystemDirectoryW"
     fn get_module_file_name_w(module: u64, @ptr mut buf: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
     fn delete_app_container_profile(@ptr name: [u16]) -> i32 = "DeleteAppContainerProfile"
@@ -520,6 +526,32 @@ pub fn register_app() -> bool needs { Files } {
     if init < 0i32 { return files_register_body() }
     defer Files.co_uninitialize()
     files_register_body()
+}
+
+priv fn files_registered(root: u64) -> bool needs { Files } {
+    let key = wire.wide(FILES_REGISTERED_APPLICATIONS)
+    let name = wire.wide("Coverslip")
+    let size = 0u32
+    Files.reg_get_value_w(root, key.view_of(), name.view_of(), FILES_RRF_RT_REG_SZ,
+                          0u64, 0u64, mut size) == FILES_ERROR_SUCCESS
+}
+
+fn open_default_apps(owner: u64) -> bool needs { Files } {
+    let init = Files.co_initialize_ex(0u64, FILES_COINIT_APARTMENTTHREADED)
+    defer { if init >= 0i32 { Files.co_uninitialize() } }
+
+    // Both distributions share a ProgID. Don't overwrite an existing registration just to open Settings.
+    let uri = if files_registered(FILES_HKEY_CURRENT_USER) {
+        "ms-settings:defaultapps?registeredAppUser=Coverslip"
+    } else if files_registered(FILES_HKEY_LOCAL_MACHINE) {
+        "ms-settings:defaultapps?registeredAppMachine=Coverslip"
+    } else {
+        if !files_register_body() { return false }
+        "ms-settings:defaultapps?registeredAppUser=Coverslip"
+    }
+    let verb = wire.wide("open")
+    let target = wire.wide(uri)
+    Files.shell_execute_w(owner, verb.view_of(), target.view_of(), 0u64, 0u64, 1i32) > 32i64
 }
 
 priv fn files_unregister_body() -> bool needs { Files } {

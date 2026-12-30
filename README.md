@@ -14,7 +14,9 @@ Windows Imaging Component (WIC) handles metadata, colour management, scaling, se
 
 Crop, resize, rotate, flip, copy and paste. Save as JPEG, PNG, WebP, TIFF or BMP. At quality 100, compatible JPEG turns preserve the compressed image data without another lossy encode. Batch convert, resize or rename whole folders.
 
-To open images with Coverslip by default, choose it in **Settings → Apps → Default apps**. For the portable version, run `coverslip.exe --register` first; `--unregister` undoes that. Explorer and the Desktop use Windows' thumbnail providers, with a standard Windows picture icon when no preview is available. Press `T` for Coverslip's own thumbnail browser.
+Choose **File → Default file associations…** to open Coverslip in **Windows Settings → Apps → Default apps** and pick which file types it should open. The menu registers the portable version for your account if Coverslip isn't already registered, but doesn't change your defaults. Portable registration is also available with `coverslip.exe --register`; `--unregister` removes it.
+ 
+Explorer and the Desktop use Windows' thumbnail providers, with a standard Windows picture icon when no preview is available. Press `T` for Coverslip's own thumbnail browser.
 
 ## Keys
 
